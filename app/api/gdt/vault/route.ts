@@ -1,0 +1,480 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  getGdtAdminSupabase,
+  encryptGdtText,
+  decryptGdtText,
+  verifyMasterPassword,
+  hashMasterPassword,
+  maskEmail,
+} from '@/lib/gdtServer';
+
+const ALLOWED_WORKER_COMMANDS = new Set([
+  'pause_worker',
+  'resume_worker',
+  'restart_worker',
+  'update_engine',
+  'set_keep_awake',
+  'lock_pc',
+  'sleep_pc',
+  'restart_pc',
+  'shutdown_pc',
+]);
+
+function normalizeWorkers(rows: any[]) {
+  const now = Date.now();
+  return (rows || []).map((w) => {
+    const hbTime = w.last_heartbeat ? new Date(w.last_heartbeat).getTime() : 0;
+    const isFresh = hbTime > 0 && Math.abs(now - hbTime) < 90000;
+
+    let effectiveStatus: 'online' | 'busy' | 'paused' | 'offline' = 'offline';
+    if (isFresh && w.status !== 'offline') {
+      if (w.status === 'busy') {
+        effectiveStatus = 'busy';
+      } else if (w.status === 'paused' || w.is_paused) {
+        effectiveStatus = 'paused';
+      } else {
+        effectiveStatus = 'online';
+      }
+    }
+
+    return {
+      worker_id: w.worker_id,
+      worker_name: w.worker_name,
+      hostname: w.hostname || null,
+      platform: w.platform || null,
+      status: effectiveStatus,
+      current_job_id: effectiveStatus === 'busy' ? w.current_job_id || null : null,
+      app_version: w.app_version || '1.0.0',
+      engine_version: w.engine_version || '1.0.0',
+      keep_awake: w.keep_awake ?? true,
+      auto_start: w.auto_start ?? true,
+      browser_ready: Boolean(w.browser_ready),
+      browser_mode: w.browser_mode || 'chromium',
+      is_paused: effectiveStatus === 'paused' || Boolean(w.is_paused),
+      last_heartbeat: w.last_heartbeat || null,
+    };
+  });
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    const supabase = getGdtAdminSupabase();
+    const jobId = req.nextUrl.searchParams.get('jobId');
+
+    const [
+      { data: workerRows },
+      { data: legacyWorker },
+      { data: recentCommands },
+      { data: releaseRow },
+    ] = await Promise.all([
+      supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true }),
+      supabase.from('gdt_worker_status').select('*').eq('id', 1).maybeSingle(),
+      supabase
+        .from('gdt_worker_commands')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(25),
+      supabase.from('gdt_worker_releases').select('*').eq('id', 1).maybeSingle(),
+    ]);
+
+    const workers = normalizeWorkers(workerRows || []);
+    const activeWorkers = workers.filter((w) => w.status === 'online' || w.status === 'busy');
+    const connectedWorkers = workers.filter((w) => w.status !== 'offline');
+
+    let summaryStatus: 'online' | 'busy' | 'offline' = 'offline';
+    if (activeWorkers.some((w) => w.status === 'online')) {
+      summaryStatus = 'online';
+    } else if (activeWorkers.some((w) => w.status === 'busy')) {
+      summaryStatus = 'busy';
+    } else if (
+      legacyWorker?.last_heartbeat &&
+      Math.abs(Date.now() - new Date(legacyWorker.last_heartbeat).getTime()) < 90000
+    ) {
+      summaryStatus = legacyWorker.status === 'busy' ? 'busy' : 'online';
+    }
+
+    let job = null;
+    if (jobId) {
+      const { data: jobData } = await supabase
+        .from('gdt_jobs')
+        .select(
+          'id, job_type, status, target_worker_id, claimed_by_worker, logs, error_message, updated_at'
+        )
+        .eq('id', jobId)
+        .maybeSingle();
+      job = jobData;
+    }
+
+    return NextResponse.json(
+      {
+        worker: {
+          status: summaryStatus,
+          online_count: activeWorkers.length,
+          connected_count: connectedWorkers.length,
+          paused_count: workers.filter((w) => w.status === 'paused').length,
+          busy_count: activeWorkers.filter((w) => w.status === 'busy').length,
+          last_heartbeat: legacyWorker?.last_heartbeat || workers[0]?.last_heartbeat || null,
+        },
+        workers,
+        recent_commands: recentCommands || [],
+        release_info: releaseRow || null,
+        job,
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || 'Server error' }, { status: 500 });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const { action, masterPassword, payload } = body;
+
+    const isValid = await verifyMasterPassword(masterPassword);
+    if (!isValid) {
+      return NextResponse.json(
+        { error: 'Invalid master password. Please try again.' },
+        { status: 401 }
+      );
+    }
+
+    const supabase = getGdtAdminSupabase();
+
+    // 1. Unlock vault & load portals, camps, settings, workers, commands & release info
+    if (action === 'unlock') {
+      const [
+        { data: sites },
+        { data: camps },
+        { data: settings },
+        { data: workerRows },
+        { data: recentCommands },
+        { data: releaseRow },
+      ] = await Promise.all([
+        supabase.from('gdt_sites').select('*').order('sort_order', { ascending: true }),
+        supabase.from('gdt_camps').select('*').order('sort_order', { ascending: true }),
+        supabase
+          .from('gdt_system_settings')
+          .select('pdf_base_dir, default_target_worker, updated_at')
+          .eq('id', 1)
+          .maybeSingle(),
+        supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true }),
+        supabase
+          .from('gdt_worker_commands')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(25),
+        supabase.from('gdt_worker_releases').select('*').eq('id', 1).maybeSingle(),
+      ]);
+
+      const safeSites = (sites || []).map((s) => {
+        const plainEmail = decryptGdtText(s.encrypted_email);
+        return {
+          id: s.id,
+          site_name: s.site_name,
+          site_code: s.site_code,
+          base_url: s.base_url,
+          default_login_manifest: s.default_login_manifest || '',
+          sort_order: s.sort_order,
+          is_active: s.is_active,
+          has_email: Boolean(s.encrypted_email),
+          masked_email: plainEmail ? maskEmail(plainEmail) : 'Not set',
+          plain_email_for_edit: plainEmail,
+          has_password: Boolean(s.encrypted_password),
+          last_catalog_synced_at: s.last_catalog_synced_at || null,
+          report_count: s.last_synced_report_count || 0,
+          manifest_count: s.last_synced_manifest_count || 0,
+        };
+      });
+
+      const workers = normalizeWorkers(workerRows || []);
+      const activeWorkers = workers.filter((w) => w.status === 'online' || w.status === 'busy');
+      const summaryStatus = activeWorkers.some((w) => w.status === 'online')
+        ? 'online'
+        : activeWorkers.some((w) => w.status === 'busy')
+        ? 'busy'
+        : 'offline';
+
+      return NextResponse.json({
+        ok: true,
+        sites: safeSites,
+        camps: camps || [],
+        settings: {
+          pdf_base_dir: settings?.pdf_base_dir || 'E:\\Distribution\\DP_Reports',
+          default_target_worker: settings?.default_target_worker || null,
+          updated_at: settings?.updated_at || null,
+        },
+        workers,
+        recent_commands: recentCommands || [],
+        release_info: releaseRow || null,
+        worker: {
+          status: summaryStatus,
+          online_count: activeWorkers.length,
+          connected_count: workers.filter((w) => w.status !== 'offline').length,
+          paused_count: workers.filter((w) => w.status === 'paused').length,
+          busy_count: activeWorkers.filter((w) => w.status === 'busy').length,
+        },
+      });
+    }
+
+    // 2. Save or update portal
+    if (action === 'save_site') {
+      const { id, site_name, base_url, email, password, default_login_manifest, is_active } =
+        payload;
+      if (!site_name?.trim() || !base_url?.trim()) {
+        return NextResponse.json({ error: 'Portal name and URL are required.' }, { status: 400 });
+      }
+
+      const siteCode = site_name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '');
+
+      const updateObj: Record<string, any> = {
+        site_name: site_name.trim(),
+        base_url: base_url.trim(),
+        default_login_manifest: (default_login_manifest || '').trim() || null,
+        is_active: is_active ?? true,
+        updated_at: new Date().toISOString(),
+      };
+
+      if (email && email.trim()) {
+        updateObj.encrypted_email = encryptGdtText(email.trim());
+      }
+      if (password && password.trim()) {
+        updateObj.encrypted_password = encryptGdtText(password.trim());
+      }
+
+      if (id) {
+        const { error } = await supabase.from('gdt_sites').update(updateObj).eq('id', id);
+        if (error) throw error;
+      } else {
+        const { count } = await supabase
+          .from('gdt_sites')
+          .select('*', { count: 'exact', head: true });
+        updateObj.site_code = siteCode || `site_${Date.now()}`;
+        updateObj.sort_order = (count || 0) + 1;
+        const { error } = await supabase.from('gdt_sites').insert(updateObj);
+        if (error) throw error;
+      }
+
+      return NextResponse.json({ ok: true, message: 'Portal details encrypted and saved.' });
+    }
+
+    // 3. Delete portal
+    if (action === 'delete_site') {
+      const { error } = await supabase.from('gdt_sites').delete().eq('id', payload.id);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Portal deleted permanently.' });
+    }
+
+    // 4. Reorder portals
+    if (action === 'reorder_sites') {
+      const orderedIds: string[] = payload.orderedIds || [];
+      await Promise.all(
+        orderedIds.map((siteId, idx) =>
+          supabase.from('gdt_sites').update({ sort_order: idx + 1 }).eq('id', siteId)
+        )
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 5. Save or update camp & keywords
+    if (action === 'save_camp') {
+      const { id, camp_name, keywords_text, is_active } = payload;
+      if (!camp_name?.trim()) {
+        return NextResponse.json({ error: 'Camp / DP name is required.' }, { status: 400 });
+      }
+      const match_keywords = String(keywords_text || '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+
+      if (id) {
+        const { error } = await supabase
+          .from('gdt_camps')
+          .update({
+            camp_name: camp_name.trim(),
+            match_keywords,
+            is_active: is_active ?? true,
+          })
+          .eq('id', id);
+        if (error) throw error;
+      } else {
+        const { count } = await supabase
+          .from('gdt_camps')
+          .select('*', { count: 'exact', head: true });
+        const { error } = await supabase.from('gdt_camps').insert({
+          camp_name: camp_name.trim(),
+          match_keywords,
+          is_active: true,
+          sort_order: (count || 0) + 1,
+        });
+        if (error) throw error;
+      }
+      return NextResponse.json({ ok: true, message: 'Camp and keywords saved.' });
+    }
+
+    // 6. Delete camp
+    if (action === 'delete_camp') {
+      const { error } = await supabase.from('gdt_camps').delete().eq('id', payload.id);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Camp deleted successfully.' });
+    }
+
+    // 7. Reorder camps
+    if (action === 'reorder_camps') {
+      const orderedIds: string[] = payload.orderedIds || [];
+      await Promise.all(
+        orderedIds.map((campId, idx) =>
+          supabase.from('gdt_camps').update({ sort_order: idx + 1 }).eq('id', campId)
+        )
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 8. Update global download folder & default target PC
+    if (action === 'update_settings') {
+      const updateObj: Record<string, any> = {
+        id: 1,
+        updated_at: new Date().toISOString(),
+      };
+      if (payload.pdf_base_dir !== undefined) {
+        updateObj.pdf_base_dir =
+          String(payload.pdf_base_dir || '').trim() || 'E:\\Distribution\\DP_Reports';
+      }
+      if (payload.default_target_worker !== undefined) {
+        const cleanWorker = String(payload.default_target_worker || '').trim();
+        updateObj.default_target_worker =
+          !cleanWorker || cleanWorker === 'AUTO' ? null : cleanWorker;
+      }
+
+      const { error } = await supabase.from('gdt_system_settings').upsert(updateObj);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'System settings saved globally.' });
+    }
+
+    // 9. Remove stale offline PC record from Multi-PC Worker registry
+    if (action === 'delete_worker') {
+      const { worker_id } = payload || {};
+      if (!worker_id) {
+        return NextResponse.json({ error: 'Worker ID is required.' }, { status: 400 });
+      }
+      const { error } = await supabase.from('gdt_workers').delete().eq('worker_id', worker_id);
+      if (error) throw error;
+
+      await supabase
+        .from('gdt_system_settings')
+        .update({ default_target_worker: null })
+        .eq('id', 1)
+        .eq('default_target_worker', worker_id);
+
+      return NextResponse.json({ ok: true, message: 'Offline PC record removed.' });
+    }
+
+    // 10. Send Remote Control Command to a Daily Helper PC
+    if (action === 'send_worker_command') {
+      const { worker_id, command, command_payload, issued_by } = payload || {};
+      if (!worker_id || !command || !ALLOWED_WORKER_COMMANDS.has(command)) {
+        return NextResponse.json({ error: 'Invalid remote command request.' }, { status: 400 });
+      }
+
+      const { data: createdCmd, error } = await supabase
+        .from('gdt_worker_commands')
+        .insert({
+          worker_id: String(worker_id).trim(),
+          command,
+          payload: command_payload && typeof command_payload === 'object' ? command_payload : {},
+          status: 'pending',
+          issued_by: (issued_by || 'Web Admin').trim(),
+        })
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      const labelMap: Record<string, string> = {
+        pause_worker: 'Pause Service',
+        resume_worker: 'Resume Service',
+        restart_worker: 'Restart Service',
+        update_engine: 'Push Engine Update',
+        set_keep_awake: 'Toggle Keep-Awake',
+        lock_pc: 'Lock PC Screen',
+        sleep_pc: 'Sleep PC',
+        restart_pc: 'Restart PC',
+        shutdown_pc: 'Shutdown PC',
+      };
+
+      return NextResponse.json({
+        ok: true,
+        command: createdCmd,
+        message: `Command "${labelMap[command] || command}" sent to PC.`,
+      });
+    }
+
+    // 11. Clear finished remote command history
+    if (action === 'clear_command_history') {
+      const { error } = await supabase
+        .from('gdt_worker_commands')
+        .delete()
+        .in('status', ['done', 'error']);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Completed remote command history cleared.' });
+    }
+
+    // 12. Change master password
+    if (action === 'change_master_password') {
+      const { newPassword } = payload;
+      if (!newPassword || newPassword.length < 6) {
+        return NextResponse.json(
+          { error: 'New master password must be at least 6 characters long.' },
+          { status: 400 }
+        );
+      }
+      const hashed = hashMasterPassword(newPassword);
+      const { error } = await supabase.from('gdt_system_settings').upsert({
+        id: 1,
+        master_password_hash: hashed,
+        updated_at: new Date().toISOString(),
+      });
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Master password updated successfully.' });
+    }
+
+    // 13. Trigger Test Login (with Multi-PC Target Routing)
+    if (action === 'trigger_job') {
+      const { site_id, job_type, show_browser, record_video, target_worker_id } = payload || {};
+      if (!site_id || !['test_login'].includes(job_type)) {
+        return NextResponse.json({ error: 'Invalid test job request.' }, { status: 400 });
+      }
+
+      const cleanTarget =
+        target_worker_id && target_worker_id !== 'AUTO' ? String(target_worker_id).trim() : null;
+
+      const { data: createdJob, error } = await supabase
+        .from('gdt_jobs')
+        .insert({
+          site_id,
+          job_type,
+          status: 'pending',
+          target_worker_id: cleanTarget,
+          payload: {
+            show_browser: show_browser ?? true,
+            record_video: record_video ?? false,
+          },
+          logs: [],
+        })
+        .select('id, status, target_worker_id')
+        .single();
+
+      if (error) throw error;
+      return NextResponse.json({ ok: true, job: createdJob });
+    }
+
+    return NextResponse.json({ error: 'Unknown action.' }, { status: 400 });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || 'Server error' }, { status: 500 });
+  }
+}

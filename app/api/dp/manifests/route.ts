@@ -1,0 +1,1102 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getGdtAdminSupabase, verifyMasterPassword } from '@/lib/gdtServer';
+
+function getTodayDhakaIso(): string {
+  try {
+    return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' });
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function normalizeWorkers(rows: any[]) {
+  const now = Date.now();
+  return (rows || []).map((w) => {
+    const hbTime = w.last_heartbeat ? new Date(w.last_heartbeat).getTime() : 0;
+    const isFresh = hbTime > 0 && Math.abs(now - hbTime) < 90000;
+    const effectiveStatus: 'online' | 'busy' | 'offline' =
+      isFresh && w.status !== 'offline' ? (w.status === 'busy' ? 'busy' : 'online') : 'offline';
+
+    return {
+      worker_id: w.worker_id,
+      worker_name: w.worker_name,
+      hostname: w.hostname || null,
+      platform: w.platform || null,
+      status: effectiveStatus,
+      current_job_id: effectiveStatus === 'busy' ? w.current_job_id || null : null,
+      last_heartbeat: w.last_heartbeat || null,
+    };
+  });
+}
+
+function sanitizeTargetWorkerId(raw: any): string | null {
+  const clean = String(raw || '').trim();
+  if (!clean || clean.toUpperCase() === 'AUTO') return null;
+  return clean;
+}
+
+function computeIsActive(
+  validFrom: string | null,
+  validTo: string | null,
+  statusOverride: string | null,
+  fallbackActive: boolean,
+  refDate?: string
+): boolean {
+  if (statusOverride === 'force_active') return true;
+  if (statusOverride === 'force_inactive') return false;
+  const target = refDate || getTodayDhakaIso();
+  if (validFrom && validTo) return target >= validFrom && target <= validTo;
+  if (validTo) return target <= validTo;
+  if (validFrom) return target >= validFrom;
+  return fallbackActive;
+}
+
+function matchCampUniversal(
+  text: string,
+  camps: {
+    id: string;
+    camp_name: string;
+    match_keywords: string[] | null;
+    distribution_point_id: string | null;
+  }[]
+) {
+  const lower = (text || '').toLowerCase();
+  const pairs: { camp: (typeof camps)[number]; keyword: string }[] = [];
+
+  for (const camp of camps) {
+    const kws = [camp.camp_name, ...(camp.match_keywords || [])];
+    for (const kw of kws) {
+      const clean = String(kw || '').trim().toLowerCase();
+      if (clean) pairs.push({ camp, keyword: clean });
+    }
+  }
+
+  pairs.sort((a, b) => b.keyword.length - a.keyword.length);
+
+  for (const p of pairs) {
+    if (lower.includes(p.keyword)) return p.camp;
+  }
+  return null;
+}
+
+function matchDpUniversal(
+  text: string,
+  matchedCamp: { camp_name: string; distribution_point_id: string | null } | null,
+  dps: { id: string; name: string; code: string | null }[]
+): string | null {
+  if (matchedCamp?.distribution_point_id) {
+    return matchedCamp.distribution_point_id;
+  }
+  const lower = (text || '').toLowerCase();
+  const campLower = (matchedCamp?.camp_name || '').toLowerCase();
+  const sorted = [...dps].sort((a, b) => b.name.length - a.name.length);
+
+  if (campLower) {
+    const byCamp = sorted.find(
+      (d) =>
+        d.name.toLowerCase().includes(campLower) || campLower.includes(d.name.toLowerCase())
+    );
+    if (byCamp) return byCamp.id;
+  }
+
+  const byText = sorted.find(
+    (d) =>
+      lower.includes(d.name.toLowerCase()) ||
+      (d.code && lower.includes(d.code.toLowerCase()))
+  );
+  return byText ? byText.id : null;
+}
+
+function matchManifestTypeUniversal(
+  text: string,
+  types: {
+    id: string;
+    name: string;
+    match_keywords: string[] | null;
+    default_report_category: string | null;
+    default_source_daily_report: string | null;
+  }[]
+) {
+  const lower = (text || '').toLowerCase();
+  const pairs: { typeRow: (typeof types)[number]; keyword: string; isExplicit: boolean }[] = [];
+
+  for (const t of types) {
+    for (const kw of t.match_keywords || []) {
+      const clean = String(kw || '').trim().toLowerCase();
+      if (clean) pairs.push({ typeRow: t, keyword: clean, isExplicit: true });
+    }
+    const cleanName = String(t.name || '').trim().toLowerCase();
+    if (cleanName) {
+      pairs.push({ typeRow: t, keyword: cleanName, isExplicit: false });
+    }
+  }
+
+  pairs.sort((a, b) => {
+    if (b.keyword.length !== a.keyword.length) return b.keyword.length - a.keyword.length;
+    return Number(b.isExplicit) - Number(a.isExplicit);
+  });
+
+  for (const p of pairs) {
+    if (lower.includes(p.keyword)) return p.typeRow;
+  }
+  return null;
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    const supabase = getGdtAdminSupabase();
+    const jobIdsParam =
+      req.nextUrl.searchParams.get('jobIds') || req.nextUrl.searchParams.get('jobId') || '';
+    const jobIds = jobIdsParam
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const [
+      { data: sites },
+      { data: camps },
+      { data: distributionPoints },
+      { data: manifestTypes },
+      { data: typeDefaultProducts },
+      { data: products },
+      { data: catalogReports },
+      { data: manifests },
+      { data: manifestItems },
+      { data: workerRows },
+      { data: legacyWorker },
+      { data: sysSettings },
+    ] = await Promise.all([
+      supabase
+        .from('gdt_sites')
+        .select(
+          'id, site_name, site_code, sort_order, last_catalog_synced_at, last_synced_report_count, last_synced_manifest_count'
+        )
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('gdt_camps')
+        .select('id, camp_name, match_keywords, distribution_point_id, sort_order')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('distribution_points')
+        .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
+        .order('sort_order', { ascending: true })
+        .order('name', { ascending: true }),
+      supabase
+        .from('manifest_types')
+        .select(
+          'id, name, sort_order, is_active, match_keywords, default_report_category, default_source_daily_report'
+        )
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true })
+        .order('name', { ascending: true }),
+      supabase
+        .from('manifest_type_default_products')
+        .select('*')
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('products')
+        .select('id, name, code, unit_type, product_type, status, sort_order')
+        .order('sort_order', { ascending: true })
+        .order('name', { ascending: true }),
+      supabase
+        .from('gdt_report_catalog')
+        .select('id, site_id, report_name, date_mode, read_mode')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true })
+        .order('report_name', { ascending: true }),
+      supabase
+        .from('manifests')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('manifest_items')
+        .select('*')
+        .order('sort_order', { ascending: true }),
+      supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true }),
+      supabase.from('gdt_worker_status').select('*').eq('id', 1).maybeSingle(),
+      supabase
+        .from('gdt_system_settings')
+        .select('default_target_worker')
+        .eq('id', 1)
+        .maybeSingle(),
+    ]);
+
+    let jobs: any[] = [];
+    if (jobIds.length > 0) {
+      const { data: jobsData } = await supabase
+        .from('gdt_jobs')
+        .select(
+          'id, site_id, job_type, status, target_worker_id, claimed_by_worker, logs, error_message, updated_at'
+        )
+        .in('id', jobIds);
+      jobs = jobsData || [];
+    }
+
+    const workers = normalizeWorkers(workerRows || []);
+    const onlineWorkers = workers.filter((w) => w.status === 'online' || w.status === 'busy');
+
+    let summaryStatus: 'online' | 'busy' | 'offline' = 'offline';
+    if (onlineWorkers.some((w) => w.status === 'online')) {
+      summaryStatus = 'online';
+    } else if (onlineWorkers.some((w) => w.status === 'busy')) {
+      summaryStatus = 'busy';
+    } else if (
+      legacyWorker?.last_heartbeat &&
+      Math.abs(Date.now() - new Date(legacyWorker.last_heartbeat).getTime()) < 90000
+    ) {
+      summaryStatus = legacyWorker.status === 'busy' ? 'busy' : 'online';
+    }
+
+    return NextResponse.json(
+      {
+        today_dhaka: getTodayDhakaIso(),
+        sites: sites || [],
+        camps: camps || [],
+        distribution_points: distributionPoints || [],
+        manifest_types: manifestTypes || [],
+        type_default_products: typeDefaultProducts || [],
+        products: products || [],
+        catalog_reports: catalogReports || [],
+        manifests: manifests || [],
+        manifest_items: manifestItems || [],
+        workers,
+        default_target_worker: sysSettings?.default_target_worker || 'AUTO',
+        worker: {
+          status: summaryStatus,
+          online_count: onlineWorkers.length,
+          busy_count: onlineWorkers.filter((w) => w.status === 'busy').length,
+          last_heartbeat: legacyWorker?.last_heartbeat || workers[0]?.last_heartbeat || null,
+          worker_name: legacyWorker?.worker_name || workers[0]?.worker_name || 'Office-Laptop',
+        },
+        job: jobs[0] || null,
+        jobs,
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || 'Server error' }, { status: 500 });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const { action, masterPassword, payload } = body;
+    const supabase = getGdtAdminSupabase();
+
+    if (action === 'verify_master_password') {
+      const valid = await verifyMasterPassword(masterPassword);
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Invalid master password. Delete access denied.' },
+          { status: 401 }
+        );
+      }
+      return NextResponse.json({ ok: true, message: 'Delete access unlocked.' });
+    }
+
+    // 1A. Trigger Integrated Smart Sync (with Multi-PC target_worker_id)
+    if (action === 'trigger_smart_sync') {
+      const {
+        site_id,
+        validity_scope,
+        beneficiary_report_name,
+        target_worker_id,
+        show_browser,
+        record_video,
+      } = payload || {};
+      if (!site_id) {
+        return NextResponse.json({ error: 'Portal selection is required.' }, { status: 400 });
+      }
+      const cleanScope = ['new_only', 'new_and_active', 'all'].includes(validity_scope)
+        ? validity_scope
+        : 'new_and_active';
+      const cleanTargetWorker = sanitizeTargetWorkerId(target_worker_id);
+
+      const { data: createdJob, error } = await supabase
+        .from('gdt_jobs')
+        .insert({
+          site_id,
+          job_type: 'smart_sync',
+          status: 'pending',
+          target_worker_id: cleanTargetWorker,
+          payload: {
+            validity_scope: cleanScope,
+            beneficiary_report_name: (beneficiary_report_name || '').trim() || undefined,
+            show_browser: show_browser ?? true,
+            record_video: Boolean(record_video),
+          },
+          logs: [],
+        })
+        .select('id, status, target_worker_id')
+        .single();
+
+      if (error) throw error;
+      return NextResponse.json({
+        ok: true,
+        job: createdJob,
+        job_ids: createdJob?.id ? [createdJob.id] : [],
+        message: 'Integrated Smart Sync started (HTML Catalog + Validity & Target Update).',
+      });
+    }
+
+    // 1B. Trigger Whole HTML Catalog Sync Only (with Multi-PC target_worker_id)
+    if (action === 'trigger_catalog_sync') {
+      const { site_id, target_worker_id, show_browser, record_video } = payload || {};
+      if (!site_id) {
+        return NextResponse.json({ error: 'Portal selection is required.' }, { status: 400 });
+      }
+      const cleanTargetWorker = sanitizeTargetWorkerId(target_worker_id);
+
+      const { data: createdJob, error } = await supabase
+        .from('gdt_jobs')
+        .insert({
+          site_id,
+          job_type: 'sync_catalog',
+          status: 'pending',
+          target_worker_id: cleanTargetWorker,
+          payload: {
+            show_browser: show_browser ?? true,
+            record_video: Boolean(record_video),
+          },
+          logs: [],
+        })
+        .select('id, status, target_worker_id')
+        .single();
+
+      if (error) throw error;
+      return NextResponse.json({
+        ok: true,
+        job: createdJob,
+        job_ids: createdJob?.id ? [createdJob.id] : [],
+        message: 'Whole HTML Catalog sync started.',
+      });
+    }
+
+    // 1C. Trigger Playwright Page-1 Validity & Target Sync Only (with Multi-PC target_worker_id)
+    if (action === 'trigger_validity_sync') {
+      const {
+        site_id,
+        beneficiary_report_name,
+        target_manifests,
+        filter_dp_id,
+        site_batches,
+        target_worker_id,
+        show_browser,
+        record_video,
+      } = payload || {};
+
+      const cleanTargetWorker = sanitizeTargetWorkerId(target_worker_id);
+
+      if (Array.isArray(site_batches) && site_batches.length > 0) {
+        const createdIds: string[] = [];
+        let totalCount = 0;
+
+        for (const batch of site_batches) {
+          if (
+            !batch.site_id ||
+            !Array.isArray(batch.target_manifests) ||
+            batch.target_manifests.length === 0
+          ) {
+            continue;
+          }
+          totalCount += batch.target_manifests.length;
+          const { data: createdJob, error } = await supabase
+            .from('gdt_jobs')
+            .insert({
+              site_id: batch.site_id,
+              job_type: 'sync_manifest_validity',
+              status: 'pending',
+              target_worker_id: cleanTargetWorker,
+              payload: {
+                beneficiary_report_name: (batch.beneficiary_report_name || '').trim() || undefined,
+                target_manifests: batch.target_manifests,
+                show_browser: show_browser ?? true,
+                record_video: Boolean(record_video),
+              },
+              logs: [],
+            })
+            .select('id')
+            .single();
+
+          if (error) throw error;
+          if (createdJob?.id) createdIds.push(createdJob.id);
+        }
+
+        if (createdIds.length === 0) {
+          return NextResponse.json(
+            { error: 'No portal-linked manifests were selected to scan.' },
+            { status: 400 }
+          );
+        }
+
+        return NextResponse.json({
+          ok: true,
+          job_ids: createdIds,
+          message: `Targeted scan queued for ${totalCount} selected manifest(s) across ${createdIds.length} portal(s).`,
+        });
+      }
+
+      if (!site_id) {
+        return NextResponse.json({ error: 'Portal selection is required.' }, { status: 400 });
+      }
+
+      let resolvedTargets: string[] | undefined =
+        Array.isArray(target_manifests) && target_manifests.length > 0
+          ? target_manifests
+          : undefined;
+
+      if (!resolvedTargets && filter_dp_id && filter_dp_id !== 'ALL') {
+        const [
+          { data: dpRow },
+          { data: campsData },
+          { data: siteReports },
+          { data: existingManifests },
+        ] = await Promise.all([
+          supabase
+            .from('distribution_points')
+            .select('id, name, code')
+            .eq('id', filter_dp_id)
+            .maybeSingle(),
+          supabase
+            .from('gdt_camps')
+            .select('id, camp_name, match_keywords, distribution_point_id')
+            .eq('is_active', true),
+          supabase.from('gdt_report_catalog').select('id').eq('site_id', site_id),
+          supabase
+            .from('manifests')
+            .select('portal_manifest_name, title, distribution_point_id, camp_id')
+            .eq('portal_site_id', site_id),
+        ]);
+
+        const dpCamps = (campsData || []).filter((c) => c.distribution_point_id === filter_dp_id);
+        const dpCampIds = new Set(dpCamps.map((c) => c.id));
+
+        const siteReportIds = (siteReports || []).map((r) => r.id);
+        let catalogManifests: { manifest_name: string; camp_id: string | null }[] = [];
+        if (siteReportIds.length > 0) {
+          const { data: cmData } = await supabase
+            .from('gdt_report_manifests')
+            .select('manifest_name, camp_id')
+            .in('report_id', siteReportIds);
+          catalogManifests = cmData || [];
+        }
+
+        const matchedNames = new Set<string>();
+        const allCamps = campsData || [];
+        const singleDpList = dpRow ? [dpRow] : [];
+
+        for (const m of existingManifests || []) {
+          const name = (m.portal_manifest_name || m.title || '').trim();
+          if (!name) continue;
+          if (m.distribution_point_id === filter_dp_id || (m.camp_id && dpCampIds.has(m.camp_id))) {
+            matchedNames.add(name);
+            continue;
+          }
+          const matchedCamp = matchCampUniversal(name, allCamps);
+          if (matchedCamp && dpCampIds.has(matchedCamp.id)) {
+            matchedNames.add(name);
+          } else if (dpRow && matchDpUniversal(name, matchedCamp, singleDpList) === filter_dp_id) {
+            matchedNames.add(name);
+          }
+        }
+
+        for (const cm of catalogManifests) {
+          const name = (cm.manifest_name || '').trim();
+          if (!name) continue;
+          if (cm.camp_id && dpCampIds.has(cm.camp_id)) {
+            matchedNames.add(name);
+            continue;
+          }
+          const matchedCamp = matchCampUniversal(name, allCamps);
+          if (matchedCamp && dpCampIds.has(matchedCamp.id)) {
+            matchedNames.add(name);
+          } else if (dpRow && matchDpUniversal(name, matchedCamp, singleDpList) === filter_dp_id) {
+            matchedNames.add(name);
+          }
+        }
+
+        if (matchedNames.size === 0) {
+          return NextResponse.json(
+            {
+              error: `No manifests found matching ${dpRow?.name || 'selected DP'} on this portal. Link camps under Tab 2 or run Smart Sync once.`,
+            },
+            { status: 400 }
+          );
+        }
+
+        resolvedTargets = Array.from(matchedNames);
+      }
+
+      const { data: createdJob, error } = await supabase
+        .from('gdt_jobs')
+        .insert({
+          site_id,
+          job_type: 'sync_manifest_validity',
+          status: 'pending',
+          target_worker_id: cleanTargetWorker,
+          payload: {
+            beneficiary_report_name: (beneficiary_report_name || '').trim() || undefined,
+            target_manifests: resolvedTargets,
+            show_browser: show_browser ?? true,
+            record_video: Boolean(record_video),
+          },
+          logs: [],
+        })
+        .select('id, status, target_worker_id')
+        .single();
+
+      if (error) throw error;
+      return NextResponse.json({
+        ok: true,
+        job: createdJob,
+        job_ids: createdJob?.id ? [createdJob.id] : [],
+        matched_count: resolvedTargets?.length || null,
+      });
+    }
+
+    // 2. Save Universal Camp -> DP Routing Rule
+    if (action === 'save_camp_routing') {
+      const { id, distribution_point_id, keywords_text } = payload || {};
+      if (!id) {
+        return NextResponse.json({ error: 'Camp ID is required.' }, { status: 400 });
+      }
+      const match_keywords = String(keywords_text || '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+
+      const { error } = await supabase
+        .from('gdt_camps')
+        .update({
+          distribution_point_id: distribution_point_id || null,
+          match_keywords,
+        })
+        .eq('id', id);
+
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Universal Camp -> DP routing rule saved.' });
+    }
+
+    // 3. Save or Create Manifest Type Routing Rule + Default Products
+    if (action === 'save_manifest_type_rule') {
+      const {
+        id,
+        name,
+        keywords_text,
+        default_report_category,
+        default_source_daily_report,
+        default_products,
+      } = payload || {};
+
+      if (!name?.trim()) {
+        return NextResponse.json({ error: 'Manifest Type name is required.' }, { status: 400 });
+      }
+
+      const match_keywords = String(keywords_text || '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+
+      const cleanCategory = [
+        'manual_only',
+        'single_product',
+        'kit_multiplier',
+        'column_mapped',
+      ].includes(default_report_category)
+        ? default_report_category
+        : 'manual_only';
+
+      let typeId = id as string | null;
+
+      if (typeId) {
+        const { error } = await supabase
+          .from('manifest_types')
+          .update({
+            name: name.trim(),
+            match_keywords,
+            default_report_category: cleanCategory,
+            default_source_daily_report: (default_source_daily_report || '').trim() || null,
+          })
+          .eq('id', typeId);
+        if (error) throw error;
+      } else {
+        const { count } = await supabase
+          .from('manifest_types')
+          .select('*', { count: 'exact', head: true });
+        const { data: created, error } = await supabase
+          .from('manifest_types')
+          .insert({
+            name: name.trim(),
+            match_keywords,
+            default_report_category: cleanCategory,
+            default_source_daily_report: (default_source_daily_report || '').trim() || null,
+            is_active: true,
+            sort_order: (count || 0) + 1,
+          })
+          .select('id')
+          .single();
+        if (error || !created) throw error || new Error('Failed to create manifest type.');
+        typeId = created.id;
+      }
+
+      if (typeId && Array.isArray(default_products)) {
+        await supabase
+          .from('manifest_type_default_products')
+          .delete()
+          .eq('manifest_type_id', typeId);
+
+        const validRows = default_products
+          .filter((p: any) => p && p.product_id)
+          .map((p: any, idx: number) => ({
+            manifest_type_id: typeId,
+            product_id: p.product_id,
+            qty_per_hh: Number(p.qty_per_hh) > 0 ? Number(p.qty_per_hh) : 1,
+            report_column_header: (p.report_column_header || '').trim() || null,
+            sort_order: idx + 1,
+          }));
+
+        if (validRows.length > 0) {
+          const { error: prodErr } = await supabase
+            .from('manifest_type_default_products')
+            .insert(validRows);
+          if (prodErr) throw prodErr;
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        manifest_type_id: typeId,
+        message: 'Manifest Type routing rule & default products saved.',
+      });
+    }
+
+    // 4. Delete Manifest Type (Master Password Protected)
+    if (action === 'delete_manifest_type') {
+      const valid = await verifyMasterPassword(masterPassword);
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Invalid master password. Delete blocked.' },
+          { status: 401 }
+        );
+      }
+      const { id } = payload || {};
+      const { error } = await supabase.from('manifest_types').delete().eq('id', id);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Manifest Type deleted.' });
+    }
+
+    // 5. Apply Universal Routing Rules across ALL functionalities
+    if (action === 'apply_universal_rules') {
+      const mode: 'fill_missing' | 'resync_pending' =
+        payload?.mode === 'resync_pending' ? 'resync_pending' : 'fill_missing';
+      const includeInactive = Boolean(payload?.include_inactive);
+
+      const [
+        { data: camps },
+        { data: dps },
+        { data: types },
+        { data: typeDefaults },
+        { data: allManifests },
+        { data: existingItems },
+        { data: catalogManifests },
+      ] = await Promise.all([
+        supabase
+          .from('gdt_camps')
+          .select('id, camp_name, match_keywords, distribution_point_id')
+          .eq('is_active', true),
+        supabase.from('distribution_points').select('id, name, code'),
+        supabase
+          .from('manifest_types')
+          .select(
+            'id, name, match_keywords, default_report_category, default_source_daily_report'
+          )
+          .eq('is_active', true),
+        supabase
+          .from('manifest_type_default_products')
+          .select('*')
+          .order('sort_order', { ascending: true }),
+        supabase.from('manifests').select('*'),
+        supabase.from('manifest_items').select('id, manifest_id'),
+        supabase.from('gdt_report_manifests').select('id, manifest_name, camp_id'),
+      ]);
+
+      const itemCountByManifest = new Map<string, number>();
+      for (const it of existingItems || []) {
+        itemCountByManifest.set(it.manifest_id, (itemCountByManifest.get(it.manifest_id) || 0) + 1);
+      }
+
+      const defaultsByTypeId = new Map<string, any[]>();
+      for (const dp of typeDefaults || []) {
+        const arr = defaultsByTypeId.get(dp.manifest_type_id) || [];
+        arr.push(dp);
+        defaultsByTypeId.set(dp.manifest_type_id, arr);
+      }
+
+      let updatedCampDp = 0;
+      let updatedType = 0;
+      let populatedProducts = 0;
+      let updatedCatalogLinks = 0;
+
+      for (const m of allManifests || []) {
+        const isActiveNow = computeIsActive(
+          m.valid_from,
+          m.valid_to,
+          m.status_override,
+          Boolean(m.is_active)
+        );
+        if (!includeInactive && !isActiveNow) continue;
+        if (mode === 'resync_pending' && m.review_status === 'approved') continue;
+
+        const text = m.portal_manifest_name || m.title || '';
+        const matchedCamp = matchCampUniversal(text, camps || []);
+        const matchedDpId = matchDpUniversal(text, matchedCamp, dps || []);
+        const matchedType = matchManifestTypeUniversal(text, types || []);
+
+        const patch: Record<string, any> = {};
+        let campOrDpChanged = false;
+        let typeChanged = false;
+
+        if (mode === 'resync_pending') {
+          if (matchedCamp && m.camp_id !== matchedCamp.id) {
+            patch.camp_id = matchedCamp.id;
+            campOrDpChanged = true;
+          }
+          if (matchedDpId && m.distribution_point_id !== matchedDpId) {
+            patch.distribution_point_id = matchedDpId;
+            campOrDpChanged = true;
+          }
+          if (matchedType) {
+            if (m.manifest_type !== matchedType.name) {
+              patch.manifest_type = matchedType.name;
+              typeChanged = true;
+            }
+            if (
+              matchedType.default_report_category &&
+              m.report_category !== matchedType.default_report_category
+            ) {
+              patch.report_category = matchedType.default_report_category;
+            }
+            if (
+              matchedType.default_source_daily_report &&
+              m.source_daily_report_name !== matchedType.default_source_daily_report
+            ) {
+              patch.source_daily_report_name = matchedType.default_source_daily_report;
+            }
+          }
+        } else {
+          if (!m.camp_id && matchedCamp) {
+            patch.camp_id = matchedCamp.id;
+            campOrDpChanged = true;
+          }
+          if (!m.distribution_point_id && matchedDpId) {
+            patch.distribution_point_id = matchedDpId;
+            campOrDpChanged = true;
+          }
+          if (!m.manifest_type && matchedType) {
+            patch.manifest_type = matchedType.name;
+            typeChanged = true;
+          }
+          if (
+            matchedType &&
+            (!m.report_category || m.report_category === 'manual_only') &&
+            matchedType.default_report_category &&
+            matchedType.default_report_category !== 'manual_only'
+          ) {
+            patch.report_category = matchedType.default_report_category;
+          }
+          if (!m.source_daily_report_name && matchedType?.default_source_daily_report) {
+            patch.source_daily_report_name = matchedType.default_source_daily_report;
+          }
+        }
+
+        if (Object.keys(patch).length > 0) {
+          await supabase.from('manifests').update(patch).eq('id', m.id);
+          if (campOrDpChanged) updatedCampDp++;
+          if (typeChanged) updatedType++;
+        }
+
+        const finalTypeName = patch.manifest_type || m.manifest_type;
+        const resolvedTypeRow =
+          matchedType ||
+          (types || []).find(
+            (t) => finalTypeName && t.name.toLowerCase() === String(finalTypeName).toLowerCase()
+          );
+
+        const existingItemCount = itemCountByManifest.get(m.id) || 0;
+        if (resolvedTypeRow && existingItemCount === 0) {
+          const defProds = defaultsByTypeId.get(resolvedTypeRow.id) || [];
+          if (defProds.length > 0) {
+            const finalCategory =
+              patch.report_category || m.report_category || resolvedTypeRow.default_report_category;
+            const rowsToInsert = defProds.map((dp, idx) => ({
+              manifest_id: m.id,
+              product_id: dp.product_id,
+              qty_per_hh: Number(dp.qty_per_hh) > 0 ? Number(dp.qty_per_hh) : 1,
+              report_column_header: dp.report_column_header || null,
+              target_qty:
+                finalCategory === 'column_mapped'
+                  ? 0
+                  : Math.round((m.target_total || 0) * (Number(dp.qty_per_hh) || 1)),
+              distributed_qty: 0,
+              sort_order: idx + 1,
+            }));
+            const { error: insProdErr } = await supabase
+              .from('manifest_items')
+              .insert(rowsToInsert);
+            if (!insProdErr) {
+              populatedProducts++;
+            }
+          }
+        }
+      }
+
+      for (const cm of catalogManifests || []) {
+        const matchedCamp = matchCampUniversal(cm.manifest_name || '', camps || []);
+        if (!matchedCamp) continue;
+        const shouldUpdate =
+          mode === 'resync_pending' ? cm.camp_id !== matchedCamp.id : !cm.camp_id;
+        if (shouldUpdate) {
+          const { error: cmErr } = await supabase
+            .from('gdt_report_manifests')
+            .update({ camp_id: matchedCamp.id })
+            .eq('id', cm.id);
+          if (!cmErr) updatedCatalogLinks++;
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        summary: { updatedCampDp, updatedType, populatedProducts, updatedCatalogLinks },
+        message: `Universal rules applied globally! Master Camp/DP: ${updatedCampDp}, Types: ${updatedType}, Default Products: ${populatedProducts}, Live Catalog Links: ${updatedCatalogLinks}.`,
+      });
+    }
+
+    // 6. Save or Create a Master Manifest + its Warehouse Product Rules
+    if (action === 'save_manifest') {
+      const {
+        id,
+        title,
+        manifest_code,
+        portal_site_id,
+        portal_manifest_name,
+        camp_id,
+        distribution_point_id,
+        manifest_type,
+        other_type_desc,
+        valid_from,
+        valid_to,
+        status_override,
+        review_status,
+        report_category,
+        source_daily_report_name,
+        target_total,
+        reviewed_by,
+        items,
+      } = payload || {};
+
+      if (!title?.trim()) {
+        return NextResponse.json({ error: 'Manifest title is required.' }, { status: 400 });
+      }
+
+      const cleanValidFrom = valid_from ? String(valid_from).trim() : null;
+      const cleanValidTo = valid_to ? String(valid_to).trim() : null;
+      const cleanOverride = ['auto', 'force_active', 'force_inactive'].includes(status_override)
+        ? status_override
+        : 'auto';
+      const cleanReview = review_status === 'pending_review' ? 'pending_review' : 'approved';
+      const cleanCategory = [
+        'manual_only',
+        'single_product',
+        'kit_multiplier',
+        'column_mapped',
+      ].includes(report_category)
+        ? report_category
+        : 'manual_only';
+
+      const effectiveActive = computeIsActive(cleanValidFrom, cleanValidTo, cleanOverride, true);
+      const nowIso = new Date().toISOString();
+
+      const record: Record<string, any> = {
+        title: title.trim(),
+        manifest_code: (manifest_code || '').trim() || null,
+        portal_site_id: portal_site_id || null,
+        portal_manifest_name: (portal_manifest_name || '').trim() || null,
+        camp_id: camp_id || null,
+        distribution_point_id: distribution_point_id || null,
+        manifest_type: (manifest_type || '').trim() || null,
+        other_type_desc: (other_type_desc || '').trim() || null,
+        valid_from: cleanValidFrom,
+        valid_to: cleanValidTo,
+        status_override: cleanOverride,
+        is_active: effectiveActive,
+        status: effectiveActive ? 'active' : 'inactive',
+        review_status: cleanReview,
+        report_category: cleanCategory,
+        source_daily_report_name: (source_daily_report_name || '').trim() || null,
+      };
+
+      if (target_total !== undefined && target_total !== null && target_total !== '') {
+        record.target_total = Math.max(0, parseInt(String(target_total), 10) || 0);
+      }
+
+      if (cleanReview === 'approved') {
+        record.reviewed_by = (reviewed_by || 'Admin').trim();
+        record.reviewed_at = nowIso;
+      }
+
+      let manifestId = id as string | null;
+
+      if (manifestId) {
+        const { error: updErr } = await supabase
+          .from('manifests')
+          .update(record)
+          .eq('id', manifestId);
+        if (updErr) throw updErr;
+      } else {
+        const { count } = await supabase
+          .from('manifests')
+          .select('*', { count: 'exact', head: true });
+        record.sort_order = (count || 0) + 1;
+        const { data: inserted, error: insErr } = await supabase
+          .from('manifests')
+          .insert(record)
+          .select('id')
+          .single();
+        if (insErr || !inserted) throw insErr || new Error('Failed to create manifest.');
+        manifestId = inserted.id;
+      }
+
+      if (Array.isArray(items) && manifestId) {
+        const { data: existingItems } = await supabase
+          .from('manifest_items')
+          .select('id, distributed_qty')
+          .eq('manifest_id', manifestId);
+
+        const existingMap = new Map<string, number>();
+        for (const ex of existingItems || []) {
+          existingMap.set(ex.id, ex.distributed_qty || 0);
+        }
+
+        const validItems = items.filter((it: any) => it && it.product_id);
+        const keptIds = new Set<string>(
+          validItems
+            .map((it: any) => it.id)
+            .filter((x: any) => typeof x === 'string' && existingMap.has(x))
+        );
+
+        const idsToDelete = Array.from(existingMap.keys()).filter((exId) => !keptIds.has(exId));
+        if (idsToDelete.length > 0) {
+          await supabase.from('manifest_items').delete().in('id', idsToDelete);
+        }
+
+        for (let idx = 0; idx < validItems.length; idx++) {
+          const it = validItems[idx];
+          const qtyPerHh = Number(it.qty_per_hh);
+          const cleanRow = {
+            manifest_id: manifestId,
+            product_id: it.product_id,
+            qty_per_hh: Number.isFinite(qtyPerHh) && qtyPerHh > 0 ? qtyPerHh : 1,
+            report_column_header: (it.report_column_header || '').trim() || null,
+            target_qty: Math.max(0, parseInt(String(it.target_qty || 0), 10) || 0),
+            sort_order: idx + 1,
+          };
+
+          if (it.id && existingMap.has(it.id)) {
+            const { error: itemUpdErr } = await supabase
+              .from('manifest_items')
+              .update(cleanRow)
+              .eq('id', it.id);
+            if (itemUpdErr) throw itemUpdErr;
+          } else {
+            const { error: itemInsErr } = await supabase.from('manifest_items').insert({
+              ...cleanRow,
+              distributed_qty: 0,
+            });
+            if (itemInsErr) throw itemInsErr;
+          }
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        manifest_id: manifestId,
+        message:
+          cleanReview === 'approved'
+            ? 'Manifest and product rules saved & approved.'
+            : 'Manifest saved as pending review.',
+      });
+    }
+
+    // 7. Quick approve one or multiple manifests
+    if (action === 'approve_manifests') {
+      const ids: string[] = Array.isArray(payload?.ids) ? payload.ids : [];
+      if (ids.length === 0) {
+        return NextResponse.json({ error: 'No manifests selected for approval.' }, { status: 400 });
+      }
+      const { error } = await supabase
+        .from('manifests')
+        .update({
+          review_status: 'approved',
+          reviewed_by: (payload?.reviewed_by || 'Admin').trim(),
+          reviewed_at: new Date().toISOString(),
+        })
+        .in('id', ids);
+      if (error) throw error;
+      return NextResponse.json({
+        ok: true,
+        message: `${ids.length} manifest(s) approved successfully.`,
+      });
+    }
+
+    // 8. Quick status override
+    if (action === 'update_status_override') {
+      const { id, status_override, valid_from, valid_to } = payload || {};
+      if (!id || !['auto', 'force_active', 'force_inactive'].includes(status_override)) {
+        return NextResponse.json({ error: 'Invalid status override request.' }, { status: 400 });
+      }
+      const effectiveActive = computeIsActive(
+        valid_from || null,
+        valid_to || null,
+        status_override,
+        true
+      );
+      const { error } = await supabase
+        .from('manifests')
+        .update({
+          status_override,
+          is_active: effectiveActive,
+          status: effectiveActive ? 'active' : 'inactive',
+        })
+        .eq('id', id);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Manifest status updated.' });
+    }
+
+    // 9. Master Password Protected Permanent Delete
+    if (action === 'delete_manifest') {
+      const valid = await verifyMasterPassword(masterPassword);
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Invalid master password. Delete blocked.' },
+          { status: 401 }
+        );
+      }
+      const { id } = payload || {};
+      if (!id) {
+        return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
+      }
+      await supabase.from('manifest_items').delete().eq('manifest_id', id);
+      const { error } = await supabase.from('manifests').delete().eq('id', id);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Manifest deleted permanently.' });
+    }
+
+    return NextResponse.json({ error: 'Unknown action.' }, { status: 400 });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || 'Server error' }, { status: 500 });
+  }
+}

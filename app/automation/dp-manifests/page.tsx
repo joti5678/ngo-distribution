@@ -1,0 +1,3565 @@
+'use client';
+
+import React, { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
+
+interface PortalItem {
+  id: string;
+  site_name: string;
+  site_code: string;
+  sort_order: number;
+  last_catalog_synced_at: string | null;
+  last_synced_report_count?: number | null;
+  last_synced_manifest_count?: number | null;
+}
+
+interface CampItem {
+  id: string;
+  camp_name: string;
+  match_keywords: string[] | null;
+  distribution_point_id: string | null;
+  sort_order: number;
+}
+
+interface DpItem {
+  id: string;
+  name: string;
+  code: string | null;
+  lpg_warehouse_id: string | null;
+  nfi_warehouse_id: string | null;
+  sort_order: number;
+}
+
+interface ManifestTypeItem {
+  id: string;
+  name: string;
+  sort_order: number;
+  is_active: boolean;
+  match_keywords: string[] | null;
+  default_report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
+  default_source_daily_report: string | null;
+}
+
+interface TypeDefaultProductItem {
+  id?: string;
+  manifest_type_id?: string;
+  product_id: string;
+  qty_per_hh: number;
+  report_column_header: string;
+  sort_order?: number;
+}
+
+interface ProductItem {
+  id: string;
+  name: string;
+  code: string | null;
+  unit_type: string | null;
+  product_type: string | null;
+  status: string | null;
+}
+
+interface CatalogReportItem {
+  id: string;
+  site_id: string;
+  report_name: string;
+  date_mode: string;
+  read_mode: string;
+}
+
+interface MasterManifest {
+  id: string;
+  title: string;
+  manifest_code: string | null;
+  portal_site_id: string | null;
+  portal_manifest_name: string | null;
+  camp_id: string | null;
+  distribution_point_id: string | null;
+  manifest_type: string | null;
+  other_type_desc: string | null;
+  valid_from: string | null;
+  valid_to: string | null;
+  is_active: boolean;
+  status: string | null;
+  status_override: 'auto' | 'force_active' | 'force_inactive';
+  review_status: 'pending_review' | 'approved';
+  report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
+  source_daily_report_name: string | null;
+  target_total: number;
+  delivered_count: number;
+  pending_count: number;
+  litigation_count: number;
+  last_status_synced_at: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  sort_order: number;
+}
+
+interface ManifestProductRule {
+  id?: string;
+  manifest_id?: string;
+  product_id: string;
+  qty_per_hh: number;
+  report_column_header: string;
+  target_qty: number;
+  distributed_qty?: number;
+  sort_order?: number;
+}
+
+interface WorkerPcItem {
+  worker_id: string;
+  worker_name: string;
+  hostname: string | null;
+  platform: string | null;
+  status: 'online' | 'busy' | 'offline';
+  current_job_id: string | null;
+  last_heartbeat: string | null;
+}
+
+interface JobStatusItem {
+  id: string;
+  site_id: string;
+  job_type?: string;
+  status: string;
+  target_worker_id?: string | null;
+  claimed_by_worker?: string | null;
+  logs: { time: string; message: string }[];
+  error_message: string | null;
+}
+
+function getTodayDhaka(): string {
+  try {
+    return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' });
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function getMonthBounds(ym: string): { start: string; end: string; label: string } {
+  const parts = (ym || '').split('-');
+  const year = Number(parts[0]) || new Date().getFullYear();
+  const month = Number(parts[1]) || new Date().getMonth() + 1;
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const mm = String(month).padStart(2, '0');
+  const start = `${year}-${mm}-01`;
+  const end = `${year}-${mm}-${String(lastDay).padStart(2, '0')}`;
+  const label = new Date(Date.UTC(year, month - 1, 1)).toLocaleString('en-GB', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+  return { start, end, label };
+}
+
+function formatDhakaTime(iso: string | null): string {
+  if (!iso) return 'Not synced';
+  try {
+    return (
+      new Date(iso).toLocaleString('en-GB', {
+        timeZone: 'Asia/Dhaka',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }) + ' (GMT+6)'
+    );
+  } catch {
+    return iso;
+  }
+}
+
+function computeActiveForPeriod(
+  m: MasterManifest,
+  mode: 'date' | 'month',
+  selectedDate: string,
+  selectedMonth: string
+): boolean {
+  if (m.status_override === 'force_active') return true;
+  if (m.status_override === 'force_inactive') return false;
+
+  if (mode === 'month') {
+    const { start, end } = getMonthBounds(selectedMonth);
+    if (m.valid_from && m.valid_to) return m.valid_from <= end && m.valid_to >= start;
+    if (m.valid_to) return m.valid_to >= start;
+    if (m.valid_from) return m.valid_from <= end;
+    return Boolean(m.is_active);
+  }
+
+  if (m.valid_from && m.valid_to) {
+    return selectedDate >= m.valid_from && selectedDate <= m.valid_to;
+  }
+  if (m.valid_to) return selectedDate <= m.valid_to;
+  if (m.valid_from) return selectedDate >= m.valid_from;
+  return Boolean(m.is_active);
+}
+
+function getDaysRemainingLabel(
+  validTo: string | null,
+  refDate: string
+): {
+  text: string;
+  tone: 'ok' | 'warn' | 'expired' | 'neutral';
+} {
+  if (!validTo) return { text: 'No end date', tone: 'neutral' };
+  const t1 = new Date(`${refDate}T00:00:00Z`).getTime();
+  const t2 = new Date(`${validTo}T00:00:00Z`).getTime();
+  const diffDays = Math.round((t2 - t1) / 86400000);
+  if (diffDays < 0) return { text: `Expired ${Math.abs(diffDays)}d before`, tone: 'expired' };
+  if (diffDays === 0) return { text: 'Ends on this date', tone: 'warn' };
+  if (diffDays <= 5) return { text: `${diffDays}d left`, tone: 'warn' };
+  return { text: `${diffDays}d left`, tone: 'ok' };
+}
+
+function splitManifestTokens(text: string): string[] {
+  const rawParts = (text || '')
+    .split(/[_\-\s:/]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 2 && !/^\d{6,8}$/.test(p));
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const part of rawParts) {
+    if (!seen.has(part.toLowerCase())) {
+      seen.add(part.toLowerCase());
+      unique.push(part);
+    }
+  }
+  return unique;
+}
+
+function renderHighlightedText(text: string, keywords: string[]) {
+  const cleanKws = keywords
+    .map((k) => k.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (cleanKws.length === 0) return <span>{text}</span>;
+
+  const escaped = cleanKws.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const regex = new RegExp(`(${escaped.join('|')})`, 'gi');
+  const parts = text.split(regex);
+
+  return (
+    <>
+      {parts.map((part, i) => {
+        const isMatch = cleanKws.some((k) => k.toLowerCase() === part.toLowerCase());
+        return isMatch ? (
+          <mark key={i} className="bg-amber-200 text-slate-900 font-bold px-0.5 rounded">
+            {part}
+          </mark>
+        ) : (
+          <span key={i}>{part}</span>
+        );
+      })}
+    </>
+  );
+}
+
+const CATEGORY_LABELS: Record<
+  MasterManifest['report_category'],
+  { label: string; short: string; desc: string; badge: string }
+> = {
+  single_product: {
+    label: 'Type 1: Single Count -> 1 Product',
+    short: 'Single Product',
+    desc: 'Report shows total HH count (e.g. LPG Refill Daily) — multiplies by 1 warehouse product.',
+    badge: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+  },
+  kit_multiplier: {
+    label: 'Type 2: Single Count -> Multi-Product Kit',
+    short: 'Kit Multiplier',
+    desc: 'Report shows distribution count — multiplies across all kit products by Qty per HH.',
+    badge: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  },
+  column_mapped: {
+    label: 'Type 3: Column-Header Mapped',
+    short: 'Column Mapped',
+    desc: 'Report has item columns in header & Total row at bottom (e.g. Pressure Cooker 4.5L, 5L, 6L).',
+    badge: 'bg-purple-50 text-purple-800 border-purple-200',
+  },
+  manual_only: {
+    label: 'Type 4: Manual / Hybrid Entry',
+    short: 'Manual Only',
+    desc: 'Quantities are entered or adjusted manually during daily distribution reporting.',
+    badge: 'bg-slate-100 text-slate-700 border-slate-200',
+  },
+};
+
+export default function DpMasterManifestsPage() {
+  const initialToday = getTodayDhaka();
+  const defaultWorkerInitialized = useRef(false);
+
+  const [loading, setLoading] = useState(true);
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'registry' | 'routing'>('registry');
+  const [todayDhaka, setTodayDhaka] = useState<string>(initialToday);
+  const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
+  const [onlineWorkerCount, setOnlineWorkerCount] = useState<number>(0);
+  const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
+  const [targetWorkerId, setTargetWorkerId] = useState<string>('AUTO');
+
+  // Dynamic Validity Period Selector (Specific Date vs Whole Month)
+  const [validityMode, setValidityMode] = useState<'date' | 'month'>('date');
+  const [selectedDate, setSelectedDate] = useState<string>(initialToday);
+  const [selectedMonth, setSelectedMonth] = useState<string>(initialToday.slice(0, 7));
+
+  const [sites, setSites] = useState<PortalItem[]>([]);
+  const [camps, setCamps] = useState<CampItem[]>([]);
+  const [dps, setDps] = useState<DpItem[]>([]);
+  const [manifestTypes, setManifestTypes] = useState<ManifestTypeItem[]>([]);
+  const [typeDefaultProducts, setTypeDefaultProducts] = useState<TypeDefaultProductItem[]>([]);
+  const [products, setProducts] = useState<ProductItem[]>([]);
+  const [catalogReports, setCatalogReports] = useState<CatalogReportItem[]>([]);
+  const [manifests, setManifests] = useState<MasterManifest[]>([]);
+  const [manifestItems, setManifestItems] = useState<ManifestProductRule[]>([]);
+
+  // Integrated Sync Hub State
+  const [syncModeTab, setSyncModeTab] = useState<'smart' | 'validity_only' | 'catalog_only'>(
+    'smart'
+  );
+  const [smartValidityScope, setSmartValidityScope] = useState<
+    'new_and_active' | 'new_only' | 'all'
+  >('new_and_active');
+  const [scanSiteId, setScanSiteId] = useState<string>('');
+  const [scanDpId, setScanDpId] = useState<string>('ALL');
+  const [scanBeneficiaryReport, setScanBeneficiaryReport] = useState<string>('');
+  const [showBrowser, setShowBrowser] = useState<boolean>(true);
+  const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
+  const [activeJobs, setActiveJobs] = useState<JobStatusItem[]>([]);
+
+  // Multi-select checkboxes for Targeted Scan
+  const [selectedForScanIds, setSelectedForScanIds] = useState<Record<string, boolean>>({});
+
+  // Registry Filters
+  const [selectedDpDropdown, setSelectedDpDropdown] = useState<string>('ALL_GROUPED');
+  const [portalFilter, setPortalFilter] = useState<string>('ALL');
+  const [typeFilter, setTypeFilter] = useState<string>('ALL');
+  const [issueFilter, setIssueFilter] = useState<
+    'all' | 'pending_review' | 'needs_mapping' | 'approved'
+  >('all');
+  const [searchText, setSearchText] = useState<string>('');
+  const [showInactive, setShowInactive] = useState<boolean>(false);
+  const [collapsedDpGroups, setCollapsedDpGroups] = useState<Record<string, boolean>>({});
+
+  // Notification banner
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Universal Auto-Routing State (Tab 2)
+  const [campRoutingEdits, setCampRoutingEdits] = useState<
+    Record<string, { dpId: string; keywords: string }>
+  >({});
+  const [savingCampId, setSavingCampId] = useState<string | null>(null);
+
+  const [editingTypeId, setEditingTypeId] = useState<string | null>(null);
+  const [typeNameInput, setTypeNameInput] = useState<string>('');
+  const [typeKeywordsInput, setTypeKeywordsInput] = useState<string>('');
+  const [typeDefaultCatInput, setTypeDefaultCatInput] = useState<
+    'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped'
+  >('manual_only');
+  const [typeDefaultReportInput, setTypeDefaultReportInput] = useState<string>('');
+  const [typeDefaultProdRows, setTypeDefaultProdRows] = useState<TypeDefaultProductItem[]>([]);
+  const [typeProductSearch, setTypeProductSearch] = useState<string>('');
+  const [savingTypeRule, setSavingTypeRule] = useState<boolean>(false);
+
+  // Interactive Text Extractor
+  const [sampleManifestId, setSampleManifestId] = useState<string>('');
+  const [selectedSnippet, setSelectedSnippet] = useState<string>('');
+
+  // Apply Universal Rules Modal
+  const [applyModalOpen, setApplyModalOpen] = useState<boolean>(false);
+  const [applyMode, setApplyMode] = useState<'fill_missing' | 'resync_pending'>('fill_missing');
+  const [applyIncludeInactive, setApplyIncludeInactive] = useState<boolean>(false);
+  const [applyingRules, setApplyingRules] = useState<boolean>(false);
+
+  // Manifest Review & Edit Modal
+  const [editModalOpen, setEditModalOpen] = useState<boolean>(false);
+  const [savingManifest, setSavingManifest] = useState<boolean>(false);
+  const [formId, setFormId] = useState<string | null>(null);
+  const [formTitle, setFormTitle] = useState<string>('');
+  const [formCode, setFormCode] = useState<string>('');
+  const [formPortalSiteId, setFormPortalSiteId] = useState<string>('');
+  const [formPortalManifestName, setFormPortalManifestName] = useState<string>('');
+  const [formCampId, setFormCampId] = useState<string>('');
+  const [formDpId, setFormDpId] = useState<string>('');
+  const [formManifestType, setFormManifestType] = useState<string>('');
+  const [formOtherTypeDesc, setFormOtherTypeDesc] = useState<string>('');
+  const [formValidFrom, setFormValidFrom] = useState<string>('');
+  const [formValidTo, setFormValidTo] = useState<string>('');
+  const [formStatusOverride, setFormStatusOverride] = useState<
+    'auto' | 'force_active' | 'force_inactive'
+  >('auto');
+  const [formReportCategory, setFormReportCategory] = useState<
+    'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped'
+  >('manual_only');
+  const [formSourceDailyReport, setFormSourceDailyReport] = useState<string>('');
+  const [formTargetTotal, setFormTargetTotal] = useState<number>(0);
+  const [formProductRules, setFormProductRules] = useState<ManifestProductRule[]>([]);
+  const [productSearchFilter, setProductSearchFilter] = useState<string>('');
+
+  // Bulk Approve Modal
+  const [bulkApproveIds, setBulkApproveIds] = useState<string[] | null>(null);
+
+  // Master-Password Protected Delete Modal
+  const [deletePasswordSession, setDeletePasswordSession] = useState<string>('');
+  const [deleteUnlocked, setDeleteUnlocked] = useState<boolean>(false);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    kind: 'manifest' | 'manifest_type';
+    id: string;
+    label: string;
+  } | null>(null);
+  const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
+  const [deletePassInput, setDeletePassInput] = useState<string>('');
+  const [deleteTypedConfirm, setDeleteTypedConfirm] = useState<string>('');
+  const [deleteError, setDeleteError] = useState<string>('');
+  const [deleteSubmitting, setDeleteSubmitting] = useState<boolean>(false);
+
+  const showNotice = (type: 'ok' | 'err', text: string) => {
+    setNotice({ type, text });
+    setTimeout(() => setNotice(null), 6000);
+  };
+
+  const fetchData = async (jobIdsOverride?: string[]) => {
+    try {
+      const targetJobs = jobIdsOverride !== undefined ? jobIdsOverride : activeJobIds;
+      const url =
+        targetJobs.length > 0
+          ? `/api/dp/manifests?jobIds=${encodeURIComponent(targetJobs.join(','))}`
+          : '/api/dp/manifests';
+      const res = await fetch(url, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load manifest registry');
+
+      if (data.today_dhaka) setTodayDhaka(data.today_dhaka);
+      setSites(data.sites || []);
+      setCamps(data.camps || []);
+      setDps(data.distribution_points || []);
+      setManifestTypes(data.manifest_types || []);
+      setTypeDefaultProducts(data.type_default_products || []);
+      setProducts(data.products || []);
+      setCatalogReports(data.catalog_reports || []);
+      setManifests(data.manifests || []);
+      setManifestItems(data.manifest_items || []);
+      setWorkers(data.workers || []);
+
+      if (data.worker?.status) setWorkerStatus(data.worker.status);
+      if (typeof data.worker?.online_count === 'number') {
+        setOnlineWorkerCount(data.worker.online_count);
+      }
+
+      if (!defaultWorkerInitialized.current && data.default_target_worker) {
+        defaultWorkerInitialized.current = true;
+        setTargetWorkerId(data.default_target_worker);
+      }
+
+      const nextCampMap: Record<string, { dpId: string; keywords: string }> = {};
+      for (const c of data.camps || []) {
+        nextCampMap[c.id] = {
+          dpId: c.distribution_point_id || '',
+          keywords: (c.match_keywords || []).join(', '),
+        };
+      }
+      setCampRoutingEdits(nextCampMap);
+
+      if (!scanSiteId && data.sites && data.sites.length > 0) {
+        setScanSiteId(data.sites[0].id);
+      }
+
+      if (Array.isArray(data.jobs) && targetJobs.length > 0) {
+        setActiveJobs(data.jobs);
+        const allFinished =
+          data.jobs.length === targetJobs.length &&
+          data.jobs.every((j: JobStatusItem) => j.status === 'done' || j.status === 'error');
+        if (allFinished) {
+          setActiveJobIds([]);
+          const hasErr = data.jobs.some((j: JobStatusItem) => j.status === 'error');
+          if (hasErr) {
+            showNotice('err', 'Sync finished with warnings. Check live log below.');
+          } else {
+            showNotice(
+              'ok',
+              'Sync completed! Master Manifests and DP Live Catalog are now up to date.'
+            );
+          }
+        }
+      }
+    } catch (err: any) {
+      showNotice('err', err.message || 'Failed to load data.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchData();
+  }, []);
+
+  useEffect(() => {
+    const intervalMs = activeJobIds.length > 0 ? 2500 : 12000;
+    const timer = setInterval(() => {
+      fetchData(activeJobIds);
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [activeJobIds, scanSiteId]);
+
+  const callApi = async (action: string, payload?: any, masterPassword?: string) => {
+    const res = await fetch('/api/dp/manifests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ action, payload, masterPassword }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Operation failed');
+    return data;
+  };
+
+  const siteById = (id: string | null) => sites.find((s) => s.id === id) || null;
+  const siteNameById = (id: string | null) => siteById(id)?.site_name || 'Manual / Legacy';
+  const campNameById = (id: string | null) =>
+    camps.find((c) => c.id === id)?.camp_name || 'Unassigned';
+  const dpNameById = (id: string | null) =>
+    dps.find((d) => d.id === id)?.name || 'Unassigned DP';
+  const productById = (id: string) => products.find((p) => p.id === id);
+  const itemsForManifest = (manifestId: string) =>
+    manifestItems.filter((it) => it.manifest_id === manifestId);
+  const defaultProductsForType = (typeId: string) =>
+    typeDefaultProducts.filter((p) => p.manifest_type_id === typeId);
+
+  const selectedScanSiteObj = siteById(scanSiteId);
+  const beneficiaryReportsForScanSite = catalogReports.filter(
+    (r) => r.site_id === scanSiteId && r.report_name.toLowerCase().includes('beneficiary')
+  );
+
+  // Enrich manifests dynamically based on chosen Specific Date OR Whole Month
+  const enrichedManifests = manifests.map((m) => ({
+    ...m,
+    effectiveActive: computeActiveForPeriod(m, validityMode, selectedDate, selectedMonth),
+    mappedItems: itemsForManifest(m.id),
+  }));
+
+  const periodLabel =
+    validityMode === 'month'
+      ? `Month: ${getMonthBounds(selectedMonth).label}`
+      : `Date: ${selectedDate}`;
+
+  const portalScopedManifests = enrichedManifests.filter((m) => {
+    if (portalFilter === 'MANUAL') return !m.portal_site_id;
+    if (portalFilter !== 'ALL') return m.portal_site_id === portalFilter;
+    return true;
+  });
+
+  const activeTotalCount = portalScopedManifests.filter((m) => m.effectiveActive).length;
+  const inactiveTotalCount = portalScopedManifests.length - activeTotalCount;
+  const pendingReviewCount = portalScopedManifests.filter(
+    (m) => m.review_status === 'pending_review'
+  ).length;
+  const unassignedOrUnmappedCount = portalScopedManifests.filter(
+    (m) =>
+      m.effectiveActive &&
+      (!m.distribution_point_id || !m.manifest_type || m.mappedItems.length === 0)
+  ).length;
+
+  const portalBreakdown = sites.map((s) => {
+    const allForSite = enrichedManifests.filter((m) => m.portal_site_id === s.id);
+    const activeForSite = allForSite.filter((m) => m.effectiveActive).length;
+    return {
+      id: s.id,
+      name: s.site_name,
+      active: activeForSite,
+      inactive: allForSite.length - activeForSite,
+      total: allForSite.length,
+    };
+  });
+  const manualOnlyAll = enrichedManifests.filter((m) => !m.portal_site_id);
+  const manualOnlyActive = manualOnlyAll.filter((m) => m.effectiveActive).length;
+
+  const dpCountsMap = new Map<string, { total: number; active: number; needsMapping: number }>();
+  for (const m of portalScopedManifests) {
+    if (!showInactive && !m.effectiveActive) continue;
+    const key = m.distribution_point_id || 'UNASSIGNED';
+    const cur = dpCountsMap.get(key) || { total: 0, active: 0, needsMapping: 0 };
+    cur.total++;
+    if (m.effectiveActive) cur.active++;
+    if (!m.distribution_point_id || !m.manifest_type || m.mappedItems.length === 0) {
+      cur.needsMapping++;
+    }
+    dpCountsMap.set(key, cur);
+  }
+
+  const filteredManifests = portalScopedManifests.filter((m) => {
+    if (!showInactive && !m.effectiveActive) return false;
+    if (typeFilter === 'MISSING' && m.manifest_type) return false;
+    if (
+      typeFilter !== 'ALL' &&
+      typeFilter !== 'MISSING' &&
+      (m.manifest_type || '').toLowerCase() !== typeFilter.toLowerCase()
+    ) {
+      return false;
+    }
+    if (issueFilter === 'pending_review' && m.review_status !== 'pending_review') return false;
+    if (issueFilter === 'approved' && m.review_status !== 'approved') return false;
+    if (
+      issueFilter === 'needs_mapping' &&
+      m.distribution_point_id &&
+      m.manifest_type &&
+      m.mappedItems.length > 0
+    ) {
+      return false;
+    }
+    if (selectedDpDropdown === 'UNASSIGNED' && m.distribution_point_id) return false;
+    if (
+      selectedDpDropdown !== 'ALL_GROUPED' &&
+      selectedDpDropdown !== 'UNASSIGNED' &&
+      m.distribution_point_id !== selectedDpDropdown
+    ) {
+      return false;
+    }
+    if (searchText.trim()) {
+      const q = searchText.trim().toLowerCase();
+      const hit =
+        (m.title || '').toLowerCase().includes(q) ||
+        (m.portal_manifest_name || '').toLowerCase().includes(q) ||
+        (m.manifest_type || '').toLowerCase().includes(q) ||
+        dpNameById(m.distribution_point_id).toLowerCase().includes(q) ||
+        campNameById(m.camp_id).toLowerCase().includes(q);
+      if (!hit) return false;
+    }
+    return true;
+  });
+
+  const visibleActivePortalManifests = filteredManifests.filter(
+    (m) => m.effectiveActive && m.portal_site_id && (m.portal_manifest_name || m.title)
+  );
+  const allVisibleActiveChecked =
+    visibleActivePortalManifests.length > 0 &&
+    visibleActivePortalManifests.every((m) => selectedForScanIds[m.id]);
+
+  const handleToggleSelectAllActive = () => {
+    if (visibleActivePortalManifests.length === 0) return;
+    setSelectedForScanIds((prev) => {
+      const next = { ...prev };
+      for (const m of visibleActivePortalManifests) {
+        next[m.id] = !allVisibleActiveChecked;
+      }
+      return next;
+    });
+  };
+
+  const selectedScanManifests = enrichedManifests.filter(
+    (m) => selectedForScanIds[m.id] && m.portal_site_id && (m.portal_manifest_name || m.title)
+  );
+
+  const toggleScanCheckbox = (id: string) => {
+    setSelectedForScanIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const toggleGroupScanCheckboxes = (groupItems: typeof enrichedManifests) => {
+    const portalLinked = groupItems.filter((m) => m.portal_site_id);
+    if (portalLinked.length === 0) return;
+    const allChecked = portalLinked.every((m) => selectedForScanIds[m.id]);
+    setSelectedForScanIds((prev) => {
+      const next = { ...prev };
+      for (const m of portalLinked) {
+        next[m.id] = !allChecked;
+      }
+      return next;
+    });
+  };
+
+  // --- INTEGRATED SYNC HANDLERS (MULTI-PC AWARE) ---
+  const ensureWorkerReady = (): boolean => {
+    if (workerStatus === 'offline') {
+      showNotice(
+        'err',
+        'No online DP Automation Worker PC detected. Start "npm run worker" on an office PC first.'
+      );
+      return false;
+    }
+    if (targetWorkerId !== 'AUTO') {
+      const targetPc = workers.find((w) => w.worker_id === targetWorkerId);
+      if (targetPc && targetPc.status === 'offline') {
+        showNotice(
+          'err',
+          `Selected PC "${targetPc.worker_name}" is currently Offline. Switch Target PC to Auto or start its worker.`
+        );
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const handleTriggerSmartSync = async () => {
+    if (!ensureWorkerReady()) return;
+    if (!scanSiteId) {
+      showNotice('err', 'Please select a portal first.');
+      return;
+    }
+    try {
+      setActiveJobs([]);
+      const res = await callApi('trigger_smart_sync', {
+        site_id: scanSiteId,
+        validity_scope: smartValidityScope,
+        beneficiary_report_name: scanBeneficiaryReport || undefined,
+        target_worker_id: targetWorkerId,
+        show_browser: showBrowser,
+      });
+      setActiveJobIds(res.job_ids || (res.job?.id ? [res.job.id] : []));
+      showNotice(
+        'ok',
+        `Smart Sync started for ${siteNameById(scanSiteId)} (HTML Catalog + ${
+          smartValidityScope === 'new_only'
+            ? 'New Manifests Only'
+            : smartValidityScope === 'all'
+            ? 'All Manifests'
+            : 'New & Active Manifests'
+        }).`
+      );
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  const handleTriggerCatalogOnlySync = async () => {
+    if (!ensureWorkerReady()) return;
+    if (!scanSiteId) {
+      showNotice('err', 'Please select a portal first.');
+      return;
+    }
+    try {
+      setActiveJobs([]);
+      const res = await callApi('trigger_catalog_sync', {
+        site_id: scanSiteId,
+        target_worker_id: targetWorkerId,
+        show_browser: showBrowser,
+      });
+      setActiveJobIds(res.job_ids || (res.job?.id ? [res.job.id] : []));
+      showNotice('ok', `Whole HTML Catalog sync started for ${siteNameById(scanSiteId)}.`);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  const handleTriggerValidityScan = async (
+    scanMode: 'all_or_dp' | 'active_only' | 'selected_checked'
+  ) => {
+    if (!ensureWorkerReady()) return;
+
+    if (scanMode === 'selected_checked') {
+      if (selectedScanManifests.length === 0) {
+        showNotice('err', 'Check at least one portal-linked manifest below to scan.');
+        return;
+      }
+
+      const bySite = new Map<string, string[]>();
+      for (const m of selectedScanManifests) {
+        const sId = m.portal_site_id!;
+        const list = bySite.get(sId) || [];
+        const name = (m.portal_manifest_name || m.title).trim();
+        if (name && !list.includes(name)) list.push(name);
+        bySite.set(sId, list);
+      }
+
+      const site_batches = Array.from(bySite.entries()).map(([sId, names]) => ({
+        site_id: sId,
+        beneficiary_report_name: sId === scanSiteId ? scanBeneficiaryReport || undefined : undefined,
+        target_manifests: names,
+      }));
+
+      try {
+        setActiveJobs([]);
+        const res = await callApi('trigger_validity_sync', {
+          site_batches,
+          target_worker_id: targetWorkerId,
+          show_browser: showBrowser,
+        });
+        setActiveJobIds(res.job_ids || []);
+        showNotice('ok', res.message);
+      } catch (err: any) {
+        showNotice('err', err.message);
+      }
+      return;
+    }
+
+    if (!scanSiteId) {
+      showNotice('err', 'Please select a portal to scan.');
+      return;
+    }
+
+    if (scanMode === 'active_only') {
+      const activeNames = enrichedManifests
+        .filter((m) => {
+          if (m.portal_site_id !== scanSiteId || !m.portal_manifest_name) return false;
+          if (!m.effectiveActive) return false;
+          if (scanDpId !== 'ALL' && m.distribution_point_id !== scanDpId) return false;
+          return true;
+        })
+        .map((m) => m.portal_manifest_name as string);
+
+      if (activeNames.length === 0) {
+        showNotice(
+          'err',
+          `No active manifests found for ${siteNameById(scanSiteId)}${
+            scanDpId !== 'ALL' ? ` (${dpNameById(scanDpId)})` : ''
+          } in ${periodLabel}.`
+        );
+        return;
+      }
+
+      try {
+        setActiveJobs([]);
+        const res = await callApi('trigger_validity_sync', {
+          site_id: scanSiteId,
+          beneficiary_report_name: scanBeneficiaryReport || undefined,
+          target_manifests: activeNames,
+          target_worker_id: targetWorkerId,
+          show_browser: showBrowser,
+        });
+        setActiveJobIds(res.job_ids || (res.job?.id ? [res.job.id] : []));
+        showNotice(
+          'ok',
+          `Refreshing ${activeNames.length} active manifest(s) (${periodLabel})...`
+        );
+      } catch (err: any) {
+        showNotice('err', err.message);
+      }
+      return;
+    }
+
+    try {
+      setActiveJobs([]);
+      const res = await callApi('trigger_validity_sync', {
+        site_id: scanSiteId,
+        filter_dp_id: scanDpId !== 'ALL' ? scanDpId : undefined,
+        beneficiary_report_name: scanBeneficiaryReport || undefined,
+        target_worker_id: targetWorkerId,
+        show_browser: showBrowser,
+      });
+      setActiveJobIds(res.job_ids || (res.job?.id ? [res.job.id] : []));
+      showNotice(
+        'ok',
+        scanDpId !== 'ALL'
+          ? `DP-scoped validity scan started for ${dpNameById(scanDpId)} on ${siteNameById(
+              scanSiteId
+            )} (${res.matched_count || ''} manifests).`
+          : `Full Page-1 validity scan started for ${siteNameById(scanSiteId)}.`
+      );
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  // Universal Routing Handlers
+  const handleSaveCampRouting = async (campId: string) => {
+    const edit = campRoutingEdits[campId];
+    if (!edit) return;
+    setSavingCampId(campId);
+    try {
+      const res = await callApi('save_camp_routing', {
+        id: campId,
+        distribution_point_id: edit.dpId || null,
+        keywords_text: edit.keywords,
+      });
+      await fetchData();
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    } finally {
+      setSavingCampId(null);
+    }
+  };
+
+  const resetTypeRuleForm = () => {
+    setEditingTypeId(null);
+    setTypeNameInput('');
+    setTypeKeywordsInput('');
+    setTypeDefaultCatInput('manual_only');
+    setTypeDefaultReportInput('');
+    setTypeDefaultProdRows([]);
+    setTypeProductSearch('');
+    setSelectedSnippet('');
+  };
+
+  const loadTypeIntoEditor = (t: ManifestTypeItem) => {
+    setEditingTypeId(t.id);
+    setTypeNameInput(t.name);
+    setTypeKeywordsInput((t.match_keywords || []).join(', '));
+    setTypeDefaultCatInput(t.default_report_category || 'manual_only');
+    setTypeDefaultReportInput(t.default_source_daily_report || '');
+    setTypeDefaultProdRows(
+      defaultProductsForType(t.id).map((p) => ({
+        id: p.id,
+        product_id: p.product_id,
+        qty_per_hh: Number(p.qty_per_hh) || 1,
+        report_column_header: p.report_column_header || '',
+      }))
+    );
+    setSelectedSnippet('');
+  };
+
+  const appendKeywordToTypeInput = (kw: string) => {
+    const clean = kw.trim();
+    if (!clean) return;
+    const existing = typeKeywordsInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (existing.some((s) => s.toLowerCase() === clean.toLowerCase())) return;
+    setTypeKeywordsInput([...existing, clean].join(', '));
+  };
+
+  const handleSaveTypeRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!typeNameInput.trim()) return;
+    setSavingTypeRule(true);
+    try {
+      const res = await callApi('save_manifest_type_rule', {
+        id: editingTypeId,
+        name: typeNameInput,
+        keywords_text: typeKeywordsInput,
+        default_report_category: typeDefaultCatInput,
+        default_source_daily_report: typeDefaultReportInput,
+        default_products: typeDefaultProdRows,
+      });
+      await fetchData();
+      resetTypeRuleForm();
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    } finally {
+      setSavingTypeRule(false);
+    }
+  };
+
+  const handleExecuteUniversalRouting = async () => {
+    setApplyingRules(true);
+    try {
+      const res = await callApi('apply_universal_rules', {
+        mode: applyMode,
+        include_inactive: applyIncludeInactive,
+      });
+      await fetchData();
+      setApplyModalOpen(false);
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    } finally {
+      setApplyingRules(false);
+    }
+  };
+
+  // Manifest Review Modal Handlers
+  const openEditModal = (m: MasterManifest | null) => {
+    setProductSearchFilter('');
+    if (m) {
+      setFormId(m.id);
+      setFormTitle(m.title || '');
+      setFormCode(m.manifest_code || '');
+      setFormPortalSiteId(m.portal_site_id || '');
+      setFormPortalManifestName(m.portal_manifest_name || '');
+      setFormCampId(m.camp_id || '');
+      setFormDpId(m.distribution_point_id || '');
+      setFormManifestType(m.manifest_type || '');
+      setFormOtherTypeDesc(m.other_type_desc || '');
+      setFormValidFrom(m.valid_from || '');
+      setFormValidTo(m.valid_to || '');
+      setFormStatusOverride(m.status_override || 'auto');
+      setFormReportCategory(m.report_category || 'manual_only');
+      setFormSourceDailyReport(m.source_daily_report_name || '');
+      setFormTargetTotal(m.target_total || 0);
+      setFormProductRules(
+        itemsForManifest(m.id).map((it) => ({
+          id: it.id,
+          product_id: it.product_id,
+          qty_per_hh: Number(it.qty_per_hh) || 1,
+          report_column_header: it.report_column_header || '',
+          target_qty: it.target_qty || 0,
+          distributed_qty: it.distributed_qty || 0,
+        }))
+      );
+    } else {
+      setFormId(null);
+      setFormTitle('');
+      setFormCode('');
+      setFormPortalSiteId('');
+      setFormPortalManifestName('');
+      setFormCampId('');
+      setFormDpId('');
+      setFormManifestType('');
+      setFormOtherTypeDesc('');
+      setFormValidFrom(selectedDate || todayDhaka);
+      setFormValidTo('');
+      setFormStatusOverride('auto');
+      setFormReportCategory('manual_only');
+      setFormSourceDailyReport('');
+      setFormTargetTotal(0);
+      setFormProductRules([]);
+    }
+    setEditModalOpen(true);
+  };
+
+  const applySelectedTypeDefaultsToForm = (typeName: string, forceReplaceProducts: boolean) => {
+    const typeRow = manifestTypes.find(
+      (t) => t.name.toLowerCase() === typeName.trim().toLowerCase()
+    );
+    if (!typeRow) return;
+
+    if (typeRow.default_report_category) {
+      setFormReportCategory(typeRow.default_report_category);
+    }
+    if (typeRow.default_source_daily_report) {
+      setFormSourceDailyReport(typeRow.default_source_daily_report);
+    }
+
+    const defProds = defaultProductsForType(typeRow.id);
+    if (defProds.length > 0 && (forceReplaceProducts || formProductRules.length === 0)) {
+      setFormProductRules(
+        defProds.map((dp) => ({
+          product_id: dp.product_id,
+          qty_per_hh: Number(dp.qty_per_hh) || 1,
+          report_column_header: dp.report_column_header || '',
+          target_qty:
+            typeRow.default_report_category === 'column_mapped'
+              ? 0
+              : Math.round((formTargetTotal || 0) * (Number(dp.qty_per_hh) || 1)),
+        }))
+      );
+    }
+  };
+
+  const handleSaveManifest = async (reviewStatus: 'pending_review' | 'approved') => {
+    if (!formTitle.trim()) {
+      showNotice('err', 'Manifest title is required.');
+      return;
+    }
+    setSavingManifest(true);
+    try {
+      const res = await callApi('save_manifest', {
+        id: formId,
+        title: formTitle,
+        manifest_code: formCode,
+        portal_site_id: formPortalSiteId || null,
+        portal_manifest_name: formPortalManifestName || null,
+        camp_id: formCampId || null,
+        distribution_point_id: formDpId || null,
+        manifest_type: formManifestType || null,
+        other_type_desc: formManifestType === 'Other' ? formOtherTypeDesc : null,
+        valid_from: formValidFrom || null,
+        valid_to: formValidTo || null,
+        status_override: formStatusOverride,
+        review_status: reviewStatus,
+        report_category: formReportCategory,
+        source_daily_report_name: formSourceDailyReport || null,
+        target_total: formTargetTotal,
+        items: formProductRules,
+      });
+      await fetchData();
+      setEditModalOpen(false);
+      showNotice('ok', res.message || 'Saved successfully.');
+    } catch (err: any) {
+      showNotice('err', err.message);
+    } finally {
+      setSavingManifest(false);
+    }
+  };
+
+  const handleQuickApprove = async (ids: string[]) => {
+    try {
+      const res = await callApi('approve_manifests', { ids });
+      await fetchData();
+      setBulkApproveIds(null);
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  const handleQuickStatusOverride = async (
+    m: MasterManifest,
+    nextOverride: 'auto' | 'force_active' | 'force_inactive'
+  ) => {
+    try {
+      const res = await callApi('update_status_override', {
+        id: m.id,
+        status_override: nextOverride,
+        valid_from: m.valid_from,
+        valid_to: m.valid_to,
+      });
+      await fetchData();
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  // Protected Delete Modal Handlers
+  const openDeleteModal = (target: {
+    kind: 'manifest' | 'manifest_type';
+    id: string;
+    label: string;
+  }) => {
+    setDeleteTarget(target);
+    setDeleteError('');
+    setDeleteTypedConfirm('');
+    setDeletePassInput(deleteUnlocked ? deletePasswordSession : '');
+    setDeleteStep(deleteUnlocked ? 2 : 1);
+    setDeleteSubmitting(false);
+  };
+
+  const handleVerifyDeletePass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteError('');
+    setDeleteSubmitting(true);
+    try {
+      await callApi('verify_master_password', {}, deletePassInput);
+      setDeletePasswordSession(deletePassInput);
+      setDeleteUnlocked(true);
+      setDeleteStep(2);
+    } catch (err: any) {
+      setDeleteError(err.message || 'Invalid master password.');
+    } finally {
+      setDeleteSubmitting(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleteError('');
+    setDeleteSubmitting(true);
+    try {
+      const actionName =
+        deleteTarget.kind === 'manifest_type' ? 'delete_manifest_type' : 'delete_manifest';
+      const res = await callApi(
+        actionName,
+        { id: deleteTarget.id },
+        deletePasswordSession || deletePassInput
+      );
+      await fetchData();
+      setDeleteTarget(null);
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      setDeleteError(err.message || 'Delete failed.');
+    } finally {
+      setDeleteSubmitting(false);
+    }
+  };
+
+  const groupedManifestSections = (() => {
+    const groups: {
+      groupKey: string;
+      dpName: string;
+      linkedCampsLabel: string;
+      isUnassigned: boolean;
+      items: typeof filteredManifests;
+    }[] = [];
+
+    const byKey = new Map<string, typeof filteredManifests>();
+    for (const m of filteredManifests) {
+      const key = m.distribution_point_id || 'UNASSIGNED';
+      const list = byKey.get(key) || [];
+      list.push(m);
+      byKey.set(key, list);
+    }
+
+    const unassigned = byKey.get('UNASSIGNED');
+    if (unassigned && unassigned.length > 0) {
+      unassigned.sort((a, b) => Number(b.effectiveActive) - Number(a.effectiveActive));
+      groups.push({
+        groupKey: 'UNASSIGNED',
+        dpName: 'Unassigned DP / Needs Manual Routing',
+        linkedCampsLabel: 'Assign Camp / DP manually or apply Universal Rules',
+        isUnassigned: true,
+        items: unassigned,
+      });
+    }
+
+    for (const dp of dps) {
+      const list = byKey.get(dp.id);
+      if (!list || list.length === 0) continue;
+      list.sort((a, b) => {
+        if (a.effectiveActive !== b.effectiveActive) return a.effectiveActive ? -1 : 1;
+        return (a.sort_order || 9999) - (b.sort_order || 9999);
+      });
+      const mappedCampNames = camps
+        .filter((c) => c.distribution_point_id === dp.id)
+        .map((c) => c.camp_name);
+      groups.push({
+        groupKey: dp.id,
+        dpName: dp.name,
+        linkedCampsLabel:
+          mappedCampNames.length > 0
+            ? `Linked Camps: ${mappedCampNames.join(', ')}`
+            : dp.code || 'Distribution Point',
+        isUnassigned: false,
+        items: list,
+      });
+    }
+
+    return groups;
+  })();
+
+  const visiblePendingIds = filteredManifests
+    .filter((m) => m.review_status === 'pending_review')
+    .map((m) => m.id);
+
+  const typeEditorKeywordsArray = typeKeywordsInput
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+
+  const liveTypeMatchPreview = (() => {
+    const kws = [...typeEditorKeywordsArray];
+    if (typeNameInput.trim()) kws.push(typeNameInput.trim());
+    const cleanLower = kws.map((k) => k.toLowerCase()).filter(Boolean);
+    if (cleanLower.length === 0) return [];
+    return manifests.filter((m) => {
+      const txt = (m.portal_manifest_name || m.title || '').toLowerCase();
+      return cleanLower.some((kw) => txt.includes(kw));
+    });
+  })();
+
+  const selectedSampleManifest =
+    manifests.find((m) => m.id === sampleManifestId) || manifests[0] || null;
+  const sampleManifestTokens = selectedSampleManifest
+    ? splitManifestTokens(selectedSampleManifest.portal_manifest_name || selectedSampleManifest.title)
+    : [];
+
+  const filteredProductsForManifestModal = productSearchFilter.trim()
+    ? products.filter(
+        (p) =>
+          p.name.toLowerCase().includes(productSearchFilter.trim().toLowerCase()) ||
+          (p.code || '').toLowerCase().includes(productSearchFilter.trim().toLowerCase())
+      )
+    : products;
+
+  const filteredProductsForTypeModal = typeProductSearch.trim()
+    ? products.filter(
+        (p) =>
+          p.name.toLowerCase().includes(typeProductSearch.trim().toLowerCase()) ||
+          (p.code || '').toLowerCase().includes(typeProductSearch.trim().toLowerCase())
+      )
+    : products;
+
+  const dailyReportsForFormPortal = formPortalSiteId
+    ? catalogReports.filter((r) => r.site_id === formPortalSiteId)
+    : catalogReports;
+
+  const matchedFormTypeRow = manifestTypes.find(
+    (t) => formManifestType && t.name.toLowerCase() === formManifestType.toLowerCase()
+  );
+  const matchedFormTypeDefaults = matchedFormTypeRow
+    ? defaultProductsForType(matchedFormTypeRow.id)
+    : [];
+
+  const allConsoleLogs = activeJobs.flatMap((j) =>
+    (j.logs || []).map((l) => ({
+      time: l.time,
+      message: l.message,
+    }))
+  );
+  const claimedWorkerNames = Array.from(
+    new Set(activeJobs.map((j) => j.claimed_by_worker).filter(Boolean))
+  ).join(', ');
+
+  const refDateForRemaining = validityMode === 'date' ? selectedDate : todayDhaka;
+
+  const workerBadgeColor =
+    workerStatus === 'online'
+      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      : workerStatus === 'busy'
+      ? 'bg-amber-100 text-amber-800 border-amber-300'
+      : 'bg-rose-100 text-rose-800 border-rose-300';
+
+  return (
+    <div className="min-h-screen bg-slate-50 p-3 sm:p-4 md:p-6 text-slate-800">
+      <div className="w-full max-w-[1680px] mx-auto space-y-4">
+        {/* Top Bar */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+          <div>
+            <h1 className="text-xl font-bold text-slate-900">
+              DP Master Manifest Registry &amp; Integrated Sync Hub
+            </h1>
+            <p className="text-xs text-slate-500">
+              One-click Smart Sync (HTML Catalog + Validity), Multi-PC worker routing, Universal Auto-Routing, and dynamic Date/Month validity
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`text-xs font-semibold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
+            >
+              {onlineWorkerCount > 0
+                ? `Workers: ${onlineWorkerCount} Online${workerStatus === 'busy' ? ' (Syncing)' : ''}`
+                : workerStatus === 'online'
+                ? 'Worker: Online'
+                : workerStatus === 'busy'
+                ? 'Worker: Syncing...'
+                : 'Workers: Offline'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setApplyModalOpen(true)}
+              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-500 text-white hover:bg-amber-600"
+            >
+              ⚡ Apply Universal Rules
+            </button>
+            <button
+              type="button"
+              onClick={() => openEditModal(null)}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+            >
+              + Manual Manifest
+            </button>
+            <Link
+              href="/automation/dp-daily-report"
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700"
+            >
+              Daily Report Generator
+            </Link>
+            <Link
+              href="/automation/gdt-live"
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+            >
+              DP Live Reports
+            </Link>
+            <Link
+              href="/automation/gdt-setup"
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+            >
+              DP Setup &amp; Vault
+            </Link>
+          </div>
+        </div>
+
+        {notice && (
+          <div
+            className={`px-4 py-2.5 rounded-lg text-sm font-medium border flex items-center justify-between gap-2 ${
+              notice.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="text-xs font-bold opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {/* Workspace Tabs */}
+        <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
+          <button
+            type="button"
+            onClick={() => setActiveWorkspaceTab('registry')}
+            className={`px-4 py-2 text-sm font-bold rounded-lg transition ${
+              activeWorkspaceTab === 'registry'
+                ? 'bg-slate-900 text-white'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            1. Camp / DP Manifest Registry ({activeTotalCount} Active • {periodLabel})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveWorkspaceTab('routing')}
+            className={`px-4 py-2 text-sm font-bold rounded-lg transition ${
+              activeWorkspaceTab === 'routing'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            2. Universal Auto-Routing &amp; Default Products ({manifestTypes.length} Types)
+          </button>
+        </div>
+
+        {/* TAB 1: CAMP / DP GROUPED REGISTRY + INTEGRATED SYNC HUB */}
+        {activeWorkspaceTab === 'registry' && (
+          <div className="space-y-4">
+            {/* INTEGRATED SYNC HUB (Multi-PC Target PC + 3 Sync Modes) */}
+            <div className="bg-white border-2 border-indigo-200 rounded-xl p-4 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">
+                    Integrated Portal Sync Hub (Master Manifests + DP Live Catalog)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Run Smart Sync to keep both pages synchronized in one click, or run Validity-Only / Whole HTML Catalog independently.
+                  </p>
+                </div>
+
+                {/* Multi-PC Target Selector + Catalog Timestamp + Show Browser */}
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-slate-600">Target PC:</span>
+                    <select
+                      value={targetWorkerId}
+                      onChange={(e) => setTargetWorkerId(e.target.value)}
+                      className="text-xs font-bold px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900"
+                    >
+                      <option value="AUTO">Auto (Any Free PC)</option>
+                      {workers.map((w) => (
+                        <option key={w.worker_id} value={w.worker_id}>
+                          {w.worker_name} ({w.status.toUpperCase()})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {selectedScanSiteObj && (
+                    <span className="text-[11px] text-slate-500 bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-200">
+                      {selectedScanSiteObj.site_name} Catalog:{' '}
+                      <strong className="text-slate-700">
+                        {formatDhakaTime(selectedScanSiteObj.last_catalog_synced_at)}
+                      </strong>
+                    </span>
+                  )}
+
+                  <label className="flex items-center gap-1.5 text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showBrowser}
+                      onChange={(e) => setShowBrowser(e.target.checked)}
+                    />
+                    Show Browser
+                  </label>
+                </div>
+              </div>
+
+              {/* 3 Sync Mode Selector Tabs */}
+              <div className="flex flex-wrap gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setSyncModeTab('smart')}
+                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition ${
+                    syncModeTab === 'smart'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  ⚡ Smart Sync (HTML Catalog + Validity)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSyncModeTab('validity_only')}
+                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition ${
+                    syncModeTab === 'validity_only'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  Manifest Validity Only (Details Beneficiary)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSyncModeTab('catalog_only')}
+                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition ${
+                    syncModeTab === 'catalog_only'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  Whole Catalog HTML Only (Reports &amp; Dropdowns)
+                </button>
+              </div>
+
+              {/* Mode 1: Smart Sync Controls */}
+              {syncModeTab === 'smart' && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <select
+                    value={scanSiteId}
+                    onChange={(e) => {
+                      setScanSiteId(e.target.value);
+                      setScanBeneficiaryReport('');
+                    }}
+                    className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[140px]"
+                  >
+                    {sites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Portal: {s.site_name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={smartValidityScope}
+                    onChange={(e) => setSmartValidityScope(e.target.value as any)}
+                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[240px]"
+                  >
+                    <option value="new_and_active">
+                      Stage 2: New + Active Manifests (Fast &amp; Recommended)
+                    </option>
+                    <option value="new_only">
+                      Stage 2: New / Unscanned Manifests Only (Fastest)
+                    </option>
+                    <option value="all">Stage 2: Full Validity Re-Scan of All Manifests</option>
+                  </select>
+
+                  <select
+                    value={scanBeneficiaryReport}
+                    onChange={(e) => setScanBeneficiaryReport(e.target.value)}
+                    className="text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[220px]"
+                  >
+                    <option value="">Auto-detect Details Beneficiary Report</option>
+                    {beneficiaryReportsForScanSite.map((r) => (
+                      <option key={r.id} value={r.report_name}>
+                        {r.report_name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={handleTriggerSmartSync}
+                    disabled={activeJobIds.length > 0 || !scanSiteId}
+                    className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {activeJobIds.length > 0
+                      ? 'Syncing...'
+                      : `Run Smart Sync (${siteNameById(scanSiteId)})`}
+                  </button>
+                </div>
+              )}
+
+              {/* Mode 2: Manifest Validity Only Controls */}
+              {syncModeTab === 'validity_only' && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <select
+                    value={scanSiteId}
+                    onChange={(e) => {
+                      setScanSiteId(e.target.value);
+                      setScanBeneficiaryReport('');
+                    }}
+                    className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[130px]"
+                  >
+                    {sites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Portal: {s.site_name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={scanDpId}
+                    onChange={(e) => setScanDpId(e.target.value)}
+                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50/40 text-slate-900 min-w-[200px]"
+                  >
+                    <option value="ALL">Scan Scope: All DPs (Full Portal)</option>
+                    {dps.map((dp) => (
+                      <option key={dp.id} value={dp.id}>
+                        Only DP: {dp.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={scanBeneficiaryReport}
+                    onChange={(e) => setScanBeneficiaryReport(e.target.value)}
+                    className="text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[210px]"
+                  >
+                    <option value="">Auto-detect Details Beneficiary Report</option>
+                    {beneficiaryReportsForScanSite.map((r) => (
+                      <option key={r.id} value={r.report_name}>
+                        {r.report_name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerValidityScan('all_or_dp')}
+                    disabled={activeJobIds.length > 0 || !scanSiteId}
+                    className="text-xs font-bold px-3.5 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {activeJobIds.length > 0
+                      ? 'Scanning...'
+                      : scanDpId !== 'ALL'
+                      ? `Scan Only ${dpNameById(scanDpId)}`
+                      : 'Scan All Manifests'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerValidityScan('active_only')}
+                    disabled={activeJobIds.length > 0 || !scanSiteId}
+                    className="text-xs font-bold px-3 py-2 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
+                  >
+                    Refresh Active ({periodLabel})
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerValidityScan('selected_checked')}
+                    disabled={activeJobIds.length > 0 || selectedScanManifests.length === 0}
+                    className="text-xs font-bold px-3.5 py-2 rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40"
+                  >
+                    Scan Checked ({selectedScanManifests.length})
+                  </button>
+                </div>
+              )}
+
+              {/* Mode 3: Whole Catalog HTML Only Controls */}
+              {syncModeTab === 'catalog_only' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={scanSiteId}
+                      onChange={(e) => setScanSiteId(e.target.value)}
+                      className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[140px]"
+                    >
+                      {sites.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          Portal: {s.site_name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleTriggerCatalogOnlySync}
+                      disabled={activeJobIds.length > 0 || !scanSiteId}
+                      className="text-xs font-bold px-4 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {activeJobIds.length > 0
+                        ? 'Syncing Catalog...'
+                        : `Sync Whole HTML Catalog (${siteNameById(scanSiteId)})`}
+                    </button>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    Scans all report dropdowns &amp; direct summary reports without opening Beneficiary Page-1.
+                  </span>
+                </div>
+              )}
+
+              {syncModeTab !== 'validity_only' && selectedScanManifests.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-amber-900">
+                    {selectedScanManifests.length} manifest(s) checked below for targeted validity refresh.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleTriggerValidityScan('selected_checked')}
+                      disabled={activeJobIds.length > 0}
+                      className="text-xs font-bold px-3.5 py-1.5 rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40"
+                    >
+                      Scan Checked ({selectedScanManifests.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedForScanIds({})}
+                      className="text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+                    >
+                      Clear Checks
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {allConsoleLogs.length > 0 && (
+                <div className="bg-slate-900 text-slate-100 rounded-xl p-3.5 text-xs font-mono">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <span className="font-bold text-emerald-400">
+                      Live Sync Log ({activeJobIds.length > 0 ? 'Running' : 'Finished'}
+                      {claimedWorkerNames ? ` • PC: ${claimedWorkerNames}` : ''})
+                    </span>
+                    {activeJobIds.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveJobs([])}
+                        className="text-slate-400 hover:text-white"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-48 overflow-y-auto space-y-1">
+                    {allConsoleLogs.map((l, i) => (
+                      <div key={i} className="[overflow-wrap:anywhere]">
+                        <span className="text-slate-400">[{l.time}]</span> {l.message}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* DYNAMIC DATE & WHOLE MONTH VALIDITY SWITCHER BAR */}
+            <div className="bg-white border border-emerald-200 rounded-xl p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-xs font-extrabold uppercase text-emerald-900">
+                  Active Status Period:
+                </span>
+                <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setValidityMode('date')}
+                    className={`px-3 py-1 rounded-md font-bold transition ${
+                      validityMode === 'date'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    Specific Date
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setValidityMode('month')}
+                    className={`px-3 py-1 rounded-md font-bold transition ${
+                      validityMode === 'month'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    Whole Month
+                  </button>
+                </div>
+
+                {validityMode === 'date' ? (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="date"
+                      value={selectedDate}
+                      onChange={(e) => setSelectedDate(e.target.value)}
+                      className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
+                    />
+                    {selectedDate !== todayDhaka && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDate(todayDhaka)}
+                        className="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+                      >
+                        Today ({todayDhaka})
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="month"
+                      value={selectedMonth}
+                      onChange={(e) => setSelectedMonth(e.target.value)}
+                      className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
+                    />
+                    <span className="text-[11px] text-emerald-800 font-semibold">
+                      Valid anytime in {getMonthBounds(selectedMonth).label}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400 font-semibold mr-1">Active by Portal:</span>
+                {portalBreakdown.map((pb) => (
+                  <button
+                    key={pb.id}
+                    type="button"
+                    onClick={() => setPortalFilter(portalFilter === pb.id ? 'ALL' : pb.id)}
+                    className={`px-2.5 py-1 rounded-full font-bold border transition ${
+                      portalFilter === pb.id
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'
+                    }`}
+                  >
+                    {pb.name}: {pb.active} Active / {pb.inactive} Inact.
+                  </button>
+                ))}
+                {manualOnlyAll.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setPortalFilter(portalFilter === 'MANUAL' ? 'ALL' : 'MANUAL')}
+                    className={`px-2.5 py-1 rounded-full font-bold border transition ${
+                      portalFilter === 'MANUAL'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                    }`}
+                  >
+                    Manual: {manualOnlyActive} Active
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* KPI Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="bg-white border border-emerald-200 rounded-xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-semibold text-emerald-700 uppercase">
+                  Active ({portalFilter === 'ALL' ? 'All Portals' : portalFilter === 'MANUAL' ? 'Manual' : siteNameById(portalFilter)} • {periodLabel})
+                </span>
+                <p className="text-2xl font-extrabold text-emerald-900 mt-1">{activeTotalCount}</p>
+              </div>
+              <div className="bg-white border border-amber-200 rounded-xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-semibold text-amber-700 uppercase">
+                  Pending Review
+                </span>
+                <p className="text-2xl font-extrabold text-amber-900 mt-1">{pendingReviewCount}</p>
+              </div>
+              <div className="bg-white border border-rose-200 rounded-xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-semibold text-rose-700 uppercase">
+                  Active Missing DP / Type / Product
+                </span>
+                <p className="text-2xl font-extrabold text-rose-900 mt-1">
+                  {unassignedOrUnmappedCount}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-semibold text-slate-500 uppercase">
+                  Inactive for {periodLabel}
+                </span>
+                <p className="text-2xl font-extrabold text-slate-700 mt-1">{inactiveTotalCount}</p>
+              </div>
+            </div>
+
+            {/* Camp / DP Selector Dropdown, Select All Active & Filters */}
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="text-xs font-extrabold uppercase text-slate-600">
+                    Camp / DP View:
+                  </label>
+                  <select
+                    value={selectedDpDropdown}
+                    onChange={(e) => setSelectedDpDropdown(e.target.value)}
+                    className="text-sm font-bold px-3 py-2 rounded-lg border-2 border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[260px]"
+                  >
+                    <option value="ALL_GROUPED">
+                      All Camps / DPs (Grouped by DP — {filteredManifests.length})
+                    </option>
+                    {(dpCountsMap.get('UNASSIGNED')?.total || 0) > 0 && (
+                      <option value="UNASSIGNED">
+                        ⚠ Unassigned / Needs Routing ({dpCountsMap.get('UNASSIGNED')?.total || 0})
+                      </option>
+                    )}
+                    {dps.map((dp) => {
+                      const stats = dpCountsMap.get(dp.id);
+                      const count = stats?.total || 0;
+                      const warn = stats?.needsMapping || 0;
+                      return (
+                        <option key={dp.id} value={dp.id}>
+                          {dp.name} ({count} manifests{warn > 0 ? ` • ${warn} need mapping` : ''})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleSelectAllActive}
+                    disabled={visibleActivePortalManifests.length === 0}
+                    className={`text-xs font-bold px-3 py-2 rounded-lg border transition disabled:opacity-40 ${
+                      allVisibleActiveChecked
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                    }`}
+                  >
+                    {allVisibleActiveChecked
+                      ? `✓ Unselect All Active (${visibleActivePortalManifests.length})`
+                      : `Select All Active Manifests (${visibleActivePortalManifests.length})`}
+                  </button>
+
+                  <label className="flex items-center gap-2 text-xs font-semibold px-3 py-2 rounded-lg border border-slate-300 bg-slate-50 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showInactive}
+                      onChange={(e) => setShowInactive(e.target.checked)}
+                    />
+                    Show Inactive ({inactiveTotalCount})
+                  </label>
+
+                  {visiblePendingIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setBulkApproveIds(visiblePendingIds)}
+                      className="text-xs font-bold px-3 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                    >
+                      Approve Visible Pending ({visiblePendingIds.length})
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 pt-1 border-t border-slate-100">
+                <input
+                  type="text"
+                  value={searchText}
+                  onChange={(e) => setSearchText(e.target.value)}
+                  placeholder="Search manifest name, camp, DP, or type..."
+                  className="lg:col-span-4 text-xs px-3 py-2 border border-slate-300 rounded-lg"
+                />
+                <select
+                  value={portalFilter}
+                  onChange={(e) => setPortalFilter(e.target.value)}
+                  className="lg:col-span-2 text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                >
+                  <option value="ALL">All Portals</option>
+                  {sites.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      Portal: {s.site_name}
+                    </option>
+                  ))}
+                  <option value="MANUAL">Manual / Legacy</option>
+                </select>
+                <select
+                  value={typeFilter}
+                  onChange={(e) => setTypeFilter(e.target.value)}
+                  className="lg:col-span-3 text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="ALL">All Manifest Types</option>
+                  <option value="MISSING">⚠ Unassigned Type Only</option>
+                  {manifestTypes.map((t) => (
+                    <option key={t.id} value={t.name}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={issueFilter}
+                  onChange={(e) => setIssueFilter(e.target.value as any)}
+                  className="lg:col-span-3 text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="all">Filter: All Items</option>
+                  <option value="needs_mapping">⚠ Needs Mapping (Missing DP / Type / Products)</option>
+                  <option value="pending_review">Pending Review Only</option>
+                  <option value="approved">Approved Only</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Camp / DP Grouped Manifest List */}
+            {loading ? (
+              <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+                Loading Master Manifest Registry...
+              </div>
+            ) : groupedManifestSections.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2 shadow-sm">
+                <p className="text-sm font-bold text-slate-700">
+                  No manifests match your current period ({periodLabel}) or filter selection
+                </p>
+                <p className="text-xs text-slate-500">
+                  Switch to &ldquo;Whole Month&rdquo;, pick an earlier date, toggle &ldquo;Show Inactive&rdquo;, or run Smart Sync above.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {groupedManifestSections.map((group) => {
+                  const isCollapsed = Boolean(collapsedDpGroups[group.groupKey]);
+                  const activeInGroup = group.items.filter((m) => m.effectiveActive).length;
+                  const needsFixInGroup = group.items.filter(
+                    (m) => !m.distribution_point_id || !m.manifest_type || m.mappedItems.length === 0
+                  ).length;
+                  const portalItemsInGroup = group.items.filter((m) => m.portal_site_id);
+                  const allGroupChecked =
+                    portalItemsInGroup.length > 0 &&
+                    portalItemsInGroup.every((m) => selectedForScanIds[m.id]);
+
+                  return (
+                    <div
+                      key={group.groupKey}
+                      className={`rounded-xl border overflow-hidden shadow-sm ${
+                        group.isUnassigned
+                          ? 'border-rose-300 bg-rose-50/20'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <div
+                        className={`px-4 py-3 flex flex-wrap items-center justify-between gap-2 border-b ${
+                          group.isUnassigned
+                            ? 'bg-rose-50 border-rose-200'
+                            : 'bg-slate-100/80 border-slate-200'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedDpGroups((prev) => ({
+                              ...prev,
+                              [group.groupKey]: !prev[group.groupKey],
+                            }))
+                          }
+                          className="flex flex-wrap items-center gap-2 text-left flex-1 min-w-0"
+                        >
+                          <span className="text-xs font-bold text-slate-500">
+                            {isCollapsed ? '▶' : '▼'}
+                          </span>
+                          <span
+                            className={`text-sm font-extrabold ${
+                              group.isUnassigned ? 'text-rose-900' : 'text-slate-900'
+                            }`}
+                          >
+                            {group.dpName}
+                          </span>
+                          <span className="text-xs text-slate-500">({group.linkedCampsLabel})</span>
+                        </button>
+
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] shrink-0">
+                          {portalItemsInGroup.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleGroupScanCheckboxes(group.items)}
+                              className="px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-700 hover:bg-amber-50 font-semibold"
+                            >
+                              {allGroupChecked
+                                ? 'Uncheck Group'
+                                : `Check Group (${portalItemsInGroup.length})`}
+                            </button>
+                          )}
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
+                            {activeInGroup} Active
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 font-semibold">
+                            {group.items.length} Total
+                          </span>
+                          {needsFixInGroup > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold">
+                              {needsFixInGroup} Need Mapping
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {!isCollapsed && (
+                        <div className="divide-y divide-slate-100">
+                          {group.items.map((m) => {
+                            const daysInfo = getDaysRemainingLabel(m.valid_to, refDateForRemaining);
+                            const catInfo =
+                              CATEGORY_LABELS[m.report_category] || CATEGORY_LABELS.manual_only;
+                            const pct =
+                              m.target_total > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(((m.delivered_count || 0) / m.target_total) * 100)
+                                  )
+                                : 0;
+                            const isCheckedForScan = Boolean(selectedForScanIds[m.id]);
+
+                            return (
+                              <div
+                                key={m.id}
+                                className={`p-4 transition ${
+                                  isCheckedForScan
+                                    ? 'bg-amber-50/70'
+                                    : m.effectiveActive
+                                    ? m.review_status === 'pending_review'
+                                      ? 'bg-amber-50/25'
+                                      : 'bg-white'
+                                    : 'bg-slate-50 opacity-80'
+                                }`}
+                              >
+                                <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-4">
+                                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                    {m.portal_site_id ? (
+                                      <input
+                                        type="checkbox"
+                                        checked={isCheckedForScan}
+                                        onChange={() => toggleScanCheckbox(m.id)}
+                                        title="Check to include in targeted validity/status scan"
+                                        className="mt-1 shrink-0 w-4 h-4 cursor-pointer"
+                                      />
+                                    ) : (
+                                      <span className="w-4 shrink-0" />
+                                    )}
+
+                                    <div className="space-y-2 min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span
+                                          className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
+                                            m.effectiveActive
+                                              ? 'bg-emerald-600 text-white'
+                                              : 'bg-slate-400 text-white'
+                                          }`}
+                                        >
+                                          {m.effectiveActive ? 'ACTIVE' : 'INACTIVE'}
+                                        </span>
+                                        <span
+                                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                            m.review_status === 'pending_review'
+                                              ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                          }`}
+                                        >
+                                          {m.review_status === 'pending_review'
+                                            ? 'Needs Review'
+                                            : 'Approved'}
+                                        </span>
+                                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-white">
+                                          {siteNameById(m.portal_site_id)}
+                                        </span>
+                                        <span
+                                          className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                            m.manifest_type
+                                              ? 'bg-sky-50 text-sky-900 border-sky-200'
+                                              : 'bg-rose-50 text-rose-700 border-rose-200'
+                                          }`}
+                                        >
+                                          Type: {m.manifest_type || 'Unassigned'}
+                                        </span>
+                                        <span
+                                          className={`text-[10px] font-bold px-2 py-0.5 rounded border ${catInfo.badge}`}
+                                        >
+                                          {catInfo.short}
+                                        </span>
+                                      </div>
+
+                                      <h3 className="text-sm font-bold text-slate-900 [overflow-wrap:anywhere]">
+                                        {m.title}
+                                      </h3>
+
+                                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                                        <span>
+                                          Camp:{' '}
+                                          <strong className="text-slate-800">
+                                            {campNameById(m.camp_id)}
+                                          </strong>
+                                        </span>
+                                        <span>
+                                          Validity:{' '}
+                                          <strong className="text-slate-900">
+                                            {m.valid_from || '?'} → {m.valid_to || '?'}
+                                          </strong>{' '}
+                                          <span
+                                            className={`ml-1 text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                              daysInfo.tone === 'ok'
+                                                ? 'bg-emerald-50 text-emerald-700'
+                                                : daysInfo.tone === 'warn'
+                                                ? 'bg-amber-100 text-amber-800'
+                                                : daysInfo.tone === 'expired'
+                                                ? 'bg-rose-50 text-rose-700'
+                                                : 'bg-slate-100 text-slate-500'
+                                            }`}
+                                          >
+                                            {daysInfo.text}
+                                          </span>
+                                        </span>
+                                        {m.source_daily_report_name && (
+                                          <span className="text-indigo-700">
+                                            Source: <strong>{m.source_daily_report_name}</strong>
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                        <span className="text-[11px] font-semibold text-slate-500">
+                                          Products:
+                                        </span>
+                                        {m.mappedItems.length === 0 ? (
+                                          <span className="text-[11px] text-rose-600 font-semibold">
+                                            Not mapped yet
+                                          </span>
+                                        ) : (
+                                          m.mappedItems.map((it, idx) => {
+                                            const prod = productById(it.product_id);
+                                            return (
+                                              <span
+                                                key={it.id || idx}
+                                                className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 font-medium"
+                                              >
+                                                {prod ? prod.name : 'Unknown'}
+                                                {m.report_category === 'column_mapped' &&
+                                                it.report_column_header
+                                                  ? ` [Col: ${it.report_column_header}]`
+                                                  : ` (×${it.qty_per_hh})`}
+                                              </span>
+                                            );
+                                          })
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="xl:w-[330px] shrink-0 space-y-2">
+                                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-2 space-y-1.5">
+                                      <div className="flex items-center justify-between text-[11px]">
+                                        <span className="font-bold text-slate-700">
+                                          Progress ({pct}%)
+                                        </span>
+                                        <span className="font-bold text-slate-900">
+                                          {m.delivered_count || 0} / {m.target_total || 0}
+                                        </span>
+                                      </div>
+                                      <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                                        <div
+                                          className="h-full bg-emerald-500"
+                                          style={{ width: `${pct}%` }}
+                                        />
+                                      </div>
+                                      <div className="grid grid-cols-3 gap-1 text-[10px]">
+                                        <div className="bg-white rounded px-1 py-0.5 border border-slate-100 text-center">
+                                          Del:{' '}
+                                          <strong className="text-emerald-700">
+                                            {m.delivered_count || 0}
+                                          </strong>
+                                        </div>
+                                        <div className="bg-white rounded px-1 py-0.5 border border-slate-100 text-center">
+                                          Pend:{' '}
+                                          <strong className="text-indigo-700">
+                                            {m.pending_count || 0}
+                                          </strong>
+                                        </div>
+                                        <div className="bg-white rounded px-1 py-0.5 border border-slate-100 text-center">
+                                          Lit:{' '}
+                                          <strong className="text-rose-700">
+                                            {m.litigation_count || 0}
+                                          </strong>
+                                        </div>
+                                      </div>
+                                      {m.last_status_synced_at && (
+                                        <p className="text-[10px] text-slate-400 text-right">
+                                          Synced: {formatDhakaTime(m.last_status_synced_at)}
+                                        </p>
+                                      )}
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditModal(m)}
+                                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                                      >
+                                        Review &amp; Edit
+                                      </button>
+                                      {m.review_status === 'pending_review' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleQuickApprove([m.id])}
+                                          className="text-xs font-bold px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                                        >
+                                          Approve
+                                        </button>
+                                      )}
+                                      <select
+                                        value={m.status_override}
+                                        onChange={(e) =>
+                                          handleQuickStatusOverride(m, e.target.value as any)
+                                        }
+                                        className="text-[11px] font-semibold px-2 py-1.5 rounded-lg border border-slate-300 bg-white"
+                                      >
+                                        <option value="auto">Auto Date</option>
+                                        <option value="force_active">Force Active</option>
+                                        <option value="force_inactive">Archive</option>
+                                      </select>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          openDeleteModal({
+                                            kind: 'manifest',
+                                            id: m.id,
+                                            label: m.title,
+                                          })
+                                        }
+                                        className="text-xs font-semibold px-2 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                                      >
+                                        Del
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 2: UNIVERSAL AUTO-ROUTING SETTINGS & DEFAULT PRODUCTS */}
+        {activeWorkspaceTab === 'routing' && (
+          <div className="space-y-5">
+            <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-indigo-950">
+                  Universal Routing Engine (Rearranges Both Master Manifests &amp; DP Live Catalog)
+                </h2>
+                <p className="text-xs text-indigo-800 mt-0.5">
+                  Configure Camp → DP mapping and Manifest Type keywords + default warehouse products below, then apply globally.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setApplyModalOpen(true)}
+                className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm"
+              >
+                ⚡ Apply Universal Rules Now
+              </button>
+            </div>
+
+            {/* Section A: Universal Camp -> DP Routing */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+              <div className="px-4 py-3 bg-slate-100 border-b border-slate-200">
+                <h3 className="text-sm font-bold text-slate-900">
+                  A. Universal Camp → Distribution Point (DP) Routing
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Any manifest matching a camp&apos;s keywords automatically inherits its assigned Distribution Point across all portals (LPG &amp; NFI).
+                </p>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {camps.map((camp) => {
+                  const edit = campRoutingEdits[camp.id] || {
+                    dpId: camp.distribution_point_id || '',
+                    keywords: (camp.match_keywords || []).join(', '),
+                  };
+                  return (
+                    <div
+                      key={camp.id}
+                      className="p-3 grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center text-xs"
+                    >
+                      <div className="lg:col-span-2 font-bold text-sm text-slate-900">
+                        {camp.camp_name}
+                      </div>
+                      <div className="lg:col-span-3">
+                        <select
+                          value={edit.dpId}
+                          onChange={(e) =>
+                            setCampRoutingEdits((prev) => ({
+                              ...prev,
+                              [camp.id]: { ...edit, dpId: e.target.value },
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold"
+                        >
+                          <option value="">-- Link Distribution Point --</option>
+                          {dps.map((dp) => (
+                            <option key={dp.id} value={dp.id}>
+                              {dp.name} {dp.code ? `(${dp.code})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="lg:col-span-5">
+                        <input
+                          type="text"
+                          value={edit.keywords}
+                          onChange={(e) =>
+                            setCampRoutingEdits((prev) => ({
+                              ...prev,
+                              [camp.id]: { ...edit, keywords: e.target.value },
+                            }))
+                          }
+                          placeholder="Keywords (comma-separated, e.g. Camp 04Ext, Camp-4X, 4X)"
+                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      <div className="lg:col-span-2 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => handleSaveCampRouting(camp.id)}
+                          disabled={savingCampId === camp.id}
+                          className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          {savingCampId === camp.id ? 'Saving...' : 'Save Rule'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Section B: Manifest Type Routing, Text Extractor & Default Products */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+                <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      B. Configured Manifest Types ({manifestTypes.length})
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Click Edit Rules to configure keywords &amp; default warehouse products
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={resetTypeRuleForm}
+                    className="text-xs font-bold px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                  >
+                    + New Type
+                  </button>
+                </div>
+
+                <div className="divide-y divide-slate-100 max-h-[650px] overflow-y-auto">
+                  {manifestTypes.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500">
+                      No Manifest Types configured yet. Create your first Manifest Type on the right.
+                    </div>
+                  ) : (
+                    manifestTypes.map((t) => {
+                      const defProds = defaultProductsForType(t.id);
+                      const catInfo =
+                        CATEGORY_LABELS[t.default_report_category] || CATEGORY_LABELS.manual_only;
+                      const isEditing = editingTypeId === t.id;
+
+                      return (
+                        <div
+                          key={t.id}
+                          className={`p-3.5 space-y-2 ${
+                            isEditing ? 'bg-indigo-50/70' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <h4 className="text-sm font-bold text-slate-900">{t.name}</h4>
+                                <span
+                                  className={`text-[10px] font-bold px-2 py-0.5 rounded border ${catInfo.badge}`}
+                                >
+                                  {catInfo.short}
+                                </span>
+                              </div>
+                              {t.default_source_daily_report && (
+                                <p className="text-[11px] text-indigo-700 mt-0.5">
+                                  Default Report: <strong>{t.default_source_daily_report}</strong>
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => loadTypeIntoEditor(t)}
+                                className="text-xs font-semibold px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200"
+                              >
+                                Edit Rules
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDeleteModal({
+                                    kind: 'manifest_type',
+                                    id: t.id,
+                                    label: t.name,
+                                  })
+                                }
+                                className="text-xs font-semibold px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100"
+                              >
+                                Del
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1">
+                            {(t.match_keywords || []).length === 0 ? (
+                              <span className="text-[11px] text-amber-700 italic">
+                                No routing keywords set (matches exact type name only)
+                              </span>
+                            ) : (
+                              (t.match_keywords || []).map((kw, ki) => (
+                                <span
+                                  key={ki}
+                                  className="text-[11px] px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-mono"
+                                >
+                                  {kw}
+                                </span>
+                              ))
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <span className="text-[10px] font-bold text-slate-500">
+                              Default Products:
+                            </span>
+                            {defProds.length === 0 ? (
+                              <span className="text-[10px] text-slate-400 italic">None</span>
+                            ) : (
+                              defProds.map((dp, di) => {
+                                const prod = productById(dp.product_id);
+                                return (
+                                  <span
+                                    key={dp.id || di}
+                                    className="text-[10px] px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold"
+                                  >
+                                    {prod ? prod.name : 'Unknown'}
+                                    {t.default_report_category === 'column_mapped' &&
+                                    dp.report_column_header
+                                      ? ` [${dp.report_column_header}]`
+                                      : ` ×${dp.qty_per_hh}`}
+                                  </span>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {editingTypeId
+                      ? `Edit Manifest Type Rule: ${typeNameInput}`
+                      : '+ Create New Manifest Type Rule & Default Products'}
+                  </h3>
+                  {editingTypeId && (
+                    <button
+                      type="button"
+                      onClick={resetTypeRuleForm}
+                      className="text-xs text-slate-500 hover:text-slate-900 font-semibold"
+                    >
+                      Cancel Edit
+                    </button>
+                  )}
+                </div>
+
+                <form onSubmit={handleSaveTypeRule} className="space-y-4 text-xs">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">
+                        Manifest Type Name *
+                      </label>
+                      <input
+                        type="text"
+                        value={typeNameInput}
+                        onChange={(e) => setTypeNameInput(e.target.value)}
+                        placeholder="e.g., LPG Refill, Pressure Cooker, Solar Lamp"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">
+                        Default Auto-Report Category
+                      </label>
+                      <select
+                        value={typeDefaultCatInput}
+                        onChange={(e) => setTypeDefaultCatInput(e.target.value as any)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-semibold"
+                      >
+                        {(
+                          Object.keys(CATEGORY_LABELS) as MasterManifest['report_category'][]
+                        ).map((key) => (
+                          <option key={key} value={key}>
+                            {CATEGORY_LABELS[key].label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <label className="block font-bold text-slate-700 mb-1">
+                        Default Source Daily Report (optional)
+                      </label>
+                      <input
+                        list="routing-daily-reports-list"
+                        type="text"
+                        value={typeDefaultReportInput}
+                        onChange={(e) => setTypeDefaultReportInput(e.target.value)}
+                        placeholder="e.g., LPG Refill Daily Report or Pressure Cooker Distribution Daily Report 2025 V2"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      />
+                      <datalist id="routing-daily-reports-list">
+                        {catalogReports.map((r) => (
+                          <option key={r.id} value={r.report_name} />
+                        ))}
+                      </datalist>
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <label className="block font-bold text-slate-700 mb-1">
+                        Routing Keywords / Text Snippets (comma-separated)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={typeKeywordsInput}
+                        onChange={(e) => setTypeKeywordsInput(e.target.value)}
+                        placeholder="e.g., Pressure_Cooker, Pressure Cooker, PCREP"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  {manifests.length > 0 && (
+                    <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-amber-950">
+                          Interactive Text Extractor (Select Manifest &amp; Click or Highlight Text)
+                        </span>
+                        <select
+                          value={sampleManifestId || (manifests[0]?.id ?? '')}
+                          onChange={(e) => {
+                            setSampleManifestId(e.target.value);
+                            setSelectedSnippet('');
+                          }}
+                          className="text-[11px] px-2.5 py-1 border border-amber-300 rounded-lg bg-white max-w-xs"
+                        >
+                          {manifests.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.portal_manifest_name || m.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {selectedSampleManifest && (
+                        <>
+                          <div className="space-y-1">
+                            <p className="text-[10px] text-amber-800">
+                              Highlight any exact text portion with your mouse, or click any extracted word pill below:
+                            </p>
+                            <div
+                              onMouseUp={() => {
+                                const sel = window.getSelection()?.toString().trim() || '';
+                                if (sel) setSelectedSnippet(sel);
+                              }}
+                              className="p-2.5 rounded-lg bg-white border border-amber-200 font-mono text-xs text-slate-900 select-text [overflow-wrap:anywhere]"
+                            >
+                              {renderHighlightedText(
+                                selectedSampleManifest.portal_manifest_name ||
+                                  selectedSampleManifest.title,
+                                typeEditorKeywordsArray
+                              )}
+                            </div>
+                            {selectedSnippet && (
+                              <div className="flex items-center gap-2 pt-1">
+                                <span className="text-[11px] text-amber-900">
+                                  Selected: <strong className="font-mono">{selectedSnippet}</strong>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    appendKeywordToTypeInput(selectedSnippet);
+                                    setSelectedSnippet('');
+                                  }}
+                                  className="text-[11px] font-bold px-2.5 py-0.5 rounded bg-amber-600 text-white hover:bg-amber-700"
+                                >
+                                  + Add Highlighted Text
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {sampleManifestTokens.map((tok, ti) => (
+                              <button
+                                key={ti}
+                                type="button"
+                                onClick={() => appendKeywordToTypeInput(tok)}
+                                className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-amber-300 text-amber-950 hover:bg-amber-200 font-mono"
+                              >
+                                + {tok}
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
+
+                      <div className="pt-2 border-t border-amber-200">
+                        <span className="text-[11px] font-bold text-amber-950 block mb-1">
+                          Live Match Preview: {liveTypeMatchPreview.length} manifest(s) match this rule
+                        </span>
+                        {liveTypeMatchPreview.length > 0 && (
+                          <div className="max-h-24 overflow-y-auto space-y-1 bg-white p-2 rounded-lg border border-amber-100 text-[11px] font-mono">
+                            {liveTypeMatchPreview.slice(0, 15).map((m) => (
+                              <div key={m.id} className="[overflow-wrap:anywhere]">
+                                {renderHighlightedText(
+                                  m.portal_manifest_name || m.title,
+                                  [...typeEditorKeywordsArray, typeNameInput.trim()].filter(Boolean)
+                                )}
+                              </div>
+                            ))}
+                            {liveTypeMatchPreview.length > 15 && (
+                              <div className="text-slate-400">
+                                +{liveTypeMatchPreview.length - 15} more matching manifests
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-1">
+                      <span className="text-xs font-extrabold uppercase text-slate-600">
+                        Default Warehouse Products for This Type ({typeDefaultProdRows.length})
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={typeProductSearch}
+                          onChange={(e) => setTypeProductSearch(e.target.value)}
+                          placeholder="Filter products..."
+                          className="text-[11px] px-2 py-1 border border-slate-300 rounded-lg w-36"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTypeDefaultProdRows((prev) => [
+                              ...prev,
+                              { product_id: '', qty_per_hh: 1, report_column_header: '' },
+                            ])
+                          }
+                          className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+                        >
+                          + Add Default Product
+                        </button>
+                      </div>
+                    </div>
+
+                    {typeDefaultProdRows.length === 0 ? (
+                      <p className="text-[11px] text-slate-400 italic">
+                        No default products added yet. Add products here so every manifest of this type gets them automatically.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {typeDefaultProdRows.map((row, idx) => (
+                          <div
+                            key={idx}
+                            className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
+                          >
+                            <div className="sm:col-span-6">
+                              <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                                Warehouse Product
+                              </label>
+                              <select
+                                value={row.product_id}
+                                onChange={(e) =>
+                                  setTypeDefaultProdRows((prev) =>
+                                    prev.map((r, i) =>
+                                      i === idx ? { ...r, product_id: e.target.value } : r
+                                    )
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                              >
+                                <option value="">-- Select Product --</option>
+                                {filteredProductsForTypeModal.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name} {p.code ? `[${p.code}]` : ''}
+                                  </option>
+                                ))}
+                                {row.product_id &&
+                                  !filteredProductsForTypeModal.some(
+                                    (p) => p.id === row.product_id
+                                  ) &&
+                                  productById(row.product_id) && (
+                                    <option value={row.product_id}>
+                                      {productById(row.product_id)!.name}
+                                    </option>
+                                  )}
+                              </select>
+                            </div>
+
+                            {typeDefaultCatInput === 'column_mapped' ? (
+                              <div className="sm:col-span-4">
+                                <label className="block text-[10px] font-bold text-purple-700 mb-1">
+                                  Report Column Header
+                                </label>
+                                <input
+                                  type="text"
+                                  value={row.report_column_header}
+                                  onChange={(e) =>
+                                    setTypeDefaultProdRows((prev) =>
+                                      prev.map((r, i) =>
+                                        i === idx
+                                          ? { ...r, report_column_header: e.target.value }
+                                          : r
+                                      )
+                                    )
+                                  }
+                                  placeholder="e.g., 4.5L, 5L, 6L"
+                                  className="w-full px-2 py-1.5 border border-purple-300 rounded-lg bg-white"
+                                />
+                              </div>
+                            ) : (
+                              <div className="sm:col-span-4">
+                                <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                                  Default Qty per HH
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min="0.5"
+                                  value={row.qty_per_hh}
+                                  onChange={(e) =>
+                                    setTypeDefaultProdRows((prev) =>
+                                      prev.map((r, i) =>
+                                        i === idx
+                                          ? {
+                                              ...r,
+                                              qty_per_hh: parseFloat(e.target.value || '1') || 1,
+                                            }
+                                          : r
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-2 py-1.5 border border-slate-300 rounded-lg bg-white"
+                                />
+                              </div>
+                            )}
+
+                            <div className="sm:col-span-2 flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setTypeDefaultProdRows((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="px-2.5 py-1.5 rounded bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-bold"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                    {editingTypeId && (
+                      <button
+                        type="button"
+                        onClick={resetTypeRuleForm}
+                        className="px-4 py-2 rounded-lg border border-slate-300 bg-white font-semibold"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={savingTypeRule}
+                      className="px-5 py-2 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      {savingTypeRule
+                        ? 'Saving...'
+                        : editingTypeId
+                        ? 'Update Type Rule & Defaults'
+                        : 'Save New Type Rule'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Modal 1: Apply Universal Auto-Routing Rules */}
+      {applyModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          onClick={() => !applyingRules && setApplyModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-indigo-50 border-b border-indigo-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-indigo-950">
+                  Apply Universal Auto-Routing Rules Globally
+                </h3>
+                <p className="text-xs text-indigo-800 mt-0.5">
+                  Rearranges unassigned items across BOTH Master Manifests &amp; DP Live Catalog
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !applyingRules && setApplyModalOpen(false)}
+                className="text-indigo-800 font-bold px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <label
+                className={`block p-3 rounded-xl border cursor-pointer ${
+                  applyMode === 'fill_missing'
+                    ? 'bg-emerald-50 border-emerald-400'
+                    : 'bg-white border-slate-200'
+                }`}
+              >
+                <div className="flex items-start gap-2">
+                  <input
+                    type="radio"
+                    name="applyMode"
+                    checked={applyMode === 'fill_missing'}
+                    onChange={() => setApplyMode('fill_missing')}
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-slate-900">
+                      Safe Fill Missing Only (Recommended)
+                    </div>
+                    <p className="text-slate-600 mt-0.5">
+                      Fills empty Camp, DP, Manifest Type, adds Default Products to manifests with 0 products, and maps Unassigned links in DP Live Catalog. Never overwrites manual edits.
+                    </p>
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`block p-3 rounded-xl border cursor-pointer ${
+                  applyMode === 'resync_pending'
+                    ? 'bg-amber-50 border-amber-400'
+                    : 'bg-white border-slate-200'
+                }`}
+              >
+                <div className="flex items-start gap-2">
+                  <input
+                    type="radio"
+                    name="applyMode"
+                    checked={applyMode === 'resync_pending'}
+                    onChange={() => setApplyMode('resync_pending')}
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-slate-900">
+                      Re-Sync All Pending Review &amp; Live Catalog Links
+                    </div>
+                    <p className="text-slate-600 mt-0.5">
+                      Re-evaluates Camp, DP, Manifest Type &amp; Category on all unapproved manifests and refreshes all DP Live Catalog camp links using your latest rules. Approved manifests stay untouched.
+                    </p>
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-center gap-2 pt-1 font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={applyIncludeInactive}
+                  onChange={(e) => setApplyIncludeInactive(e.target.checked)}
+                />
+                Also apply rules to Inactive / Archived manifests
+              </label>
+            </div>
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setApplyModalOpen(false)}
+                disabled={applyingRules}
+                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleExecuteUniversalRouting}
+                disabled={applyingRules}
+                className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {applyingRules ? 'Applying Rules...' : 'Run Global Auto-Routing'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 2: Review & Edit Manifest */}
+      {editModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-4"
+          onClick={() => !savingManifest && setEditModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold">
+                  {formId
+                    ? 'Review Manifest & Connect Warehouse Products'
+                    : 'Add Manual Manifest'}
+                </h3>
+                <p className="text-xs text-slate-300">
+                  Select Manifest Type from dropdown to auto-load default warehouse products or adjust manually
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !savingManifest && setEditModalOpen(false)}
+                className="text-slate-300 hover:text-white font-bold px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-5 flex-1">
+              <div className="space-y-3">
+                <h4 className="text-xs font-extrabold uppercase text-slate-500 border-b border-slate-200 pb-1">
+                  1. Manifest Details, Camp / DP &amp; Manifest Type
+                </h4>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  <div className="md:col-span-2">
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Manifest Title *
+                    </label>
+                    <input
+                      type="text"
+                      value={formTitle}
+                      onChange={(e) => setFormTitle(e.target.value)}
+                      placeholder="e.g., CXB: Camp 04Ext LPG Distribution"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Distribution Point (DP) *
+                    </label>
+                    <select
+                      value={formDpId}
+                      onChange={(e) => setFormDpId(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="">-- Select Distribution Point --</option>
+                      {dps.map((dp) => (
+                        <option key={dp.id} value={dp.id}>
+                          {dp.name} {dp.code ? `(${dp.code})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Camp Mapping</label>
+                    <select
+                      value={formCampId}
+                      onChange={(e) => {
+                        const nextCampId = e.target.value;
+                        setFormCampId(nextCampId);
+                        const foundCamp = camps.find((c) => c.id === nextCampId);
+                        if (foundCamp?.distribution_point_id) {
+                          setFormDpId(foundCamp.distribution_point_id);
+                        }
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="">-- Select Camp --</option>
+                      {camps.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.camp_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Manifest Type (Dropdown from Database)
+                    </label>
+                    <select
+                      value={formManifestType}
+                      onChange={(e) => {
+                        const chosen = e.target.value;
+                        setFormManifestType(chosen);
+                        if (chosen && chosen !== 'Other') {
+                          applySelectedTypeDefaultsToForm(chosen, false);
+                        }
+                      }}
+                      className="w-full px-3 py-2 border border-indigo-300 rounded-lg bg-white font-semibold"
+                    >
+                      <option value="">-- Select Manifest Type --</option>
+                      {manifestTypes.map((t) => (
+                        <option key={t.id} value={t.name}>
+                          {t.name}
+                        </option>
+                      ))}
+                      {formManifestType &&
+                        formManifestType !== 'Other' &&
+                        !manifestTypes.some(
+                          (t) => t.name.toLowerCase() === formManifestType.toLowerCase()
+                        ) && <option value={formManifestType}>{formManifestType} (Legacy)</option>}
+                      <option value="Other">Other (Specify)</option>
+                    </select>
+                  </div>
+
+                  {formManifestType === 'Other' ? (
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Specify Other Type Description
+                      </label>
+                      <input
+                        type="text"
+                        value={formOtherTypeDesc}
+                        onChange={(e) => setFormOtherTypeDesc(e.target.value)}
+                        placeholder="Enter custom manifest type note..."
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Linked DP Portal (blank for Manual)
+                      </label>
+                      <select
+                        value={formPortalSiteId}
+                        onChange={(e) => setFormPortalSiteId(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                      >
+                        <option value="">Manual / No Portal</option>
+                        {sites.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.site_name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Valid From (Begin Date)
+                    </label>
+                    <input
+                      type="date"
+                      value={formValidFrom}
+                      onChange={(e) => setFormValidFrom(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Valid To (End Date)
+                    </label>
+                    <input
+                      type="date"
+                      value={formValidTo}
+                      onChange={(e) => setFormValidTo(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Active Status Rule
+                    </label>
+                    <select
+                      value={formStatusOverride}
+                      onChange={(e) => setFormStatusOverride(e.target.value as any)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="auto">Auto (Active within Valid From → To)</option>
+                      <option value="force_active">Force Active</option>
+                      <option value="force_inactive">Force Inactive (Archived)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Total Target Beneficiaries (HH)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={formTargetTotal}
+                      onChange={(e) => setFormTargetTotal(parseInt(e.target.value || '0', 10) || 0)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <h4 className="text-xs font-extrabold uppercase text-slate-500 border-b border-slate-200 pb-1">
+                  2. Auto-Reporting Category &amp; Source Daily Report
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(
+                    Object.keys(CATEGORY_LABELS) as MasterManifest['report_category'][]
+                  ).map((catKey) => {
+                    const info = CATEGORY_LABELS[catKey];
+                    const selected = formReportCategory === catKey;
+                    return (
+                      <button
+                        key={catKey}
+                        type="button"
+                        onClick={() => setFormReportCategory(catKey)}
+                        className={`text-left p-2.5 rounded-xl border transition ${
+                          selected
+                            ? 'bg-indigo-50 border-indigo-500 ring-1 ring-indigo-500'
+                            : 'bg-white border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="text-xs font-bold text-slate-900">{info.label}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">{info.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {formReportCategory !== 'manual_only' && (
+                  <div className="text-xs">
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Source Daily Report Name
+                    </label>
+                    <input
+                      list="dp-daily-reports-list"
+                      type="text"
+                      value={formSourceDailyReport}
+                      onChange={(e) => setFormSourceDailyReport(e.target.value)}
+                      placeholder="Select or type daily report name..."
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                    />
+                    <datalist id="dp-daily-reports-list">
+                      {dailyReportsForFormPortal.map((r) => (
+                        <option key={r.id} value={r.report_name} />
+                      ))}
+                    </datalist>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-1">
+                  <h4 className="text-xs font-extrabold uppercase text-slate-500">
+                    3. Connected Warehouse Products ({formProductRules.length})
+                  </h4>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {matchedFormTypeRow && matchedFormTypeDefaults.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applySelectedTypeDefaultsToForm(matchedFormTypeRow.name, true)
+                        }
+                        className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+                      >
+                        Load &ldquo;{matchedFormTypeRow.name}&rdquo; Defaults ({matchedFormTypeDefaults.length})
+                      </button>
+                    )}
+                    <input
+                      type="text"
+                      value={productSearchFilter}
+                      onChange={(e) => setProductSearchFilter(e.target.value)}
+                      placeholder="Filter products..."
+                      className="text-[11px] px-2.5 py-1 border border-slate-300 rounded-lg w-36"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFormProductRules((prev) => [
+                          ...prev,
+                          {
+                            product_id: '',
+                            qty_per_hh: 1,
+                            report_column_header: '',
+                            target_qty: formTargetTotal || 0,
+                          },
+                        ])
+                      }
+                      className="text-xs font-bold px-3 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+                    >
+                      + Add Product
+                    </button>
+                  </div>
+                </div>
+
+                {formProductRules.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+                    No warehouse products connected yet. Select a Manifest Type with defaults or click &ldquo;+ Add Product&rdquo;.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {formProductRules.map((row, idx) => (
+                      <div
+                        key={idx}
+                        className="p-3 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-12 gap-2 items-end text-xs"
+                      >
+                        <div className="md:col-span-5">
+                          <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                            Warehouse Product *
+                          </label>
+                          <select
+                            value={row.product_id}
+                            onChange={(e) =>
+                              setFormProductRules((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx ? { ...r, product_id: e.target.value } : r
+                                )
+                              )
+                            }
+                            className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                          >
+                            <option value="">-- Select Product --</option>
+                            {filteredProductsForManifestModal.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} {p.code ? `[${p.code}]` : ''}
+                              </option>
+                            ))}
+                            {row.product_id &&
+                              !filteredProductsForManifestModal.some(
+                                (p) => p.id === row.product_id
+                              ) &&
+                              productById(row.product_id) && (
+                                <option value={row.product_id}>
+                                  {productById(row.product_id)!.name}
+                                </option>
+                              )}
+                          </select>
+                        </div>
+
+                        {formReportCategory === 'column_mapped' ? (
+                          <div className="md:col-span-3">
+                            <label className="block text-[10px] font-bold text-purple-700 mb-1">
+                              Report Column Header *
+                            </label>
+                            <input
+                              type="text"
+                              value={row.report_column_header}
+                              onChange={(e) =>
+                                setFormProductRules((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, report_column_header: e.target.value } : r
+                                  )
+                                )
+                              }
+                              placeholder="e.g., 4.5L, 5L, 6L"
+                              className="w-full px-2.5 py-1.5 border border-purple-300 rounded-lg bg-white"
+                            />
+                          </div>
+                        ) : (
+                          <div className="md:col-span-2">
+                            <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                              Qty per HH
+                            </label>
+                            <input
+                              type="number"
+                              step="0.5"
+                              min="0.5"
+                              value={row.qty_per_hh}
+                              onChange={(e) =>
+                                setFormProductRules((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx
+                                      ? { ...r, qty_per_hh: parseFloat(e.target.value || '1') || 1 }
+                                      : r
+                                  )
+                                )
+                              }
+                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                            />
+                          </div>
+                        )}
+
+                        <div
+                          className={
+                            formReportCategory === 'column_mapped'
+                              ? 'md:col-span-2'
+                              : 'md:col-span-3'
+                          }
+                        >
+                          <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                            Target Qty
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={row.target_qty}
+                            onChange={(e) =>
+                              setFormProductRules((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx
+                                    ? { ...r, target_qty: parseInt(e.target.value || '0', 10) || 0 }
+                                    : r
+                                )
+                              )
+                            }
+                            className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                          />
+                        </div>
+
+                        <div className="md:col-span-2 flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFormProductRules((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="px-2.5 py-1.5 rounded bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-bold"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setEditModalOpen(false)}
+                disabled={savingManifest}
+                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+              >
+                Cancel
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSaveManifest('pending_review')}
+                  disabled={savingManifest}
+                  className="text-xs font-semibold px-4 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900"
+                >
+                  Save as Pending
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveManifest('approved')}
+                  disabled={savingManifest}
+                  className="text-xs font-bold px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {savingManifest ? 'Saving...' : 'Save & Approve'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 3: Bulk Approve */}
+      {bulkApproveIds && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          onClick={() => setBulkApproveIds(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-emerald-50 border-b border-emerald-100">
+              <h3 className="text-sm font-bold text-emerald-950">
+                Approve {bulkApproveIds.length} Pending Manifest(s)?
+              </h3>
+              <p className="text-xs text-emerald-800 mt-1">
+                Confirm approval for all currently visible pending manifests. You can still edit products or rules anytime later.
+              </p>
+            </div>
+            <div className="px-5 py-3 bg-slate-50 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBulkApproveIds(null)}
+                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleQuickApprove(bulkApproveIds)}
+                className="text-xs font-bold px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              >
+                Confirm &amp; Approve All
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 4: Master-Password Protected Permanent Delete */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          onClick={() => !deleteSubmitting && setDeleteTarget(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-rose-50 border-b border-rose-100 flex items-start justify-between gap-2">
+              <div>
+                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-rose-600 text-white">
+                  {deleteStep === 1 ? 'Step 1: Master Password' : 'Step 2: Final Confirmation'}
+                </span>
+                <h3 className="text-base font-bold text-rose-950 mt-1">
+                  Delete {deleteTarget.kind === 'manifest_type' ? 'Manifest Type' : 'Manifest'}{' '}
+                  Permanently
+                </h3>
+                <p className="text-xs text-rose-800 mt-0.5 [overflow-wrap:anywhere]">
+                  {deleteTarget.label}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !deleteSubmitting && setDeleteTarget(null)}
+                className="text-rose-700 font-bold px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            {deleteStep === 1 ? (
+              <form onSubmit={handleVerifyDeletePass} className="p-5 space-y-3">
+                <input
+                  type="password"
+                  value={deletePassInput}
+                  onChange={(e) => setDeletePassInput(e.target.value)}
+                  placeholder="Enter master password..."
+                  autoFocus
+                  required
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+                {deleteError && <p className="text-xs text-rose-600 font-semibold">{deleteError}</p>}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(null)}
+                    className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={deleteSubmitting}
+                    className="text-xs font-bold px-4 py-2 rounded-lg bg-slate-900 text-white disabled:opacity-50"
+                  >
+                    {deleteSubmitting ? 'Verifying...' : 'Verify & Continue ->'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="p-5 space-y-3">
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-2">
+                  <p>
+                    Type{' '}
+                    <code className="px-1.5 py-0.5 rounded bg-white border border-rose-300">
+                      DELETE
+                    </code>{' '}
+                    below to confirm permanent deletion:
+                  </p>
+                  <input
+                    type="text"
+                    value={deleteTypedConfirm}
+                    onChange={(e) => setDeleteTypedConfirm(e.target.value)}
+                    placeholder="Type DELETE..."
+                    autoFocus
+                    className="w-full px-3 py-1.5 text-sm border border-rose-300 rounded-lg bg-white"
+                  />
+                </div>
+                {deleteError && <p className="text-xs text-rose-600 font-semibold">{deleteError}</p>}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(null)}
+                    disabled={deleteSubmitting}
+                    className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmDelete}
+                    disabled={
+                      deleteSubmitting || deleteTypedConfirm.trim().toUpperCase() !== 'DELETE'
+                    }
+                    className="text-xs font-bold px-4 py-2 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-40"
+                  >
+                    {deleteSubmitting ? 'Deleting...' : 'Delete Permanently'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
