@@ -115,7 +115,7 @@ interface WorkerPcItem {
   worker_name: string;
   hostname: string | null;
   platform: string | null;
-  status: 'online' | 'busy' | 'offline';
+  status: 'online' | 'busy' | 'paused' | 'offline';
   current_job_id: string | null;
   last_heartbeat: string | null;
 }
@@ -319,7 +319,7 @@ export default function DpDailyReportGeneratorPage() {
   const defaultWorkerInitialized = useRef(false);
 
   const [loading, setLoading] = useState(true);
-  const [todayDhaka, setTodayDhaka] = useState<string>(getTodayDhaka());
+  const [todayDhaka, setTodayDhaka] = useState<string>('');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
   const [onlineWorkerCount, setOnlineWorkerCount] = useState<number>(0);
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
@@ -337,7 +337,7 @@ export default function DpDailyReportGeneratorPage() {
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
 
   // Workspace Selection
-  const [reportDate, setReportDate] = useState<string>(getTodayDhaka());
+  const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
   const [streamType, setStreamType] = useState<'LPG' | 'NFI'>('LPG');
   const [includePendingManifests, setIncludePendingManifests] = useState<boolean>(true);
@@ -385,9 +385,18 @@ export default function DpDailyReportGeneratorPage() {
     setTimeout(() => setNotice(null), 6000);
   };
 
+  // Initialize Dhaka date on client mount (Next.js 16 Cache Components safe)
+  useEffect(() => {
+    const today = getTodayDhaka();
+    setTodayDhaka(today);
+    setReportDate((prev) => prev || today);
+  }, []);
+
   const fetchData = async (dateOverride?: string, jobIdsOverride?: string[]) => {
+    const targetDate = dateOverride || reportDate;
+    if (!targetDate) return;
+
     try {
-      const targetDate = dateOverride || reportDate;
       const targetJobs = jobIdsOverride !== undefined ? jobIdsOverride : activeJobIds;
       const params = new URLSearchParams({ date: targetDate });
       if (targetJobs.length > 0) params.set('jobIds', targetJobs.join(','));
@@ -456,10 +465,12 @@ export default function DpDailyReportGeneratorPage() {
   };
 
   useEffect(() => {
+    if (!reportDate) return;
     fetchData(reportDate, activeJobIds);
   }, [reportDate]);
 
   useEffect(() => {
+    if (!reportDate) return;
     const intervalMs = activeJobIds.length > 0 ? 2500 : 15000;
     const timer = setInterval(() => {
       fetchData(reportDate, activeJobIds);
@@ -512,7 +523,7 @@ export default function DpDailyReportGeneratorPage() {
     overrideLiveResults?: LiveResultRow[],
     overrideSavedDist?: SavedDistribution | null
   ) => {
-    if (!selectedDpId) {
+    if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
       return;
     }
@@ -673,7 +684,7 @@ export default function DpDailyReportGeneratorPage() {
 
   const currentContextKey = `${selectedDpId}|${reportDate}|${streamType}|${includePendingManifests}|${includeInactiveManifests}|${savedDistributions.length}`;
   useEffect(() => {
-    if (!loading && selectedDpId && currentContextKey !== draftInitializedKey) {
+    if (!loading && selectedDpId && reportDate && currentContextKey !== draftInitializedKey) {
       buildDraftBlocks();
       setDraftInitializedKey(currentContextKey);
     }
@@ -748,17 +759,17 @@ export default function DpDailyReportGeneratorPage() {
     if (workerStatus === 'offline') {
       showNotice(
         'err',
-        'No online DP Automation Worker PC detected. Start "npm run worker" on an office PC first.'
+        'No online Daily Helper worker PC detected. Make sure Daily Helper is running on an office PC.'
       );
       return;
     }
 
     if (targetWorkerId !== 'AUTO') {
       const targetPc = workers.find((w) => w.worker_id === targetWorkerId);
-      if (targetPc && targetPc.status === 'offline') {
+      if (targetPc && (targetPc.status === 'offline' || targetPc.status === 'paused')) {
         showNotice(
           'err',
-          `Selected PC "${targetPc.worker_name}" is currently Offline. Switch Target PC to Auto or start its worker.`
+          `Selected PC "${targetPc.worker_name}" is currently ${targetPc.status.toUpperCase()}. Switch Target PC to Auto or resume it.`
         );
         return;
       }
@@ -1007,7 +1018,7 @@ export default function DpDailyReportGeneratorPage() {
   );
 
   const handleConfirmSaveReport = async () => {
-    if (!selectedDpId) return;
+    if (!selectedDpId || !reportDate) return;
     setSavingReport(true);
     try {
       const res = await callApi('save_distribution', {
@@ -1354,11 +1365,11 @@ export default function DpDailyReportGeneratorPage() {
             <div className="flex items-center gap-2 text-[11px]">
               {editingDistId ? (
                 <span className="px-2.5 py-1 rounded-full bg-amber-100 text-amber-900 font-bold border border-amber-300">
-                  Editing Existing Saved Report ({reportDate})
+                  Editing Existing Saved Report ({reportDate || todayDhaka})
                 </span>
               ) : (
                 <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 font-bold border border-emerald-200">
-                  New Report Draft ({reportDate})
+                  New Report Draft ({reportDate || todayDhaka})
                 </span>
               )}
               {!activeWarehouseId && selectedDp && (
@@ -1734,7 +1745,7 @@ export default function DpDailyReportGeneratorPage() {
                               <th className="px-2.5 py-1.5">Product</th>
                               <th className="px-2 py-1.5 text-right">Qty</th>
                               <th className="px-2 py-1.5 text-right">Stock</th>
-                              <th className="px-2.5 py-1.5 text-right">Rem.</th>
+                              <th className="px-2 py-1.5 text-right">Rem.</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">

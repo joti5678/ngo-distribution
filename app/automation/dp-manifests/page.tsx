@@ -110,7 +110,7 @@ interface WorkerPcItem {
   worker_name: string;
   hostname: string | null;
   platform: string | null;
-  status: 'online' | 'busy' | 'offline';
+  status: 'online' | 'busy' | 'paused' | 'offline';
   current_job_id: string | null;
   last_heartbeat: string | null;
 }
@@ -136,8 +136,11 @@ function getTodayDhaka(): string {
 
 function getMonthBounds(ym: string): { start: string; end: string; label: string } {
   const parts = (ym || '').split('-');
-  const year = Number(parts[0]) || new Date().getFullYear();
-  const month = Number(parts[1]) || new Date().getMonth() + 1;
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  if (!year || !month || month < 1 || month > 12) {
+    return { start: '', end: '', label: '...' };
+  }
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
   const mm = String(month).padStart(2, '0');
   const start = `${year}-${mm}-01`;
@@ -179,13 +182,16 @@ function computeActiveForPeriod(
   if (m.status_override === 'force_inactive') return false;
 
   if (mode === 'month') {
+    if (!selectedMonth) return Boolean(m.is_active);
     const { start, end } = getMonthBounds(selectedMonth);
+    if (!start || !end) return Boolean(m.is_active);
     if (m.valid_from && m.valid_to) return m.valid_from <= end && m.valid_to >= start;
     if (m.valid_to) return m.valid_to >= start;
     if (m.valid_from) return m.valid_from <= end;
     return Boolean(m.is_active);
   }
 
+  if (!selectedDate) return Boolean(m.is_active);
   if (m.valid_from && m.valid_to) {
     return selectedDate >= m.valid_from && selectedDate <= m.valid_to;
   }
@@ -202,6 +208,7 @@ function getDaysRemainingLabel(
   tone: 'ok' | 'warn' | 'expired' | 'neutral';
 } {
   if (!validTo) return { text: 'No end date', tone: 'neutral' };
+  if (!refDate) return { text: '...', tone: 'neutral' };
   const t1 = new Date(`${refDate}T00:00:00Z`).getTime();
   const t2 = new Date(`${validTo}T00:00:00Z`).getTime();
   const diffDays = Math.round((t2 - t1) / 86400000);
@@ -285,12 +292,11 @@ const CATEGORY_LABELS: Record<
 };
 
 export default function DpMasterManifestsPage() {
-  const initialToday = getTodayDhaka();
   const defaultWorkerInitialized = useRef(false);
 
   const [loading, setLoading] = useState(true);
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'registry' | 'routing'>('registry');
-  const [todayDhaka, setTodayDhaka] = useState<string>(initialToday);
+  const [todayDhaka, setTodayDhaka] = useState<string>('');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
   const [onlineWorkerCount, setOnlineWorkerCount] = useState<number>(0);
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
@@ -298,8 +304,8 @@ export default function DpMasterManifestsPage() {
 
   // Dynamic Validity Period Selector (Specific Date vs Whole Month)
   const [validityMode, setValidityMode] = useState<'date' | 'month'>('date');
-  const [selectedDate, setSelectedDate] = useState<string>(initialToday);
-  const [selectedMonth, setSelectedMonth] = useState<string>(initialToday.slice(0, 7));
+  const [selectedDate, setSelectedDate] = useState<string>('');
+  const [selectedMonth, setSelectedMonth] = useState<string>('');
 
   const [sites, setSites] = useState<PortalItem[]>([]);
   const [camps, setCamps] = useState<CampItem[]>([]);
@@ -416,6 +422,14 @@ export default function DpMasterManifestsPage() {
     setTimeout(() => setNotice(null), 6000);
   };
 
+  // Initialize Dhaka dates on client mount (Next.js 16 Cache Components safe)
+  useEffect(() => {
+    const today = getTodayDhaka();
+    setTodayDhaka(today);
+    setSelectedDate((prev) => prev || today);
+    setSelectedMonth((prev) => prev || today.slice(0, 7));
+  }, []);
+
   const fetchData = async (jobIdsOverride?: string[]) => {
     try {
       const targetJobs = jobIdsOverride !== undefined ? jobIdsOverride : activeJobIds;
@@ -427,7 +441,11 @@ export default function DpMasterManifestsPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load manifest registry');
 
-      if (data.today_dhaka) setTodayDhaka(data.today_dhaka);
+      if (data.today_dhaka) {
+        setTodayDhaka(data.today_dhaka);
+        setSelectedDate((prev) => prev || data.today_dhaka);
+        setSelectedMonth((prev) => prev || String(data.today_dhaka).slice(0, 7));
+      }
       setSites(data.sites || []);
       setCamps(data.camps || []);
       setDps(data.distribution_points || []);
@@ -537,8 +555,8 @@ export default function DpMasterManifestsPage() {
 
   const periodLabel =
     validityMode === 'month'
-      ? `Month: ${getMonthBounds(selectedMonth).label}`
-      : `Date: ${selectedDate}`;
+      ? `Month: ${selectedMonth ? getMonthBounds(selectedMonth).label : '...'}`
+      : `Date: ${selectedDate || '...'}`;
 
   const portalScopedManifests = enrichedManifests.filter((m) => {
     if (portalFilter === 'MANUAL') return !m.portal_site_id;
@@ -669,16 +687,16 @@ export default function DpMasterManifestsPage() {
     if (workerStatus === 'offline') {
       showNotice(
         'err',
-        'No online DP Automation Worker PC detected. Start "npm run worker" on an office PC first.'
+        'No online Daily Helper worker PC detected. Make sure Daily Helper is running on an office PC.'
       );
       return false;
     }
     if (targetWorkerId !== 'AUTO') {
       const targetPc = workers.find((w) => w.worker_id === targetWorkerId);
-      if (targetPc && targetPc.status === 'offline') {
+      if (targetPc && (targetPc.status === 'offline' || targetPc.status === 'paused')) {
         showNotice(
           'err',
-          `Selected PC "${targetPc.worker_name}" is currently Offline. Switch Target PC to Auto or start its worker.`
+          `Selected PC "${targetPc.worker_name}" is currently ${targetPc.status.toUpperCase()}. Switch Target PC to Auto or resume it.`
         );
         return false;
       }
@@ -1721,7 +1739,7 @@ export default function DpMasterManifestsPage() {
                       onChange={(e) => setSelectedDate(e.target.value)}
                       className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
                     />
-                    {selectedDate !== todayDhaka && (
+                    {todayDhaka && selectedDate !== todayDhaka && (
                       <button
                         type="button"
                         onClick={() => setSelectedDate(todayDhaka)}

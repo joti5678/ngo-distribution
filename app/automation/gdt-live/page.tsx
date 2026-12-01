@@ -113,7 +113,7 @@ interface WorkerPcItem {
   worker_name: string;
   hostname: string | null;
   platform: string | null;
-  status: 'online' | 'busy' | 'offline';
+  status: 'online' | 'busy' | 'paused' | 'offline';
   current_job_id: string | null;
   last_heartbeat: string | null;
 }
@@ -143,8 +143,11 @@ function getTodayDhaka(): string {
 
 function getMonthBounds(ym: string): { start: string; end: string; label: string } {
   const parts = (ym || '').split('-');
-  const year = Number(parts[0]) || new Date().getFullYear();
-  const month = Number(parts[1]) || new Date().getMonth() + 1;
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  if (!year || !month || month < 1 || month > 12) {
+    return { start: '', end: '', label: '...' };
+  }
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
   const mm = String(month).padStart(2, '0');
   const start = `${year}-${mm}-01`;
@@ -194,13 +197,16 @@ function computeActiveForPeriod(
   if (meta.status_override === 'force_inactive') return false;
 
   if (mode === 'month') {
+    if (!selectedMonth) return Boolean(meta.master_is_active ?? meta.is_active);
     const { start, end } = getMonthBounds(selectedMonth);
+    if (!start || !end) return Boolean(meta.master_is_active ?? meta.is_active);
     if (meta.valid_from && meta.valid_to) return meta.valid_from <= end && meta.valid_to >= start;
     if (meta.valid_to) return meta.valid_to >= start;
     if (meta.valid_from) return meta.valid_from <= end;
     return Boolean(meta.master_is_active ?? meta.is_active);
   }
 
+  if (!selectedDate) return Boolean(meta.master_is_active ?? meta.is_active);
   if (meta.valid_from && meta.valid_to) {
     return selectedDate >= meta.valid_from && selectedDate <= meta.valid_to;
   }
@@ -213,7 +219,7 @@ function getValidityBadge(
   validTo: string | null,
   refDate: string
 ): { text: string; cls: string } | null {
-  if (!validTo) return null;
+  if (!validTo || !refDate) return null;
   const t1 = new Date(`${refDate}T00:00:00Z`).getTime();
   const t2 = new Date(`${validTo}T00:00:00Z`).getTime();
   const diffDays = Math.round((t2 - t1) / 86400000);
@@ -233,12 +239,11 @@ function getValidityBadge(
 }
 
 export default function DpLiveDashboardPage() {
-  const initialToday = getTodayDhaka();
   const resultsSectionRef = useRef<HTMLDivElement | null>(null);
   const defaultWorkerInitialized = useRef(false);
 
   const [loading, setLoading] = useState(true);
-  const [todayDhaka, setTodayDhaka] = useState<string>(initialToday);
+  const [todayDhaka, setTodayDhaka] = useState<string>('');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
   const [onlineWorkerCount, setOnlineWorkerCount] = useState<number>(0);
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
@@ -260,7 +265,7 @@ export default function DpLiveDashboardPage() {
     'all'
   );
   const [validityMode, setValidityMode] = useState<'date' | 'month'>('date');
-  const [selectedMonth, setSelectedMonth] = useState<string>(initialToday.slice(0, 7));
+  const [selectedMonth, setSelectedMonth] = useState<string>('');
 
   // Compact Filters
   const [dpFilter, setDpFilter] = useState<string>('ALL');
@@ -280,8 +285,8 @@ export default function DpLiveDashboardPage() {
   );
 
   // Date & Execution Options
-  const [beginDate, setBeginDate] = useState<string>(initialToday);
-  const [endDate, setEndDate] = useState<string>(initialToday);
+  const [beginDate, setBeginDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
   const [downloadPdf, setDownloadPdf] = useState<boolean>(false);
   const [showBrowser, setShowBrowser] = useState<boolean>(true);
   const [recordVideo, setRecordVideo] = useState<boolean>(false);
@@ -330,6 +335,15 @@ export default function DpLiveDashboardPage() {
     resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  // Initialize Dhaka dates on client mount (Next.js 16 Cache Components safe)
+  useEffect(() => {
+    const today = getTodayDhaka();
+    setTodayDhaka(today);
+    setBeginDate((prev) => prev || today);
+    setEndDate((prev) => prev || today);
+    setSelectedMonth((prev) => prev || today.slice(0, 7));
+  }, []);
+
   const fetchDashboardData = async (jobIdOverride?: string | null) => {
     try {
       const targetJobId = jobIdOverride !== undefined ? jobIdOverride : activeJobId;
@@ -340,7 +354,12 @@ export default function DpLiveDashboardPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load dashboard');
 
-      if (data.today_dhaka) setTodayDhaka(data.today_dhaka);
+      if (data.today_dhaka) {
+        setTodayDhaka(data.today_dhaka);
+        setBeginDate((prev) => prev || data.today_dhaka);
+        setEndDate((prev) => prev || data.today_dhaka);
+        setSelectedMonth((prev) => prev || String(data.today_dhaka).slice(0, 7));
+      }
       setSites(data.sites || []);
       setCamps(data.camps || []);
       setDps(data.distribution_points || []);
@@ -425,8 +444,8 @@ export default function DpLiveDashboardPage() {
 
   const periodLabel =
     validityMode === 'month'
-      ? `Month: ${getMonthBounds(selectedMonth).label}`
-      : `Date: ${beginDate}`;
+      ? `Month: ${selectedMonth ? getMonthBounds(selectedMonth).label : '...'}`
+      : `Date: ${beginDate || '...'}`;
 
   const allPortalReports = reports
     .filter((r) => r.site_id === selectedSiteId)
@@ -684,16 +703,16 @@ export default function DpLiveDashboardPage() {
     if (workerStatus === 'offline') {
       showNotice(
         'err',
-        'No online DP Automation Worker PC detected. Start "npm run worker" on an office PC first.'
+        'No online Daily Helper worker PC detected. Make sure Daily Helper is running on an office PC.'
       );
       return;
     }
     if (targetWorkerId !== 'AUTO') {
       const targetPc = workers.find((w) => w.worker_id === targetWorkerId);
-      if (targetPc && targetPc.status === 'offline') {
+      if (targetPc && (targetPc.status === 'offline' || targetPc.status === 'paused')) {
         showNotice(
           'err',
-          `Selected PC "${targetPc.worker_name}" is currently Offline. Switch Target PC to Auto or start its worker.`
+          `Selected PC "${targetPc.worker_name}" is currently ${targetPc.status.toUpperCase()}. Switch Target PC to Auto or resume it.`
         );
         return;
       }
@@ -732,11 +751,14 @@ export default function DpLiveDashboardPage() {
         })),
       ];
 
+      const effectiveBegin = beginDate || todayDhaka || getTodayDhaka();
+      const effectiveEnd = needsDateRange ? endDate || effectiveBegin : effectiveBegin;
+
       const res = await callLiveApi('fetch_reports', {
         site_id: selectedSiteId,
         items,
-        begin_date: beginDate,
-        end_date: needsDateRange ? endDate : beginDate,
+        begin_date: effectiveBegin,
+        end_date: effectiveEnd,
         download_pdf: downloadPdf,
         show_browser: showBrowser,
         record_video: recordVideo,
@@ -1238,8 +1260,8 @@ export default function DpLiveDashboardPage() {
                       const ym = e.target.value;
                       setSelectedMonth(ym);
                       const { start, end } = getMonthBounds(ym);
-                      setBeginDate(start);
-                      setEndDate(end);
+                      if (start) setBeginDate(start);
+                      if (end) setEndDate(end);
                     }}
                     className="flex-1 min-w-[125px] text-xs font-bold px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50/40"
                   />
