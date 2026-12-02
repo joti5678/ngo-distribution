@@ -15,7 +15,7 @@ const SUPABASE_KEY =
   process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
-  console.error('Missing SUPABASE_URL or SUPABASE_ANON_KEY in .env');
+  console.error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in .env');
   process.exit(1);
 }
 
@@ -24,9 +24,10 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 const CLOUD_ID = 'cloud-gcp-vm';
 const RUNNER_LABEL = 'Google Cloud VM';
 const HOSTNAME = os.hostname();
+const JOB_CANCELLED_ERR = '__JOB_CANCELLED__';
 
 const BROWSER_OPTIONS = {
-  headless: true, // Always headless on Linux Cloud VM (no X server)
+  headless: true,
   args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
 };
 
@@ -187,7 +188,37 @@ async function hasOnlineOfficePc() {
   }
 }
 
-async function runSingleScrapeAttempt({ settings, mappings, targetDate, whCode, isTest, log }) {
+async function isJobCancelled(jobId) {
+  try {
+    const { data } = await supabase
+      .from('cuboid_jobs')
+      .select('status')
+      .eq('id', jobId)
+      .maybeSingle();
+    return data?.status === 'cancelled';
+  } catch {
+    return false;
+  }
+}
+
+async function runSingleScrapeAttempt({
+  jobId,
+  settings,
+  mappings,
+  targetDate,
+  whCode,
+  isTest,
+  isManualReview,
+  log,
+}) {
+  const ensureNotCancelled = async () => {
+    if (await isJobCancelled(jobId)) {
+      throw new Error(JOB_CANCELLED_ERR);
+    }
+  };
+
+  await ensureNotCancelled();
+
   const browser = await chromium.launch(BROWSER_OPTIONS);
   try {
     const context = await browser.newContext({ viewport: { width: 1366, height: 820 } });
@@ -206,6 +237,7 @@ async function runSingleScrapeAttempt({ settings, mappings, targetDate, whCode, 
 
     await log(`Opening CUBOID login page: ${loginUrl}`);
     await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await ensureNotCancelled();
 
     const emailSel = 'input[name="email"], #email, input[name="username"], #username';
     const passSel = 'input[name="password"], #password';
@@ -228,6 +260,7 @@ async function runSingleScrapeAttempt({ settings, mappings, targetDate, whCode, 
       await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
     }
 
+    await ensureNotCancelled();
     await log('Login successful. Opening Current Total Goods Stock Report...');
     await page.goto(stockReportUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForSelector('select[name="sector_id"]', { timeout: 45000 });
@@ -256,6 +289,8 @@ async function runSingleScrapeAttempt({ settings, mappings, targetDate, whCode, 
     let warehousesProcessed = 0;
 
     for (const map of targetList) {
+      await ensureNotCancelled();
+
       const code = String(map.donor_wh_code).trim();
       const name = String(map.donor_wh_name || code).trim();
 
@@ -291,7 +326,9 @@ async function runSingleScrapeAttempt({ settings, mappings, targetDate, whCode, 
       let pageGuard = 0;
 
       while (hasNextPage && pageGuard < 40) {
+        await ensureNotCancelled();
         pageGuard++;
+
         const pageData = await page.evaluate(() => {
           const data = [];
           const rows = document.querySelectorAll('table#stock-data-table tbody tr');
@@ -345,39 +382,50 @@ async function runSingleScrapeAttempt({ settings, mappings, targetDate, whCode, 
       await log(`WH [${code}]: ${whCount} product(s) extracted.`);
     }
 
-    if (!isTest) {
-      if (allExtractedData.length === 0) {
-        throw new Error('No stock records extracted from CUBOID.');
-      }
+    if (isTest) {
+      await log(`Live test complete: ${allExtractedData.length} items extracted.`, 'ok');
+      return { count: allExtractedData.length, data: allExtractedData, warehousesProcessed };
+    }
 
-      await log(`Saving ${allExtractedData.length} records to DB for date ${targetDate}...`);
-      const { error: delErr } = await supabase
-        .from('donor_warehouse_stock')
-        .delete()
-        .eq('stock_date', targetDate);
-      if (delErr) throw new Error(`DB Delete Error: ${delErr.message}`);
+    if (allExtractedData.length === 0) {
+      throw new Error('No stock records extracted from CUBOID.');
+    }
 
-      const nowIso = new Date().toISOString();
-      const dbPayload = allExtractedData.map((item) => ({
-        warehouse_code: item.warehouse_code,
-        warehouse_name: item.warehouse_name,
-        product_code: item.product_code,
-        product_name: item.product_name,
-        quantity: item.quantity,
-        stock_date: targetDate,
-        fetch_date: nowIso,
-      }));
-
-      const { error: insErr } = await supabase.from('donor_warehouse_stock').insert(dbPayload);
-      if (insErr) throw new Error(`DB Insert Error: ${insErr.message}`);
-
+    // Manual fetch waits for user review popup before saving to DB
+    if (isManualReview) {
       await log(
-        `Saved ${dbPayload.length} records across ${warehousesProcessed} WH for ${targetDate}!`,
+        `Extraction complete! ${allExtractedData.length} items across ${warehousesProcessed} WH ready for Review & Save.`,
         'ok'
       );
-    } else {
-      await log(`Live test complete: ${allExtractedData.length} items extracted.`, 'ok');
+      return { count: allExtractedData.length, data: allExtractedData, warehousesProcessed };
     }
+
+    // Scheduled auto-sync saves directly to DB
+    await log(`Saving ${allExtractedData.length} records to DB for date ${targetDate}...`);
+    const { error: delErr } = await supabase
+      .from('donor_warehouse_stock')
+      .delete()
+      .eq('stock_date', targetDate);
+    if (delErr) throw new Error(`DB Delete Error: ${delErr.message}`);
+
+    const nowIso = new Date().toISOString();
+    const dbPayload = allExtractedData.map((item) => ({
+      warehouse_code: item.warehouse_code,
+      warehouse_name: item.warehouse_name,
+      product_code: item.product_code,
+      product_name: item.product_name,
+      quantity: item.quantity,
+      stock_date: targetDate,
+      fetch_date: nowIso,
+    }));
+
+    const { error: insErr } = await supabase.from('donor_warehouse_stock').insert(dbPayload);
+    if (insErr) throw new Error(`DB Insert Error: ${insErr.message}`);
+
+    await log(
+      `Saved ${dbPayload.length} records across ${warehousesProcessed} WH for ${targetDate}!`,
+      'ok'
+    );
 
     return { count: allExtractedData.length, data: allExtractedData, warehousesProcessed };
   } finally {
@@ -405,6 +453,7 @@ async function executeCuboidJobOnCloud(job) {
   };
 
   const isTest = job.job_type === 'test_scrape';
+  const isManualReview = job.job_type === 'manual_scrape';
 
   try {
     await log(`Claimed by ${RUNNER_LABEL} (${job.job_type}).`);
@@ -426,26 +475,34 @@ async function executeCuboidJobOnCloud(job) {
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
+        if (await isJobCancelled(job.id)) {
+          throw new Error(JOB_CANCELLED_ERR);
+        }
         if (attempt > 1) {
           await log(`Retrying CUBOID scrape (Attempt ${attempt}/${maxAttempts})...`, 'warn');
           await new Promise((r) => setTimeout(r, 5000));
         }
 
         const res = await runSingleScrapeAttempt({
+          jobId: job.id,
           settings,
           mappings: mappings || [],
           targetDate,
           whCode: job.wh_code,
           isTest,
+          isManualReview,
           log,
         });
+
+        const nextStatus = isManualReview ? 'awaiting_review' : 'done';
+        const storeResultData = isTest || isManualReview;
 
         await supabase
           .from('cuboid_jobs')
           .update({
-            status: 'done',
+            status: nextStatus,
             records_count: res.count,
-            result_data: isTest ? res.data : null,
+            result_data: storeResultData ? res.data : null,
             logs: jobLogs,
             error_message: null,
             is_critical_alert: false,
@@ -453,7 +510,7 @@ async function executeCuboidJobOnCloud(job) {
           })
           .eq('id', job.id);
 
-        if (!isTest) {
+        if (!isTest && !isManualReview) {
           lastSyncMeta = {
             last_sync_date: targetDate,
             last_sync_status: 'done',
@@ -473,6 +530,20 @@ async function executeCuboidJobOnCloud(job) {
         }
         return;
       } catch (err) {
+        if (err && err.message === JOB_CANCELLED_ERR) {
+          await log('Extraction stopped manually by user.', 'warn');
+          await supabase
+            .from('cuboid_jobs')
+            .update({
+              status: 'cancelled',
+              error_message: 'Stopped manually by user.',
+              logs: jobLogs,
+              is_critical_alert: false,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', job.id);
+          return;
+        }
         lastError = err;
         await log(`Attempt ${attempt}/${maxAttempts} failed: ${err.message}`, 'err');
       }
@@ -480,7 +551,6 @@ async function executeCuboidJobOnCloud(job) {
 
     const finalErr = lastError ? lastError.message : 'Unknown scraping error';
 
-    // Automatic Fallback to an Online Daily Helper PC if enabled
     const canFallback =
       !isTest &&
       Boolean(settings.fallback_to_pc_on_error) &&
@@ -592,7 +662,6 @@ async function pollPendingCloudJobs() {
   }
 }
 
-// Scheduled Daily Auto-Sync (Correct GMT+6 h23 Time & Date)
 cron.schedule('* * * * *', async () => {
   if (isBusy) return;
   try {
@@ -640,7 +709,6 @@ cron.schedule('* * * * *', async () => {
         return;
       }
 
-      // If runner is CLOUD or AUTO, claim immediately on this Cloud VM
       if (createdJob && (runnerPref === 'CLOUD' || runnerPref === 'AUTO')) {
         const { data: claimed } = await supabase
           .from('cuboid_jobs')
@@ -664,7 +732,6 @@ cron.schedule('* * * * *', async () => {
   }
 });
 
-// Lightweight health endpoint (website uses Supabase directly — no IP dependency)
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,

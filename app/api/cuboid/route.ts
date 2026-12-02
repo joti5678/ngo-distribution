@@ -20,6 +20,30 @@ function getDhakaHHMM(): string {
   }).format(new Date());
 }
 
+function getDhakaHMS(): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date());
+}
+
+function formatDhakaNow(): string {
+  return (
+    new Date().toLocaleString('en-GB', {
+      timeZone: 'Asia/Dhaka',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }) + ' (GMT+6)'
+  );
+}
+
 function normalizeWorkers(rows: any[]) {
   const now = Date.now();
   return (rows || []).map((w) => {
@@ -101,7 +125,6 @@ async function sendFreeWhatsAppMessage(params: {
     return { ok: true, detail: 'WhatsApp notification sent via CallMeBot.' };
   }
 
-  // Free Custom Webhook (works with Telegram Bot API URL, self-hosted Baileys bot, or SMS gateway)
   const webhookUrl = String(params.webhookUrl || '').trim();
   if (!webhookUrl) {
     return { ok: false, detail: 'Custom Webhook URL is required.' };
@@ -175,7 +198,6 @@ export async function GET(req: NextRequest) {
     const cloudServer = normalizeCloudServer(cloudRow);
     const pcWorkers = normalizeWorkers(workerRows || []);
 
-    // Build last-7-days coverage map (GMT+6)
     const countByDate = new Map<string, { rows: number; warehouses: Set<string> }>();
     for (const r of recentStockRows || []) {
       const d = String(r.stock_date || '').slice(0, 10);
@@ -196,7 +218,6 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // Detect if expected stock date is missing after scheduled run time
     const isPrevDay = settingsRow?.is_previous_day_stock ?? true;
     const expectedStockDate = isPrevDay ? yesterdayDhaka : todayDhaka;
     const scheduledHHMM = settingsRow?.fetch_time
@@ -226,7 +247,6 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Never leak plaintext donor_password or management_password on GET
     const safeSettings = settingsRow
       ? {
           id: settingsRow.id,
@@ -300,11 +320,9 @@ export async function POST(req: NextRequest) {
 
     const storedMgmtPass = settingsRow?.management_password || '123456';
 
-    const verifyMgmt = () => {
-      return String(managementPassword || '') === String(storedMgmtPass);
-    };
+    const verifyMgmt = () => String(managementPassword || '') === String(storedMgmtPass);
 
-    // 1. Unlock CUBOID Credentials (Protected by Management Password)
+    // 1. Unlock CUBOID Credentials
     if (action === 'unlock_credentials') {
       if (!verifyMgmt()) {
         return NextResponse.json({ error: 'Incorrect management password.' }, { status: 401 });
@@ -320,7 +338,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 2. Save Schedule, Runner, Alerts & (optionally) Credentials
+    // 2. Save Settings
     if (action === 'save_settings') {
       const updateObj: Record<string, any> = {
         is_active: Boolean(payload?.is_active),
@@ -343,7 +361,6 @@ export async function POST(req: NextRequest) {
         updateObj.whatsapp_api_key = String(payload.whatsapp_api_key).trim();
       }
 
-      // Only update portal credentials if unlocked with valid management password
       if (payload?.credentials_unlocked) {
         if (!verifyMgmt()) {
           return NextResponse.json(
@@ -385,7 +402,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'CUBOID settings saved successfully.' });
     }
 
-    // 3. Save Dynamic Warehouse Mappings
+    // 3. Save Mappings
     if (action === 'save_mappings') {
       const incoming: any[] = Array.isArray(payload?.mappings) ? payload.mappings : [];
       const removedIds: string[] = Array.isArray(payload?.removed_ids) ? payload.removed_ids : [];
@@ -422,10 +439,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Warehouse mappings saved successfully.' });
     }
 
-    // 4. Trigger Live Scrape / Test Scrape Job (Routed to Cloud VM or Daily Helper PC)
+    // 4. Trigger Live Scrape / Test Scrape Job
     if (action === 'trigger_job') {
       const jobType = payload?.job_type === 'test_scrape' ? 'test_scrape' : 'manual_scrape';
-      const targetRunner = String(payload?.target_runner || settingsRow?.default_runner || 'AUTO').trim();
+      const targetRunner = String(
+        payload?.target_runner || settingsRow?.default_runner || 'AUTO'
+      ).trim();
       const targetDate = String(payload?.target_date || getDhakaDateStr(-1)).trim();
       const whCode = payload?.wh_code ? String(payload.wh_code).trim() : null;
       const showBrowser = Boolean(payload?.show_browser);
@@ -437,7 +456,6 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Check runner availability before queueing
       const [{ data: cloudRow }, { data: workerRows }] = await Promise.all([
         supabase.from('cuboid_server_status').select('*').eq('id', 'cloud-gcp-vm').maybeSingle(),
         supabase.from('gdt_workers').select('*'),
@@ -477,11 +495,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (
-        targetRunner !== 'AUTO' &&
-        targetRunner !== 'CLOUD' &&
-        targetRunner !== 'ANY_PC'
-      ) {
+      if (targetRunner !== 'AUTO' && targetRunner !== 'CLOUD' && targetRunner !== 'ANY_PC') {
         const chosenPc = pcs.find((w) => w.worker_id === targetRunner);
         if (!chosenPc || chosenPc.status === 'offline' || chosenPc.status === 'paused') {
           return NextResponse.json(
@@ -497,15 +511,13 @@ export async function POST(req: NextRequest) {
 
       const initLog = [
         {
-          time: new Intl.DateTimeFormat('en-GB', {
-            timeZone: 'Asia/Dhaka',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: false,
-          }).format(new Date()),
+          time: getDhakaHMS(),
           level: 'info',
-          message: `Job queued (${jobType === 'test_scrape' ? `Test WH ${whCode}` : `Fetch All for ${targetDate}`}) → Target: ${targetRunner}`,
+          message: `Job queued (${
+            jobType === 'test_scrape'
+              ? `Test WH ${whCode}`
+              : `Manual Fetch for ${targetDate} — Review before Save`
+          }) → Target: ${targetRunner}`,
         },
       ];
 
@@ -532,11 +544,322 @@ export async function POST(req: NextRequest) {
         message:
           jobType === 'test_scrape'
             ? `Live test queued for WH [${whCode}]. Watch live logs below.`
-            : `CUBOID fetch & save queued for ${targetDate}. Watch live logs below.`,
+            : `Extraction started for ${targetDate}. A review popup will appear before saving.`,
       });
     }
 
-    // 5. Send Free WhatsApp Test Notification
+    // 5. Stop / Cancel a Pending or Running Job
+    if (action === 'stop_job') {
+      const targetJobId = String(payload?.job_id || '').trim();
+
+      let query = supabase
+        .from('cuboid_jobs')
+        .select('*')
+        .in('status', ['pending', 'running']);
+
+      if (targetJobId) {
+        query = query.eq('id', targetJobId);
+      }
+
+      const { data: runningJobs } = await query;
+      if (!runningJobs || runningJobs.length === 0) {
+        return NextResponse.json({ ok: true, message: 'No active running job to stop.' });
+      }
+
+      for (const j of runningJobs) {
+        const nextLogs = Array.isArray(j.logs) ? [...j.logs] : [];
+        nextLogs.push({
+          time: getDhakaHMS(),
+          level: 'warn',
+          message: 'Stop requested by user. Cancelling browser extraction...',
+        });
+        await supabase
+          .from('cuboid_jobs')
+          .update({
+            status: 'cancelled',
+            error_message: 'Stopped manually by user.',
+            is_critical_alert: false,
+            logs: nextLogs,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', j.id);
+      }
+
+      return NextResponse.json({
+        ok: true,
+        message: `Stop signal sent to ${runningJobs.length} active job(s). Process will halt immediately.`,
+      });
+    }
+
+    // 6. Confirm & Save Extracted Manual Fetch Data to DB
+    if (action === 'commit_manual_job') {
+      const targetJobId = String(payload?.job_id || '').trim();
+      if (!targetJobId) {
+        return NextResponse.json({ error: 'Job ID is required.' }, { status: 400 });
+      }
+
+      const { data: job, error: fetchErr } = await supabase
+        .from('cuboid_jobs')
+        .select('*')
+        .eq('id', targetJobId)
+        .maybeSingle();
+
+      if (fetchErr || !job) {
+        return NextResponse.json({ error: 'Extracted job not found.' }, { status: 404 });
+      }
+
+      if (job.status === 'done') {
+        return NextResponse.json({ error: 'This extracted data was already saved.' }, { status: 400 });
+      }
+
+      const extractedRows: any[] = Array.isArray(job.result_data) ? job.result_data : [];
+      if (extractedRows.length === 0) {
+        return NextResponse.json(
+          { error: 'No extracted rows available to save in this job.' },
+          { status: 400 }
+        );
+      }
+
+      const saveDate = String(payload?.target_date || job.target_date || getDhakaDateStr(-1)).trim();
+      const nowIso = new Date().toISOString();
+
+      const { error: delErr } = await supabase
+        .from('donor_warehouse_stock')
+        .delete()
+        .eq('stock_date', saveDate);
+      if (delErr) throw new Error(`DB Delete Error: ${delErr.message}`);
+
+      const dbPayload = extractedRows.map((item) => ({
+        warehouse_code: String(item.warehouse_code || item.donor_warehouse_code || '').trim(),
+        warehouse_name: String(
+          item.warehouse_name || item.warehouse_code || item.donor_warehouse_code || ''
+        ).trim(),
+        product_code: String(item.product_code || '').trim(),
+        product_name: String(item.product_name || '').trim(),
+        quantity: Number(item.quantity) || 0,
+        stock_date: saveDate,
+        fetch_date: nowIso,
+      }));
+
+      const { error: insErr } = await supabase.from('donor_warehouse_stock').insert(dbPayload);
+      if (insErr) throw new Error(`DB Insert Error: ${insErr.message}`);
+
+      const whSet = new Set(dbPayload.map((r) => r.warehouse_code));
+      const nextLogs = Array.isArray(job.logs) ? [...job.logs] : [];
+      nextLogs.push({
+        time: getDhakaHMS(),
+        level: 'ok',
+        message: `Confirmed & saved ${dbPayload.length} records across ${whSet.size} warehouse(s) for ${saveDate}.`,
+      });
+
+      await supabase
+        .from('cuboid_jobs')
+        .update({
+          status: 'done',
+          target_date: saveDate,
+          records_count: dbPayload.length,
+          logs: nextLogs,
+          is_critical_alert: false,
+          updated_at: nowIso,
+        })
+        .eq('id', job.id);
+
+      // Update cloud sync metadata if run on cloud
+      if (String(job.claimed_by || '').toLowerCase().includes('cloud')) {
+        await supabase
+          .from('cuboid_server_status')
+          .update({
+            last_sync_date: saveDate,
+            last_sync_status: 'done',
+            last_sync_count: dbPayload.length,
+            last_error: null,
+            updated_at: nowIso,
+          })
+          .eq('id', 'cloud-gcp-vm');
+      }
+
+      if (settingsRow?.whatsapp_enabled && settingsRow?.notify_on_success) {
+        const waMsg = [
+          `✅ CUBOID Manual Sync Saved`,
+          `Date: ${saveDate}`,
+          `Records: ${dbPayload.length} (${whSet.size} WH)`,
+          `Runner: ${job.claimed_by || 'Manual'}`,
+          `Time: ${formatDhakaNow()}`,
+        ].join('\n');
+        await sendFreeWhatsAppMessage({
+          provider: settingsRow.whatsapp_provider || 'callmebot',
+          phone: settingsRow.whatsapp_phone,
+          apiKey: settingsRow.whatsapp_api_key,
+          webhookUrl: settingsRow.whatsapp_webhook_url,
+          message: waMsg,
+        }).catch(() => {});
+      }
+
+      return NextResponse.json({
+        ok: true,
+        count: dbPayload.length,
+        warehouses: whSet.size,
+        message: `Successfully saved ${dbPayload.length} records across ${whSet.size} warehouse(s) for ${saveDate}!`,
+      });
+    }
+
+    // 7. Discard Extracted Manual Fetch Without Saving
+    if (action === 'discard_manual_job') {
+      const targetJobId = String(payload?.job_id || '').trim();
+      if (!targetJobId) {
+        return NextResponse.json({ error: 'Job ID is required.' }, { status: 400 });
+      }
+      const { data: job } = await supabase
+        .from('cuboid_jobs')
+        .select('logs')
+        .eq('id', targetJobId)
+        .maybeSingle();
+
+      const nextLogs = Array.isArray(job?.logs) ? [...job.logs] : [];
+      nextLogs.push({
+        time: getDhakaHMS(),
+        level: 'warn',
+        message: 'Extracted data discarded by user (database unchanged).',
+      });
+
+      await supabase
+        .from('cuboid_jobs')
+        .update({
+          status: 'discarded',
+          result_data: null,
+          logs: nextLogs,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', targetJobId);
+
+      return NextResponse.json({
+        ok: true,
+        message: 'Extracted preview discarded. Database was not modified.',
+      });
+    }
+
+    // 8. Upload Excel / CSV Missing Date Stock Data
+    if (action === 'upload_excel_stock') {
+      const rawRows: any[] = Array.isArray(payload?.rows) ? payload.rows : [];
+      const overwriteScope =
+        payload?.overwrite_scope === 'uploaded_wh_only' ? 'uploaded_wh_only' : 'full_date';
+
+      if (rawRows.length === 0) {
+        return NextResponse.json(
+          { error: 'No valid rows found in the uploaded file.' },
+          { status: 400 }
+        );
+      }
+
+      const { data: mappings } = await supabase.from('warehouse_mappings').select('*');
+      const whNameMap = new Map<string, string>();
+      for (const m of mappings || []) {
+        if (m.donor_wh_code) {
+          whNameMap.set(
+            String(m.donor_wh_code).trim().toLowerCase(),
+            String(m.donor_wh_name || m.donor_wh_code).trim()
+          );
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const byDate = new Map<string, any[]>();
+
+      for (const r of rawRows) {
+        const stockDate = String(r.stock_date || '').trim();
+        const whCode = String(r.warehouse_code || '').trim();
+        const prodCode = String(r.product_code || '').trim();
+        const prodName = String(r.product_name || prodCode).trim();
+        const qty = Number(r.quantity);
+
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(stockDate)) {
+          return NextResponse.json(
+            { error: `Invalid date format "${stockDate}". Use YYYY-MM-DD (e.g., 2026-12-01).` },
+            { status: 400 }
+          );
+        }
+        if (!whCode || !prodCode || !Number.isFinite(qty)) continue;
+
+        const resolvedWhName =
+          String(r.warehouse_name || '').trim() ||
+          whNameMap.get(whCode.toLowerCase()) ||
+          whCode;
+
+        if (!byDate.has(stockDate)) byDate.set(stockDate, []);
+        byDate.get(stockDate)!.push({
+          warehouse_code: whCode,
+          warehouse_name: resolvedWhName,
+          product_code: prodCode,
+          product_name: prodName,
+          quantity: qty,
+          stock_date: stockDate,
+          fetch_date: nowIso,
+        });
+      }
+
+      if (byDate.size === 0) {
+        return NextResponse.json(
+          { error: 'No valid stock records to upload after validation.' },
+          { status: 400 }
+        );
+      }
+
+      let totalInserted = 0;
+      const dateSummary: string[] = [];
+
+      for (const [dateStr, items] of byDate.entries()) {
+        const whCodes = Array.from(new Set(items.map((x) => x.warehouse_code)));
+
+        if (overwriteScope === 'uploaded_wh_only') {
+          const { error: delErr } = await supabase
+            .from('donor_warehouse_stock')
+            .delete()
+            .eq('stock_date', dateStr)
+            .in('warehouse_code', whCodes);
+          if (delErr) throw new Error(`DB Delete Error (${dateStr}): ${delErr.message}`);
+        } else {
+          const { error: delErr } = await supabase
+            .from('donor_warehouse_stock')
+            .delete()
+            .eq('stock_date', dateStr);
+          if (delErr) throw new Error(`DB Delete Error (${dateStr}): ${delErr.message}`);
+        }
+
+        const { error: insErr } = await supabase.from('donor_warehouse_stock').insert(items);
+        if (insErr) throw new Error(`DB Insert Error (${dateStr}): ${insErr.message}`);
+
+        totalInserted += items.length;
+        dateSummary.push(`${dateStr} (${items.length} items, ${whCodes.length} WH)`);
+      }
+
+      // Record in cuboid_jobs history
+      const datesList = Array.from(byDate.keys()).sort();
+      await supabase.from('cuboid_jobs').insert({
+        job_type: 'excel_upload',
+        trigger_source: 'EXCEL_UPLOAD',
+        target_runner: 'EXCEL_UPLOAD',
+        claimed_by: 'Excel Upload',
+        status: 'done',
+        target_date: datesList.join(', '),
+        records_count: totalInserted,
+        logs: [
+          {
+            time: getDhakaHMS(),
+            level: 'ok',
+            message: `Uploaded ${totalInserted} records via Excel/CSV: ${dateSummary.join(' | ')}`,
+          },
+        ],
+        is_critical_alert: false,
+      });
+
+      return NextResponse.json({
+        ok: true,
+        count: totalInserted,
+        message: `Uploaded and saved ${totalInserted} records for ${dateSummary.join(', ')}!`,
+      });
+    }
+
+    // 9. Send Free WhatsApp Test Notification
     if (action === 'test_notification') {
       const provider = payload?.whatsapp_provider || settingsRow?.whatsapp_provider || 'callmebot';
       const phone = payload?.whatsapp_phone || settingsRow?.whatsapp_phone || '';
@@ -547,17 +870,7 @@ export async function POST(req: NextRequest) {
       const webhookUrl =
         payload?.whatsapp_webhook_url || settingsRow?.whatsapp_webhook_url || '';
 
-      const nowStr = new Date().toLocaleString('en-GB', {
-        timeZone: 'Asia/Dhaka',
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-      });
-
-      const msg = `✅ CUBOID Automation Test Alert\nYour free notification channel is working!\nTime: ${nowStr} (GMT+6)`;
+      const msg = `✅ CUBOID Automation Test Alert\nYour free notification channel is working!\nTime: ${formatDhakaNow()}`;
 
       const result = await sendFreeWhatsAppMessage({
         provider,
@@ -573,7 +886,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: result.detail });
     }
 
-    // 6. Acknowledge / Dismiss Critical Alerts
+    // 10. Acknowledge Alerts
     if (action === 'acknowledge_alerts') {
       const jobIdToAck = payload?.job_id;
       if (jobIdToAck) {
@@ -591,10 +904,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Critical alert acknowledged.' });
     }
 
-    // 7. Delete Fetched Stock Data (Protected by Management Password)
-    if (action === 'delete_stock_data') {
+    // 11. Step 1 of 2-Step Protected Delete: Verify Password & Return Exact Record Count
+    if (action === 'verify_delete_step1') {
       if (!verifyMgmt()) {
-        return NextResponse.json({ error: 'Incorrect management password.' }, { status: 401 });
+        return NextResponse.json({ error: 'Incorrect Management Password!' }, { status: 401 });
       }
       const stockDate = String(payload?.stock_date || '').trim();
       const whCode = String(payload?.wh_code || 'ALL').trim();
@@ -602,16 +915,78 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Target stock date is required.' }, { status: 400 });
       }
 
-      let query = supabase.from('donor_warehouse_stock').delete().eq('stock_date', stockDate);
+      let q = supabase
+        .from('donor_warehouse_stock')
+        .select('warehouse_code, warehouse_name')
+        .eq('stock_date', stockDate);
       if (whCode !== 'ALL') {
-        query = query.eq('warehouse_code', whCode);
+        q = q.eq('warehouse_code', whCode);
       }
-      const { error } = await query;
+
+      const { data: matchingRows, error } = await q;
       if (error) throw error;
+
+      const byWh = new Map<string, { code: string; name: string; count: number }>();
+      for (const r of matchingRows || []) {
+        const code = String(r.warehouse_code || 'UNKNOWN');
+        if (!byWh.has(code)) {
+          byWh.set(code, { code, name: String(r.warehouse_name || code), count: 0 });
+        }
+        byWh.get(code)!.count += 1;
+      }
 
       return NextResponse.json({
         ok: true,
-        message: `Deleted stock records for ${stockDate} (${
+        total_rows: (matchingRows || []).length,
+        warehouse_breakdown: Array.from(byWh.values()),
+      });
+    }
+
+    // 12. Step 2 of 2-Step Protected Delete: Execute Permanent Deletion
+    if (action === 'delete_stock_data') {
+      if (!verifyMgmt()) {
+        return NextResponse.json({ error: 'Incorrect Management Password!' }, { status: 401 });
+      }
+      if (String(payload?.confirm_text || '').trim().toUpperCase() !== 'DELETE') {
+        return NextResponse.json(
+          { error: 'Please type DELETE to confirm permanent deletion.' },
+          { status: 400 }
+        );
+      }
+
+      const stockDate = String(payload?.stock_date || '').trim();
+      const whCode = String(payload?.wh_code || 'ALL').trim();
+      if (!stockDate) {
+        return NextResponse.json({ error: 'Target stock date is required.' }, { status: 400 });
+      }
+
+      let query = supabase
+        .from('donor_warehouse_stock')
+        .delete()
+        .eq('stock_date', stockDate);
+      if (whCode !== 'ALL') {
+        query = query.eq('warehouse_code', whCode);
+      }
+
+      const { data: deletedRows, error } = await query.select('id');
+      if (error) throw error;
+
+      const deletedCount = (deletedRows || []).length;
+      if (deletedCount === 0) {
+        return NextResponse.json(
+          {
+            error: `No stock records were found for ${stockDate} (${
+              whCode === 'ALL' ? 'All Warehouses' : `WH ${whCode}`
+            }).`,
+          },
+          { status: 404 }
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        deleted_count: deletedCount,
+        message: `Permanently deleted ${deletedCount} stock record(s) for ${stockDate} (${
           whCode === 'ALL' ? 'All Warehouses' : `WH ${whCode}`
         }).`,
       });
