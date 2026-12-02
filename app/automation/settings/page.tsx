@@ -1,674 +1,1713 @@
-"use client";
+'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
-import { Icons } from '../../components/Icons'; 
-import { createClient } from '@supabase/supabase-js';
+import React, { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '', 
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
+interface CuboidSettings {
+  id: string;
+  is_active: boolean;
+  fetch_time: string;
+  timezone: string;
+  is_previous_day_stock: boolean;
+  donor_url: string;
+  has_credentials: boolean;
+  masked_user: string;
+  default_runner: string;
+  retry_count: number;
+  fallback_to_pc_on_error: boolean;
+  whatsapp_enabled: boolean;
+  whatsapp_provider: string;
+  whatsapp_phone: string;
+  has_whatsapp_api_key: boolean;
+  whatsapp_webhook_url: string;
+  notify_on_success: boolean;
+  notify_on_error: boolean;
+  updated_at: string | null;
+}
 
-// এখন আর সরাসরি আইপি দেওয়া লাগবে না। Next.js প্রক্সির মাধ্যমে কল যাবে।
-const BOT_API_BASE = '/bot-api'; 
+interface WarehouseOption {
+  id: string;
+  name: string;
+  code: string | null;
+}
 
-export default function AutomationSettingsPage() {
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSaving, setIsSaving] = useState(false);
-  const [isTesting, setIsTesting] = useState(false);
-  const [isManualFetching, setIsManualFetching] = useState(false);
-  
-  // Custom Alert Popup State
-  const [popup, setPopup] = useState<{ show: boolean, title: string, text: string, type: 'success' | 'error' | 'info' }>({ show: false, title: '', text: '', type: 'info' });
+interface MappingRow {
+  id: string;
+  donor_wh_code: string;
+  donor_wh_name: string;
+  system_wh_id: string;
+}
 
-  // Config State
-  const [settingsId, setSettingsId] = useState<string | null>(null);
-  const [isActive, setIsActive] = useState(false);
-  const [fetchTime, setFetchTime] = useState('00:15');
-  const [timezone, setTimezone] = useState('Asia/Dhaka');
-  const [isPrevDay, setIsPrevDay] = useState(true);
+interface CloudServerStatus {
+  id: string;
+  runner_name: string;
+  status: 'online' | 'busy' | 'offline';
+  hostname: string | null;
+  ip_address: string | null;
+  last_heartbeat: string | null;
+  last_sync_date: string | null;
+  last_sync_status: string | null;
+  last_sync_count: number;
+  last_error: string | null;
+}
 
-  // Credentials State
-  const [targetUrl, setTargetUrl] = useState('');
-  const [targetUser, setTargetUser] = useState('');
-  const [targetPass, setTargetPass] = useState('');
-  const [dbMgmtPass, setDbMgmtPass] = useState('123456');
+interface PcWorkerItem {
+  worker_id: string;
+  worker_name: string;
+  hostname: string | null;
+  status: 'online' | 'busy' | 'paused' | 'offline';
+  browser_ready: boolean;
+  last_heartbeat: string | null;
+}
 
-  // Security State for Credentials
-  const [isCredentialsUnlocked, setIsCredentialsUnlocked] = useState(false);
-  const [showPassModal, setShowPassModal] = useState(false);
-  const [inputPass, setInputPass] = useState('');
+interface CuboidLogEntry {
+  time: string;
+  level?: 'info' | 'ok' | 'warn' | 'err';
+  message: string;
+}
 
-  // Delete Action State
-  const [showDeleteModal, setShowDeleteModal] = useState(false);
-  const [deleteDate, setDeleteDate] = useState('');
-  const [deleteWhCode, setDeleteWhCode] = useState('ALL');
-  const [isDeleting, setIsDeleting] = useState(false);
+interface CuboidJob {
+  id: string;
+  job_type: 'scheduled_scrape' | 'manual_scrape' | 'test_scrape';
+  trigger_source: string;
+  target_runner: string;
+  claimed_by: string | null;
+  status: 'pending' | 'running' | 'done' | 'error';
+  target_date: string | null;
+  wh_code: string | null;
+  show_browser: boolean;
+  records_count: number;
+  result_data: any[] | null;
+  logs: CuboidLogEntry[];
+  error_message: string | null;
+  is_critical_alert: boolean;
+  alert_acknowledged: boolean;
+  created_at: string;
+  updated_at: string;
+}
 
-  // Test & Manual Fetch State
-  const [testWhCode, setTestWhCode] = useState('');
-  const [manualDate, setManualDate] = useState('');
-  const [testData, setTestData] = useState<any[] | null>(null);
+interface DailyCoverageItem {
+  date: string;
+  rows: number;
+  warehouses: number;
+}
 
-  // Terminal Logs State
-  const [serverLogs, setServerLogs] = useState<string[]>([]);
-  const [autoRefreshLogs, setAutoRefreshLogs] = useState(false);
-  const logsEndRef = useRef<HTMLDivElement>(null);
+interface MissingDateAlert {
+  date: string;
+  scheduled_time: string;
+  message: string;
+}
 
-  // Mappings State
-  const [mappings, setMappings] = useState<any[]>([]);
-  const [systemWarehouses, setSystemWarehouses] = useState<any[]>([]);
+function formatDhakaDateTime(iso: string | null): string {
+  if (!iso) return 'Never';
+  try {
+    return (
+      new Date(iso).toLocaleString('en-GB', {
+        timeZone: 'Asia/Dhaka',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }) + ' (GMT+6)'
+    );
+  } catch {
+    return iso;
+  }
+}
 
-  const timezones = ["Asia/Dhaka", "UTC", "America/New_York", "Europe/London"];
+export default function CuboidAutomationPage() {
+  const logsEndRef = useRef<HTMLDivElement | null>(null);
+  const runnerInitialized = useRef(false);
+
+  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<'monitor' | 'setup'>('monitor');
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Live Status & History Data
+  const [todayDhaka, setTodayDhaka] = useState('');
+  const [expectedDate, setExpectedDate] = useState('');
+  const [cloudServer, setCloudServer] = useState<CloudServerStatus | null>(null);
+  const [pcWorkers, setPcWorkers] = useState<PcWorkerItem[]>([]);
+  const [jobs, setJobs] = useState<CuboidJob[]>([]);
+  const [dailyCoverage, setDailyCoverage] = useState<DailyCoverageItem[]>([]);
+  const [missingDateAlert, setMissingDateAlert] = useState<MissingDateAlert | null>(null);
+  const [criticalAlerts, setCriticalAlerts] = useState<CuboidJob[]>([]);
+
+  // Active & Selected Job for Live Log Viewer
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [selectedLogJobId, setSelectedLogJobId] = useState<string | null>(null);
+  const [testPreviewData, setTestPreviewData] = useState<any[] | null>(null);
+  const [testPreviewTitle, setTestPreviewTitle] = useState<string>('');
+
+  // Manual Fetch & Test Controls
+  const [selectedRunner, setSelectedRunner] = useState<string>('AUTO');
+  const [manualDate, setManualDate] = useState<string>('');
+  const [testWhCode, setTestWhCode] = useState<string>('');
+  const [showBrowser, setShowBrowser] = useState<boolean>(false);
+  const [submittingJob, setSubmittingJob] = useState<boolean>(false);
+
+  // Setup Form State
+  const [isActive, setIsActive] = useState<boolean>(true);
+  const [fetchTime, setFetchTime] = useState<string>('00:45');
+  const [timezone, setTimezone] = useState<string>('Asia/Dhaka');
+  const [isPrevDay, setIsPrevDay] = useState<boolean>(true);
+  const [defaultRunner, setDefaultRunner] = useState<string>('AUTO');
+  const [retryCount, setRetryCount] = useState<number>(3);
+  const [fallbackToPc, setFallbackToPc] = useState<boolean>(true);
+
+  // Free WhatsApp Alert Config
+  const [waEnabled, setWaEnabled] = useState<boolean>(false);
+  const [waProvider, setWaProvider] = useState<string>('callmebot');
+  const [waPhone, setWaPhone] = useState<string>('');
+  const [waApiKeyInput, setWaApiKeyInput] = useState<string>('');
+  const [hasWaApiKey, setHasWaApiKey] = useState<boolean>(false);
+  const [waWebhookUrl, setWaWebhookUrl] = useState<string>('');
+  const [notifySuccess, setNotifySuccess] = useState<boolean>(true);
+  const [notifyError, setNotifyError] = useState<boolean>(true);
+  const [testingWa, setTestingWa] = useState<boolean>(false);
+  const [savingSettings, setSavingSettings] = useState<boolean>(false);
+
+  // Credentials Vault State (Locked by default)
+  const [hasCreds, setHasCreds] = useState<boolean>(false);
+  const [maskedUser, setMaskedUser] = useState<string>('Not set');
+  const [credUnlocked, setCredUnlocked] = useState<boolean>(false);
+  const [mgmtPassSession, setMgmtPassSession] = useState<string>('');
+  const [unlockModalOpen, setUnlockModalOpen] = useState<boolean>(false);
+  const [unlockPassInput, setUnlockPassInput] = useState<string>('');
+  const [unlockError, setUnlockError] = useState<string>('');
+  const [donorUrl, setDonorUrl] = useState<string>('');
+  const [donorUser, setDonorUser] = useState<string>('');
+  const [donorPass, setDonorPass] = useState<string>('');
+  const [newMgmtPass, setNewMgmtPass] = useState<string>('');
+
+  // Warehouse Mappings State
+  const [warehouses, setWarehouses] = useState<WarehouseOption[]>([]);
+  const [mappings, setMappings] = useState<MappingRow[]>([]);
+  const [removedMappingIds, setRemovedMappingIds] = useState<string[]>([]);
+  const [savingMappings, setSavingMappings] = useState<boolean>(false);
+  const mappingsDirty = useRef(false);
+
+  // Protected Delete Stock Data Modal
+  const [deleteModalOpen, setDeleteModalOpen] = useState<boolean>(false);
+  const [deleteDate, setDeleteDate] = useState<string>('');
+  const [deleteWhCode, setDeleteWhCode] = useState<string>('ALL');
+  const [deletePassInput, setDeletePassInput] = useState<string>('');
+  const [deletingStock, setDeletingStock] = useState<boolean>(false);
+
+  const showNotice = (type: 'ok' | 'err', text: string) => {
+    setNotice({ type, text });
+    setTimeout(() => setNotice(null), 6000);
+  };
+
+  const lockCredentials = () => {
+    setCredUnlocked(false);
+    setMgmtPassSession('');
+    setDonorPass('');
+    setNewMgmtPass('');
+  };
+
+  const callApi = async (action: string, payload?: any, managementPassword?: string) => {
+    const res = await fetch('/api/cuboid', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ action, payload, managementPassword }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Operation failed');
+    return data;
+  };
+
+  const loadData = async (silent = false, jobIdOverride?: string | null) => {
+    if (!silent) setLoading(true);
+    try {
+      const targetJobId = jobIdOverride !== undefined ? jobIdOverride : activeJobId;
+      const url = targetJobId
+        ? `/api/cuboid?jobId=${encodeURIComponent(targetJobId)}`
+        : '/api/cuboid';
+      const res = await fetch(url, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load CUBOID monitor');
+
+      if (data.today_dhaka) setTodayDhaka(data.today_dhaka);
+      if (data.expected_stock_date) {
+        setExpectedDate(data.expected_stock_date);
+        setManualDate((prev) => prev || data.expected_stock_date);
+        setDeleteDate((prev) => prev || data.expected_stock_date);
+      }
+
+      setCloudServer(data.cloud_server || null);
+      setPcWorkers(data.pc_workers || []);
+      setJobs(data.jobs || []);
+      setDailyCoverage(data.daily_coverage || []);
+      setMissingDateAlert(data.missing_date_alert || null);
+      setCriticalAlerts(data.critical_alerts || []);
+      setWarehouses(data.warehouses || []);
+
+      if (!mappingsDirty.current) {
+        setMappings(
+          (data.mappings || []).map((m: any) => ({
+            id: m.id,
+            donor_wh_code: m.donor_wh_code || '',
+            donor_wh_name: m.donor_wh_name || '',
+            system_wh_id: m.system_wh_id || '',
+          }))
+        );
+      }
+
+      if (!testWhCode && data.mappings && data.mappings.length > 0) {
+        setTestWhCode(data.mappings[0].donor_wh_code);
+      }
+
+      const st: CuboidSettings | null = data.settings;
+      if (st && !silent) {
+        setIsActive(st.is_active);
+        setFetchTime(st.fetch_time || '00:45');
+        setTimezone(st.timezone || 'Asia/Dhaka');
+        setIsPrevDay(st.is_previous_day_stock);
+        setDefaultRunner(st.default_runner || 'AUTO');
+        setRetryCount(st.retry_count || 3);
+        setFallbackToPc(st.fallback_to_pc_on_error);
+        setWaEnabled(st.whatsapp_enabled);
+        setWaProvider(st.whatsapp_provider || 'callmebot');
+        setWaPhone(st.whatsapp_phone || '');
+        setHasWaApiKey(st.has_whatsapp_api_key);
+        setWaWebhookUrl(st.whatsapp_webhook_url || '');
+        setNotifySuccess(st.notify_on_success);
+        setNotifyError(st.notify_on_error);
+        setHasCreds(st.has_credentials);
+        setMaskedUser(st.masked_user || 'Not set');
+        setDonorUrl(st.donor_url || '');
+      }
+
+      if (st && !runnerInitialized.current) {
+        runnerInitialized.current = true;
+        setSelectedRunner(st.default_runner || 'AUTO');
+      }
+
+      if (!selectedLogJobId && data.jobs && data.jobs.length > 0) {
+        setSelectedLogJobId(data.jobs[0].id);
+      }
+
+      if (data.active_job && targetJobId) {
+        const aj: CuboidJob = data.active_job;
+        setSelectedLogJobId(aj.id);
+        if (aj.status === 'done' || aj.status === 'error') {
+          setActiveJobId(null);
+          if (aj.status === 'done') {
+            if (aj.job_type === 'test_scrape' && Array.isArray(aj.result_data)) {
+              setTestPreviewData(aj.result_data);
+              setTestPreviewTitle(
+                `WH [${aj.wh_code}] — ${aj.result_data.length} items extracted via ${
+                  aj.claimed_by || 'Runner'
+                }`
+              );
+              showNotice(
+                'ok',
+                `Live test complete! Fetched ${aj.result_data.length} items from WH [${aj.wh_code}].`
+              );
+            } else {
+              showNotice(
+                'ok',
+                `CUBOID sync completed! Saved ${aj.records_count} records for ${aj.target_date}.`
+              );
+            }
+          } else {
+            showNotice('err', `CUBOID job failed: ${aj.error_message || 'Check live logs below.'}`);
+          }
+        }
+      }
+    } catch (err: any) {
+      if (!silent) showNotice('err', err.message || 'Failed to load CUBOID monitor.');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    const today = new Date();
-    const dateStr = new Date(today.getTime() - (today.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
-    setManualDate(dateStr); 
-    setDeleteDate(dateStr);
-    loadData();
-    fetchServerLogs();
+    loadData(false);
   }, []);
 
+  const hasRunningJob =
+    Boolean(activeJobId) || jobs.some((j) => j.status === 'pending' || j.status === 'running');
+
   useEffect(() => {
-      let interval: NodeJS.Timeout;
-      if (autoRefreshLogs) {
-          interval = setInterval(() => fetchServerLogs(), 3000);
-      }
-      return () => clearInterval(interval);
-  }, [autoRefreshLogs]);
+    const pollMs = hasRunningJob ? 2500 : 10000;
+    const timer = setInterval(() => {
+      loadData(true, activeJobId);
+    }, pollMs);
+    return () => clearInterval(timer);
+  }, [activeJobId, hasRunningJob]);
 
-  const showAlert = (title: string, text: string, type: 'success' | 'error' | 'info' = 'info') => {
-      setPopup({ show: true, title, text, type });
-  };
+  const viewedJob: CuboidJob | null =
+    jobs.find((j) => j.id === selectedLogJobId) || jobs[0] || null;
 
-  const loadData = async () => {
-    setIsLoading(true);
-    try {
-      const { data: settings } = await supabase.from('automation_settings').select('*').limit(1).single();
-      if (settings) {
-        setSettingsId(settings.id);
-        setIsActive(settings.is_active || false);
-        setFetchTime(settings.fetch_time ? settings.fetch_time.substring(0, 5) : '00:15');
-        setTimezone(settings.timezone || 'Asia/Dhaka');
-        setIsPrevDay(settings.is_previous_day_stock ?? true);
-        setTargetUrl(settings.donor_url || '');
-        setTargetUser(settings.donor_username || '');
-        setTargetPass(settings.donor_password || '');
-        if(settings.management_password) setDbMgmtPass(settings.management_password);
-      }
-      const { data: sysWh } = await supabase.from('warehouses').select('id, name, code').order('name');
-      if (sysWh) setSystemWarehouses(sysWh);
-
-      const { data: maps } = await supabase.from('warehouse_mappings').select('*').order('donor_wh_code');
-      if (maps) setMappings(maps);
-    } catch (error) {
-      console.error("Error loading data", error);
+  useEffect(() => {
+    if (hasRunningJob && logsEndRef.current) {
+      logsEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-    setIsLoading(false);
+  }, [viewedJob?.logs?.length, hasRunningJob]);
+
+  // Trigger Fetch All or Test Single WH
+  const handleTriggerJob = async (
+    jobType: 'manual_scrape' | 'test_scrape',
+    overrideDate?: string
+  ) => {
+    const targetDate = overrideDate || manualDate;
+    if (jobType === 'manual_scrape' && !targetDate) {
+      showNotice('err', 'Please select a target stock date.');
+      return;
+    }
+    if (jobType === 'test_scrape' && !testWhCode) {
+      showNotice('err', 'Please select a warehouse to test.');
+      return;
+    }
+
+    setSubmittingJob(true);
+    if (jobType === 'test_scrape') setTestPreviewData(null);
+
+    try {
+      const res = await callApi('trigger_job', {
+        job_type: jobType,
+        target_runner: selectedRunner,
+        target_date: targetDate,
+        wh_code: jobType === 'test_scrape' ? testWhCode : null,
+        show_browser: showBrowser,
+      });
+      if (res.job?.id) {
+        setActiveJobId(res.job.id);
+        setSelectedLogJobId(res.job.id);
+        setJobs((prev) => [res.job, ...prev].slice(0, 25));
+      }
+      showNotice('ok', res.message || 'Job queued.');
+    } catch (err: any) {
+      showNotice('err', err.message || 'Failed to start job.');
+    } finally {
+      setSubmittingJob(false);
+    }
   };
 
-  const fetchServerLogs = async () => {
-      try {
-          const res = await fetch(`${BOT_API_BASE}/logs`);
-          const result = await res.json();
-          if (result.success && result.logs) {
-              setServerLogs(result.logs);
-              if (logsEndRef.current && autoRefreshLogs) {
-                  logsEndRef.current.scrollIntoView({ behavior: "smooth" });
-              }
-          }
-      } catch (err) {
-          // If server is unreachable
-      }
+  const handleAcknowledgeAlerts = async (jobId?: string) => {
+    try {
+      await callApi('acknowledge_alerts', jobId ? { job_id: jobId } : {});
+      await loadData(true);
+      showNotice('ok', 'Alert acknowledged.');
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  const handleUnlockCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUnlockError('');
+    try {
+      const res = await callApi('unlock_credentials', {}, unlockPassInput);
+      setDonorUrl(res.credentials?.donor_url || '');
+      setDonorUser(res.credentials?.donor_username || '');
+      setDonorPass(res.credentials?.donor_password || '');
+      setMgmtPassSession(unlockPassInput);
+      setCredUnlocked(true);
+      setUnlockModalOpen(false);
+      setUnlockPassInput('');
+      showNotice('ok', 'Credentials unlocked for editing.');
+    } catch (err: any) {
+      setUnlockError(err.message || 'Incorrect management password.');
+    }
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsSaving(true);
+    setSavingSettings(true);
     try {
-      const payload = {
-        is_active: isActive, fetch_time: `${fetchTime}:00`, timezone, is_previous_day_stock: isPrevDay,
-        donor_url: targetUrl, donor_username: targetUser, donor_password: targetPass, management_password: dbMgmtPass,
-        updated_at: new Date().toISOString()
-      };
-
-      if (settingsId) await supabase.from('automation_settings').update(payload).eq('id', settingsId);
-      else {
-        const { data } = await supabase.from('automation_settings').insert([payload]).select().single();
-        if (data) setSettingsId(data.id);
-      }
-      showAlert("Saved!", "Automation settings updated successfully.", "success");
-    } catch (error: any) {
-      showAlert("Error", `Failed to save settings: ${error.message}`, "error");
-    }
-    setIsSaving(false);
-  };
-
-  const handleUnlockCredentials = () => {
-      if (inputPass === dbMgmtPass) {
-          setIsCredentialsUnlocked(true);
-          setShowPassModal(false);
-          setInputPass('');
-      } else {
-          alert("Incorrect Password!");
-      }
-  };
-
-  const executeDeleteAction = async () => {
-      if (inputPass !== dbMgmtPass) {
-          alert("Incorrect Master Password!");
-          return;
-      }
-      setShowDeleteModal(false);
-      setInputPass('');
-      setIsDeleting(true);
-
-      try {
-          let query = supabase.from('donor_warehouse_stock').delete().eq('stock_date', deleteDate);
-          if (deleteWhCode !== 'ALL') query = query.eq('warehouse_code', deleteWhCode);
-          
-          const { error } = await query;
-          if (error) throw error;
-          
-          showAlert("Deleted Successfully!", `All data for ${deleteDate} ${deleteWhCode !== 'ALL' ? `(WH: ${deleteWhCode})` : '(All Warehouses)'} has been permanently deleted from the database.`, "success");
-      } catch (error: any) {
-          showAlert("Delete Failed", error.message, "error");
-      }
-      setIsDeleting(false);
-  };
-
-  const handleLiveTest = async () => {
-    if (!testWhCode) return showAlert("Notice", "Please select a Donor Warehouse to test.", "info");
-    setIsTesting(true);
-    setTestData(null);
-    setAutoRefreshLogs(true); 
-
-    try {
-      const response = await fetch(`${BOT_API_BASE}/test-scrape?wh_code=${testWhCode}`);
-      const result = await response.json();
-      if (result.success) {
-         setTestData(result.data);
-         showAlert("Test Complete", `Fetched ${result.data.length} items from WH [${testWhCode}] successfully!`, "success");
-         setTimeout(() => window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' }), 500);
-      } else throw new Error(result.error);
-    } catch (error: any) {
-      showAlert("Test Failed", "Could not connect to Bot Server. Check if the server is running and HTTPS Mixed Content proxy is active.", "error");
+      const res = await callApi(
+        'save_settings',
+        {
+          is_active: isActive,
+          fetch_time: fetchTime,
+          timezone,
+          is_previous_day_stock: isPrevDay,
+          default_runner: defaultRunner,
+          retry_count: retryCount,
+          fallback_to_pc_on_error: fallbackToPc,
+          whatsapp_enabled: waEnabled,
+          whatsapp_provider: waProvider,
+          whatsapp_phone: waPhone,
+          whatsapp_api_key: waApiKeyInput,
+          whatsapp_webhook_url: waWebhookUrl,
+          notify_on_success: notifySuccess,
+          notify_on_error: notifyError,
+          credentials_unlocked: credUnlocked,
+          donor_url: donorUrl,
+          donor_username: donorUser,
+          donor_password: donorPass,
+          new_management_password: newMgmtPass,
+        },
+        credUnlocked ? mgmtPassSession : undefined
+      );
+      setWaApiKeyInput('');
+      lockCredentials();
+      await loadData(false);
+      showNotice('ok', res.message || 'Settings saved.');
+    } catch (err: any) {
+      showNotice('err', err.message || 'Failed to save settings.');
     } finally {
-      setIsTesting(false);
+      setSavingSettings(false);
     }
   };
 
-  const handleManualSave = async () => {
-    if (!manualDate) return showAlert("Notice", "Please select a target date.", "info");
-    setIsManualFetching(true);
-    setAutoRefreshLogs(true); 
-
+  const handleTestWhatsApp = async () => {
+    setTestingWa(true);
     try {
-      const response = await fetch(`${BOT_API_BASE}/manual-scrape`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ date: manualDate })
+      const res = await callApi('test_notification', {
+        whatsapp_provider: waProvider,
+        whatsapp_phone: waPhone,
+        whatsapp_api_key: waApiKeyInput,
+        whatsapp_webhook_url: waWebhookUrl,
       });
-      const result = await response.json();
-      if (result.success) {
-         showAlert("Fetch & Save Complete", `Successfully scraped and saved ${result.count} items for date: ${manualDate}`, "success");
-      } else throw new Error(result.error);
-    } catch (error: any) {
-      showAlert("Process Failed", "Could not connect to Bot Server. Check server status.", "error");
+      showNotice('ok', res.message || 'Test notification sent!');
+    } catch (err: any) {
+      showNotice('err', err.message || 'Notification test failed.');
     } finally {
-      setIsManualFetching(false);
+      setTestingWa(false);
     }
   };
 
-  const addMapping = () => setMappings([...mappings, { id: `temp-${Date.now()}`, donor_wh_code: '', donor_wh_name: '', system_wh_id: '' }]);
-  const updateMapping = (id: string, field: string, value: string) => setMappings(mappings.map(m => m.id === id ? { ...m, [field]: value } : m));
-  const removeMapping = async (id: string) => {
-      if (!id.startsWith('temp-')) await supabase.from('warehouse_mappings').delete().eq('id', id);
-      setMappings(mappings.filter(m => m.id !== id));
+  // Mappings Handlers
+  const addMapping = () => {
+    mappingsDirty.current = true;
+    setMappings((prev) => [
+      ...prev,
+      { id: `temp-${Date.now()}`, donor_wh_code: '', donor_wh_name: '', system_wh_id: '' },
+    ]);
   };
-  const saveMappings = async () => {
-      try {
-          const validMappings = mappings.filter(m => m.donor_wh_code && m.system_wh_id);
-          for (const map of validMappings) {
-              const payload = { donor_wh_code: map.donor_wh_code, donor_wh_name: map.donor_wh_name, system_wh_id: map.system_wh_id };
-              if (map.id && !map.id.toString().startsWith('temp-')) await supabase.from('warehouse_mappings').update(payload).eq('id', map.id);
-              else await supabase.from('warehouse_mappings').insert([payload]);
-          }
-          showAlert("Saved!", "Mappings updated successfully.", "success");
-          loadData(); 
-      } catch (error: any) {
-          showAlert("Error", `Failed to save mappings: ${error.message}`, "error");
-      }
+
+  const updateMapping = (id: string, field: keyof MappingRow, value: string) => {
+    mappingsDirty.current = true;
+    setMappings((prev) => prev.map((m) => (m.id === id ? { ...m, [field]: value } : m)));
   };
+
+  const removeMapping = (id: string) => {
+    mappingsDirty.current = true;
+    if (!id.startsWith('temp-')) {
+      setRemovedMappingIds((prev) => [...prev, id]);
+    }
+    setMappings((prev) => prev.filter((m) => m.id !== id));
+  };
+
+  const handleSaveMappings = async () => {
+    setSavingMappings(true);
+    try {
+      const res = await callApi('save_mappings', {
+        mappings,
+        removed_ids: removedMappingIds,
+      });
+      mappingsDirty.current = false;
+      setRemovedMappingIds([]);
+      await loadData(false);
+      showNotice('ok', res.message || 'Warehouse mappings saved.');
+    } catch (err: any) {
+      showNotice('err', err.message || 'Failed to save mappings.');
+    } finally {
+      setSavingMappings(false);
+    }
+  };
+
+  const handleDeleteStock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeletingStock(true);
+    try {
+      const res = await callApi(
+        'delete_stock_data',
+        { stock_date: deleteDate, wh_code: deleteWhCode },
+        deletePassInput
+      );
+      setDeleteModalOpen(false);
+      setDeletePassInput('');
+      await loadData(true);
+      showNotice('ok', res.message || 'Deleted successfully.');
+    } catch (err: any) {
+      showNotice('err', err.message || 'Delete failed.');
+    } finally {
+      setDeletingStock(false);
+    }
+  };
+
+  const onlinePcs = pcWorkers.filter((w) => w.status === 'online' || w.status === 'busy');
+  const cloudIsOnline = cloudServer?.status === 'online' || cloudServer?.status === 'busy';
 
   return (
-    <div className="flex flex-col min-h-screen bg-slate-50 w-full animate-in fade-in duration-500 relative">
-
-      {/* POPUP ALERT MODAL */}
-      {popup.show && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm px-4 animate-in fade-in duration-200">
-              <div className="bg-white p-6 rounded-3xl shadow-2xl w-full max-w-sm flex flex-col items-center text-center animate-in zoom-in-95">
-                  <div className={`w-16 h-16 rounded-full flex items-center justify-center mb-4 ${popup.type === 'success' ? 'bg-emerald-100 text-emerald-600' : popup.type === 'error' ? 'bg-rose-100 text-rose-600' : 'bg-indigo-100 text-indigo-600'}`}>
-                      <span className="text-3xl">{popup.type === 'success' ? '✅' : popup.type === 'error' ? '❌' : 'ℹ️'}</span>
-                  </div>
-                  <h3 className="font-black text-xl text-slate-900 mb-2">{popup.title}</h3>
-                  <p className="text-sm text-slate-600 mb-6 leading-relaxed">{popup.text}</p>
-                  <button onClick={() => setPopup({ ...popup, show: false })} className={`w-full py-3 text-white font-bold rounded-xl shadow-md transition-colors ${popup.type === 'success' ? 'bg-emerald-600 hover:bg-emerald-700' : popup.type === 'error' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'}`}>
-                      Okay, got it!
-                  </button>
-              </div>
+    <div className="min-h-screen bg-slate-50 p-4 md:p-6 text-slate-800">
+      <div className="max-w-7xl mx-auto space-y-4">
+        {/* Top Header */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+          <div>
+            <h1 className="text-xl font-bold text-slate-900">
+              CUBOID Warehouse Automation &amp; Live Monitor
+            </h1>
+            <p className="text-xs text-slate-500">
+              Hybrid Google Cloud + Daily Helper PC sync, live logs, missing-date critical alerts &amp; free WhatsApp notifications
+            </p>
           </div>
-      )}
 
-      {/* PASSWORD MODAL */}
-      {showPassModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-              <div className="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-sm animate-in zoom-in-95">
-                  <h3 className="font-bold text-lg text-slate-900 mb-2">Management Access</h3>
-                  <p className="text-xs text-slate-500 mb-4">Enter management password to view or edit credentials.</p>
-                  <input 
-                      type="password" 
-                      value={inputPass} 
-                      onChange={(e) => setInputPass(e.target.value)} 
-                      placeholder="••••••••"
-                      className="w-full px-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-sm text-black font-bold outline-none focus:border-indigo-500 mb-4"
-                      onKeyDown={(e) => { if(e.key === 'Enter') handleUnlockCredentials(); }}
-                  />
-                  <div className="flex space-x-3">
-                      <button onClick={() => { setShowPassModal(false); setInputPass(''); }} className="flex-1 py-2.5 bg-slate-100 text-slate-600 font-bold rounded-xl text-sm hover:bg-slate-200">Cancel</button>
-                      <button onClick={handleUnlockCredentials} className="flex-1 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-sm hover:bg-indigo-700">Unlock</button>
-                  </div>
-              </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`text-xs font-bold px-3 py-1.5 rounded-full border ${
+                cloudIsOnline
+                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                  : 'bg-rose-100 text-rose-800 border-rose-300'
+              }`}
+            >
+              Cloud VM: {cloudServer?.status?.toUpperCase() || 'OFFLINE'}
+            </span>
+            <span
+              className={`text-xs font-bold px-3 py-1.5 rounded-full border ${
+                onlinePcs.length > 0
+                  ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
+                  : 'bg-slate-100 text-slate-600 border-slate-300'
+              }`}
+            >
+              Office PCs: {onlinePcs.length} Online
+            </span>
+            <Link
+              href="/automation/gdt-setup"
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+            >
+              DP Setup &amp; Workers
+            </Link>
           </div>
-      )}
-
-      {/* DELETE DATA MODAL */}
-      {showDeleteModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
-              <div className="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-md animate-in zoom-in-95">
-                  <div className="flex items-center gap-3 mb-2 text-rose-600">
-                      <span className="text-2xl">⚠️</span>
-                      <h3 className="font-bold text-lg text-slate-900">Confirm Deletion</h3>
-                  </div>
-                  <p className="text-xs text-slate-500 mb-4 bg-rose-50 p-3 rounded-lg border border-rose-100">
-                      You are about to delete stock data for <b className="text-rose-700">{deleteDate}</b> 
-                      from <b className="text-rose-700">{deleteWhCode === 'ALL' ? 'ALL Warehouses' : `WH [${deleteWhCode}]`}</b>. 
-                      This action cannot be undone.
-                  </p>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Master Password</label>
-                  <input 
-                      type="password" 
-                      value={inputPass} 
-                      onChange={(e) => setInputPass(e.target.value)} 
-                      placeholder="Enter Management Password"
-                      className="w-full px-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-sm text-black font-bold outline-none focus:border-rose-500 mb-4"
-                  />
-                  <div className="flex space-x-3">
-                      <button onClick={() => { setShowDeleteModal(false); setInputPass(''); }} className="flex-1 py-2.5 bg-slate-100 text-slate-600 font-bold rounded-xl text-sm hover:bg-slate-200">Cancel</button>
-                      <button onClick={executeDeleteAction} disabled={!inputPass} className="flex-1 py-2.5 bg-rose-600 text-white font-bold rounded-xl text-sm hover:bg-rose-700 disabled:opacity-50">Permanently Delete</button>
-                  </div>
-              </div>
-          </div>
-      )}
-
-      <header className="flex flex-col md:flex-row h-auto md:h-20 bg-white border-b border-slate-200 items-start md:items-center px-4 md:px-6 py-4 md:py-0 shrink-0 shadow-sm z-10 justify-between">
-        <div className="flex items-center">
-            <button onClick={() => window.history.back()} className="mr-4 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors flex items-center justify-center">
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" /></svg>
-            </button>
-            <div>
-            <h2 className="text-xl md:text-2xl font-bold text-slate-900">Settings & Fetch</h2>
-            <p className="text-sm text-slate-500 hidden md:block">Configure sync, manage mappings, or manually fetch live data</p>
-            </div>
         </div>
-      </header>
 
-      <div className="flex-1 overflow-y-auto p-4 md:p-6 custom-scrollbar">
+        {/* Notice Banner */}
+        {notice && (
+          <div
+            className={`px-4 py-2.5 rounded-xl text-sm font-medium border flex items-center justify-between gap-2 ${
+              notice.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="text-xs font-bold opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
-        {isLoading ? (
-          <div className="flex justify-center items-center h-64"><Icons.Spinner /></div>
-        ) : (
-          <div className="space-y-6 max-w-7xl mx-auto">
+        {/* CRITICAL ALERT BANNER (Missing Stock Date OR Unacknowledged Failed Sync) */}
+        {(missingDateAlert || criticalAlerts.length > 0) && (
+          <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-extrabold uppercase px-2.5 py-1 rounded-full bg-rose-600 text-white">
+                  CRITICAL ALERT
+                </span>
+                <h2 className="text-sm font-extrabold text-rose-950">
+                  CUBOID Data Collection Needs Attention
+                </h2>
+              </div>
+              {criticalAlerts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleAcknowledgeAlerts()}
+                  className="text-xs font-semibold px-3 py-1 rounded-lg bg-white border border-rose-300 text-rose-800 hover:bg-rose-100"
+                >
+                  Dismiss Error Alerts ({criticalAlerts.length})
+                </button>
+              )}
+            </div>
 
-            {/* --- MAPPINGS SECTION (DYNAMIC) --- */}
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden mb-8">
-                <div className="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
-                    <div>
-                        <h3 className="font-bold text-sm text-slate-900 flex items-center">
-                            <span className="text-lg mr-2">🔗</span> Dynamic Warehouse Mapping
-                        </h3>
-                        <p className="text-[10px] text-slate-500 mt-1">Link any new or existing Donor WH Code to your internal system warehouses.</p>
-                    </div>
-                    <button onClick={addMapping} className="px-3 py-1.5 bg-indigo-50 text-indigo-600 border border-indigo-200 rounded-lg text-xs font-bold hover:bg-indigo-100 transition-colors flex items-center shadow-sm">
-                        <span className="mr-1 text-lg leading-none">+</span> Add Mapping
+            {missingDateAlert && (
+              <div className="bg-white border border-rose-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-rose-900">
+                  <p className="font-bold">{missingDateAlert.message}</p>
+                  <p className="text-rose-700 mt-0.5">
+                    Click the button to fetch {missingDateAlert.date} immediately using Google Cloud or an online office PC.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={submittingJob || hasRunningJob}
+                  onClick={() => {
+                    setActiveTab('monitor');
+                    setManualDate(missingDateAlert.date);
+                    handleTriggerJob('manual_scrape', missingDateAlert.date);
+                  }}
+                  className="text-xs font-extrabold px-4 py-2 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 shrink-0"
+                >
+                  ⚡ Fetch {missingDateAlert.date} Now
+                </button>
+              </div>
+            )}
+
+            {criticalAlerts.slice(0, 3).map((alertJob) => (
+              <div
+                key={alertJob.id}
+                className="bg-white border border-rose-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="font-bold text-rose-900">
+                    Failed {alertJob.job_type.replace('_', ' ')} for {alertJob.target_date || '-'} (
+                    {alertJob.claimed_by || alertJob.target_runner})
+                  </p>
+                  <p className="text-rose-700 mt-0.5 break-words">
+                    {alertJob.error_message || 'Unknown error'}
+                  </p>
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    {formatDhakaDateTime(alertJob.updated_at)}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('monitor');
+                      setSelectedLogJobId(alertJob.id);
+                    }}
+                    className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800"
+                  >
+                    View Log
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAcknowledgeAlerts(alertJob.id)}
+                    className="text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50"
+                  >
+                    Acknowledge
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Simplified 2-Tab Navigation */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (credUnlocked) lockCredentials();
+                setActiveTab('monitor');
+              }}
+              className={`px-4 py-2 text-sm font-bold rounded-lg ${
+                activeTab === 'monitor'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              1. Live Status, Fetch &amp; Logs
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('setup')}
+              className={`px-4 py-2 text-sm font-bold rounded-lg ${
+                activeTab === 'setup'
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              2. Setup, Mappings &amp; WhatsApp Alerts ({mappings.length} WH)
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => loadData(false)}
+            className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+          >
+            ↻ Refresh Status
+          </button>
+        </div>
+
+        {loading ? (
+          <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-sm text-slate-500">
+            Loading CUBOID Automation Status...
+          </div>
+        ) : activeTab === 'monitor' ? (
+          /* ============================================================= */
+          /* TAB 1: LIVE STATUS, MANUAL FETCH & REAL-TIME LOGS             */
+          /* ============================================================= */
+          <div className="space-y-4">
+            {/* Runner Health Row */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Google Cloud VM Health Card */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Google Cloud VM (24/7 Auto-Schedule)
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Runs automatically every night at <strong>{fetchTime} (GMT+6)</strong>
+                    </p>
+                  </div>
+                  <span
+                    className={`text-[11px] font-extrabold uppercase px-2.5 py-1 rounded-full border ${
+                      cloudServer?.status === 'online'
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : cloudServer?.status === 'busy'
+                        ? 'bg-amber-100 text-amber-800 border-amber-300'
+                        : 'bg-rose-100 text-rose-800 border-rose-300'
+                    }`}
+                  >
+                    {cloudServer?.status || 'offline'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs pt-2 border-t border-slate-100">
+                  <div>
+                    <span className="text-slate-400 block text-[11px]">Last Heartbeat</span>
+                    <strong className="text-slate-800">
+                      {formatDhakaDateTime(cloudServer?.last_heartbeat || null)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block text-[11px]">Last Cloud Sync</span>
+                    <strong className="text-slate-800">
+                      {cloudServer?.last_sync_date
+                        ? `${cloudServer.last_sync_date} (${cloudServer.last_sync_count || 0} rows)`
+                        : 'No sync recorded yet'}
+                    </strong>
+                  </div>
+                </div>
+                {cloudServer?.last_error && (
+                  <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5 break-words">
+                    Last Error: {cloudServer.last_error}
+                  </p>
+                )}
+              </div>
+
+              {/* Daily Helper Office PCs Health Card */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Daily Helper Office PCs (Backup &amp; Local Runner)
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Can run CUBOID manually anytime or act as automatic backup if Cloud fails
+                    </p>
+                  </div>
+                  <span
+                    className={`text-[11px] font-extrabold uppercase px-2.5 py-1 rounded-full border ${
+                      onlinePcs.length > 0
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : 'bg-slate-100 text-slate-600 border-slate-300'
+                    }`}
+                  >
+                    {onlinePcs.length} / {pcWorkers.length} READY
+                  </span>
+                </div>
+                <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-1.5">
+                  {pcWorkers.length === 0 ? (
+                    <span className="text-xs text-slate-400">
+                      No Daily Helper PC registered yet.
+                    </span>
+                  ) : (
+                    pcWorkers.map((pc) => (
+                      <span
+                        key={pc.worker_id}
+                        className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                          pc.status === 'online'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : pc.status === 'busy'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-slate-50 text-slate-500 border-slate-200'
+                        }`}
+                      >
+                        {pc.worker_name} ({pc.status.toUpperCase()})
+                      </span>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Last 7 Days Data Coverage Strip */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-extrabold uppercase text-slate-600">
+                  Last 7 Days Stock Data Coverage (Click any date to fetch)
+                </h3>
+                <span className="text-[11px] text-slate-400">
+                  Expected latest stock date: <strong className="text-slate-700">{expectedDate || '-'}</strong>
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                {dailyCoverage.map((day) => {
+                  const hasData = day.rows > 0;
+                  const isExpected = day.date === expectedDate;
+                  const isToday = day.date === todayDhaka;
+                  const isMissingPast = !hasData && (!isToday || !isPrevDay);
+
+                  return (
+                    <button
+                      key={day.date}
+                      type="button"
+                      onClick={() => setManualDate(day.date)}
+                      className={`p-2.5 rounded-xl border text-left transition ${
+                        manualDate === day.date
+                          ? 'ring-2 ring-indigo-500 border-indigo-400'
+                          : ''
+                      } ${
+                        hasData
+                          ? 'bg-emerald-50/70 border-emerald-200 hover:bg-emerald-100/70'
+                          : isMissingPast
+                          ? 'bg-rose-50 border-rose-200 hover:bg-rose-100/70'
+                          : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-extrabold text-slate-900">
+                          {day.date.slice(5)}
+                        </span>
+                        <span
+                          className={`text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded ${
+                            hasData
+                              ? 'bg-emerald-600 text-white'
+                              : isMissingPast
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-slate-300 text-slate-700'
+                          }`}
+                        >
+                          {hasData ? 'OK' : isMissingPast ? 'MISSING' : 'WAIT'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-bold text-slate-700 mt-1">
+                        {day.rows} items
+                      </p>
+                      <p className="text-[10px] text-slate-500">
+                        {day.warehouses} WH{isExpected ? ' • Expected' : ''}
+                      </p>
                     </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Unified Fetch & Test Controls */}
+            <div className="bg-white border border-indigo-200 rounded-2xl p-4 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-extrabold text-slate-700">Run On:</span>
+                  <select
+                    value={selectedRunner}
+                    onChange={(e) => setSelectedRunner(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg border-2 border-indigo-300 bg-indigo-50/40 font-bold text-slate-900 text-xs"
+                  >
+                    <option value="AUTO">Auto (Google Cloud → Backup Online PC)</option>
+                    <option value="CLOUD">
+                      Google Cloud VM Only ({cloudServer?.status?.toUpperCase() || 'OFFLINE'})
+                    </option>
+                    <option value="ANY_PC">
+                      Any Online Office PC ({onlinePcs.length} Ready)
+                    </option>
+                    {pcWorkers.map((pc) => (
+                      <option key={pc.worker_id} value={pc.worker_id}>
+                        PC: {pc.worker_name} ({pc.status.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+
+                  {selectedRunner !== 'CLOUD' && (
+                    <label className="flex items-center gap-1.5 text-slate-600 cursor-pointer ml-2">
+                      <input
+                        type="checkbox"
+                        checked={showBrowser}
+                        onChange={(e) => setShowBrowser(e.target.checked)}
+                      />
+                      Show Browser on PC
+                    </label>
+                  )}
                 </div>
 
-                <div className="p-5">
-                    <div className="w-full overflow-x-auto">
-                        <table className="w-full text-left min-w-[700px]">
-                            <thead>
-                                <tr className="border-b border-slate-200 text-[10px] uppercase font-bold text-slate-500">
-                                    <th className="pb-3 w-1/4 pr-4">Donor WH Code</th>
-                                    <th className="pb-3 w-1/3 pr-4">Donor WH Name (Optional)</th>
-                                    <th className="pb-3 w-1/3 pr-4">Map to System WH</th>
-                                    <th className="pb-3 w-16 text-center">Action</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                                {mappings.length === 0 ? (
-                                    <tr><td colSpan={4} className="py-8 text-center text-xs text-slate-400 font-medium">No mappings configured. Click "+ Add Mapping" to start.</td></tr>
-                                ) : (
-                                    mappings.map((map, idx) => (
-                                        <tr key={map.id}>
-                                            <td className="py-3 pr-4">
-                                                <input 
-                                                    type="text" value={map.donor_wh_code} onChange={(e) => updateMapping(map.id, 'donor_wh_code', e.target.value)} 
-                                                    placeholder="Code (e.g., 150)" className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-mono font-bold text-black outline-none focus:border-indigo-500"
-                                                />
-                                            </td>
-                                            <td className="py-3 pr-4">
-                                                <input 
-                                                    type="text" value={map.donor_wh_name || ''} onChange={(e) => updateMapping(map.id, 'donor_wh_name', e.target.value)} 
-                                                    placeholder="Name (e.g., New Camp)" className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-black outline-none focus:border-indigo-500"
-                                                />
-                                            </td>
-                                            <td className="py-3 pr-4">
-                                                <select 
-                                                    value={map.system_wh_id || ''} onChange={(e) => updateMapping(map.id, 'system_wh_id', e.target.value)}
-                                                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-black outline-none focus:border-indigo-500 cursor-pointer"
-                                                >
-                                                    <option value="" disabled>-- Select Internal WH --</option>
-                                                    {systemWarehouses.map(sw => (
-                                                        <option key={sw.id} value={sw.id}>[{sw.code}] {sw.name}</option>
-                                                    ))}
-                                                </select>
-                                            </td>
-                                            <td className="py-3 text-center">
-                                                <button onClick={() => removeMapping(map.id)} className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors">
-                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-                                                </button>
-                                            </td>
-                                        </tr>
-                                    ))
-                                )}
-                            </tbody>
-                        </table>
+                <button
+                  type="button"
+                  onClick={() => setDeleteModalOpen(true)}
+                  className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                >
+                  Delete Saved Stock Data...
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {/* Fetch & Save All Mapped Warehouses */}
+                <div className="p-4 rounded-xl bg-slate-900 text-white flex flex-col justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold">Fetch &amp; Save All Mapped Warehouses</h3>
+                    <p className="text-[11px] text-slate-300 mt-0.5">
+                      Scrapes all {mappings.length} mapped CUBOID warehouse(s) and saves stock for the selected date (overwrites existing rows for that date).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="date"
+                      value={manualDate}
+                      onChange={(e) => setManualDate(e.target.value)}
+                      className="px-3 py-2 rounded-lg bg-slate-800 border border-slate-600 text-xs font-bold text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={submittingJob || hasRunningJob || mappings.length === 0 || !hasCreds}
+                      onClick={() => handleTriggerJob('manual_scrape')}
+                      className="flex-1 min-w-[160px] py-2 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-extrabold disabled:opacity-45"
+                    >
+                      {hasRunningJob ? 'Running...' : '⚡ Fetch & Save All Now'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick Single Warehouse Test */}
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Test Single Warehouse Connection
+                    </h3>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Verifies CUBOID login and table scraping for one warehouse without modifying database stock.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={testWhCode}
+                      onChange={(e) => setTestWhCode(e.target.value)}
+                      className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-900"
+                    >
+                      <option value="">-- Select Mapped WH --</option>
+                      {mappings.map((m) => (
+                        <option key={m.id} value={m.donor_wh_code}>
+                          [{m.donor_wh_code}] {m.donor_wh_name || 'Warehouse'}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={submittingJob || hasRunningJob || !testWhCode || !hasCreds}
+                      onClick={() => handleTriggerJob('test_scrape')}
+                      className="py-2 px-4 rounded-lg bg-slate-900 hover:bg-black text-white text-xs font-extrabold disabled:opacity-45"
+                    >
+                      {hasRunningJob ? 'Running...' : 'Test Connection'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Logs & Recent Run History */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              {/* Real-Time Terminal Console */}
+              <div className="xl:col-span-8 bg-[#0b101b] border border-slate-700 rounded-2xl overflow-hidden shadow-sm">
+                <div className="px-4 py-3 bg-[#151c2c] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-extrabold text-emerald-400 uppercase tracking-wider">
+                      Live Execution Console
+                    </h3>
+                    {viewedJob && (
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {viewedJob.job_type.replace('_', ' ')} • Date: {viewedJob.target_date || '-'}{' '}
+                        • Runner: <strong className="text-slate-200">{viewedJob.claimed_by || viewedJob.target_runner}</strong> • Status:{' '}
+                        <strong className="uppercase text-slate-200">{viewedJob.status}</strong>
+                      </p>
+                    )}
+                  </div>
+                  <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-800 text-slate-300">
+                    {hasRunningJob ? '● Live Streaming (2.5s)' : 'Idle'}
+                  </span>
+                </div>
+
+                <div className="p-4 h-72 overflow-y-auto font-mono text-xs space-y-1">
+                  {!viewedJob || !Array.isArray(viewedJob.logs) || viewedJob.logs.length === 0 ? (
+                    <p className="text-slate-500">
+                      No logs yet. Trigger a Test or Fetch above, or select a past run on the right.
+                    </p>
+                  ) : (
+                    viewedJob.logs.map((entry, idx) => {
+                      const cls =
+                        entry.level === 'err' || /error|failed|❌/i.test(entry.message)
+                          ? 'text-rose-400'
+                          : entry.level === 'ok' || /success|saved|completed|✅/i.test(entry.message)
+                          ? 'text-emerald-400'
+                          : entry.level === 'warn' || /warn|retry|⚠️/i.test(entry.message)
+                          ? 'text-amber-300'
+                          : 'text-slate-200';
+                      return (
+                        <div key={idx} className={`break-words ${cls}`}>
+                          <span className="text-slate-500 mr-2">[{entry.time}]</span>
+                          {entry.message}
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={logsEndRef} />
+                </div>
+              </div>
+
+              {/* Recent Sync Runs History */}
+              <div className="xl:col-span-4 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+                <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
+                  <span className="text-xs font-extrabold text-slate-800">
+                    Recent Runs ({jobs.length})
+                  </span>
+                  <span className="text-[10px] text-slate-500">Click to inspect logs</span>
+                </div>
+                {jobs.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">No runs recorded yet.</div>
+                ) : (
+                  <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                    {jobs.map((j) => {
+                      const isSelected = viewedJob?.id === j.id;
+                      const badgeCls =
+                        j.status === 'done'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : j.status === 'error'
+                          ? 'bg-rose-100 text-rose-800'
+                          : j.status === 'running'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-indigo-100 text-indigo-800';
+                      return (
+                        <button
+                          key={j.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedLogJobId(j.id);
+                            if (j.job_type === 'test_scrape' && Array.isArray(j.result_data)) {
+                              setTestPreviewData(j.result_data);
+                              setTestPreviewTitle(
+                                `WH [${j.wh_code}] — ${j.result_data.length} items (${formatDhakaDateTime(
+                                  j.created_at
+                                )})`
+                              );
+                            }
+                          }}
+                          className={`w-full text-left p-3 text-xs transition ${
+                            isSelected ? 'bg-indigo-50/70' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900">
+                              {j.job_type === 'test_scrape'
+                                ? `Test WH [${j.wh_code}]`
+                                : j.job_type === 'scheduled_scrape'
+                                ? `Auto Sync (${j.target_date})`
+                                : `Manual Sync (${j.target_date})`}
+                            </span>
+                            <span
+                              className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${badgeCls}`}
+                            >
+                              {j.status}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600 mt-0.5 flex items-center justify-between">
+                            <span>{j.claimed_by || j.target_runner}</span>
+                            {j.status === 'done' && (
+                              <strong className="text-emerald-700">{j.records_count} items</strong>
+                            )}
+                          </div>
+                          {j.error_message && (
+                            <p className="text-[10px] text-rose-600 truncate mt-0.5">
+                              {j.error_message}
+                            </p>
+                          )}
+                          <p className="text-[10px] text-slate-400 mt-0.5">
+                            {formatDhakaDateTime(j.created_at)}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Live Test Preview Table */}
+            {testPreviewData && (
+              <div className="bg-white border border-emerald-200 rounded-2xl overflow-hidden shadow-sm">
+                <div className="px-4 py-3 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold text-emerald-900">
+                    Live Test Preview: {testPreviewTitle}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTestPreviewData(null)}
+                    className="text-xs font-bold text-emerald-800 hover:underline"
+                  >
+                    Close Preview
+                  </button>
+                </div>
+                <div className="overflow-x-auto max-h-96">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead className="bg-slate-100 sticky top-0 border-b border-slate-200">
+                      <tr>
+                        <th className="p-2.5 text-center w-12">#</th>
+                        <th className="p-2.5">WH Code</th>
+                        <th className="p-2.5">Product Code</th>
+                        <th className="p-2.5">Product Name</th>
+                        <th className="p-2.5 text-right">Quantity</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {testPreviewData.map((row, idx) => (
+                        <tr key={idx} className="hover:bg-slate-50">
+                          <td className="p-2.5 text-center text-slate-400">{idx + 1}</td>
+                          <td className="p-2.5 font-mono font-bold">
+                            {row.donor_warehouse_code || row.warehouse_code}
+                          </td>
+                          <td className="p-2.5 font-mono">{row.product_code}</td>
+                          <td className="p-2.5 font-semibold text-slate-900">{row.product_name}</td>
+                          <td className="p-2.5 text-right font-extrabold text-indigo-700">
+                            {row.quantity}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          /* ============================================================= */
+          /* TAB 2: SETUP, MAPPINGS & FREE WHATSAPP ALERTS                 */
+          /* ============================================================= */
+          <div className="space-y-4">
+            <form onSubmit={handleSaveSettings} className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left Column: Schedule, Failover & Locked Credentials */}
+              <div className="lg:col-span-6 space-y-4">
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Schedule &amp; Auto-Failover Rules
+                    </h3>
+                    <label className="flex items-center gap-2 text-xs font-bold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={isActive}
+                        onChange={(e) => setIsActive(e.target.checked)}
+                      />
+                      {isActive ? 'Auto-Sync Enabled' : 'Auto-Sync Paused'}
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="block font-bold text-slate-600 mb-1">
+                        Daily Sync Time (GMT+6)
+                      </label>
+                      <input
+                        type="time"
+                        value={fetchTime}
+                        onChange={(e) => setFetchTime(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-bold"
+                      />
                     </div>
-                    {mappings.length > 0 && (
-                      <div className="mt-4 flex justify-end pt-4 border-t border-slate-100">
-                          <button onClick={saveMappings} className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-sm transition-colors flex items-center">
-                              Save Mappings
-                          </button>
+                    <div>
+                      <label className="block font-bold text-slate-600 mb-1">Timezone</label>
+                      <select
+                        value={timezone}
+                        onChange={(e) => setTimezone(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-semibold bg-white"
+                      >
+                        <option value="Asia/Dhaka">Asia/Dhaka (GMT+6)</option>
+                        <option value="UTC">UTC</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-600 mb-1">
+                        Default Runner
+                      </label>
+                      <select
+                        value={defaultRunner}
+                        onChange={(e) => setDefaultRunner(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-semibold bg-white"
+                      >
+                        <option value="AUTO">Auto (Cloud VM → Backup PC)</option>
+                        <option value="CLOUD">Google Cloud VM Only</option>
+                        <option value="ANY_PC">Any Online Office PC</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-600 mb-1">
+                        Auto-Retries on Timeout
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5}
+                        value={retryCount}
+                        onChange={(e) => setRetryCount(Number(e.target.value) || 3)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-bold"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-1 text-xs">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={isPrevDay}
+                        onChange={(e) => setIsPrevDay(e.target.checked)}
+                      />
+                      <span>Save midnight fetch under Previous Day&apos;s stock date (GMT+6)</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={fallbackToPc}
+                        onChange={(e) => setFallbackToPc(e.target.checked)}
+                      />
+                      <span>
+                        If Google Cloud fails after retries, automatically hand off to an online Daily Helper PC
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Locked CUBOID Credentials */}
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900">
+                        🔒 CUBOID Portal Credentials
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        User: {maskedUser} • {hasCreds ? 'Configured' : 'Not set'}
+                      </p>
+                    </div>
+                    {!credUnlocked ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUnlockError('');
+                          setUnlockPassInput('');
+                          setUnlockModalOpen(true);
+                        }}
+                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                      >
+                        Unlock to Edit
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={lockCredentials}
+                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+                      >
+                        Lock
+                      </button>
+                    )}
+                  </div>
+
+                  {!credUnlocked ? (
+                    <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+                      Portal URL, username and password are hidden for security. Click <strong>Unlock to Edit</strong> with your management password.
+                    </div>
+                  ) : (
+                    <div className="space-y-3 text-xs">
+                      <div>
+                        <label className="block font-bold text-slate-600 mb-1">CUBOID Login URL</label>
+                        <input
+                          type="url"
+                          value={donorUrl}
+                          onChange={(e) => setDonorUrl(e.target.value)}
+                          className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                          required
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block font-bold text-slate-600 mb-1">Username / Email</label>
+                          <input
+                            type="text"
+                            value={donorUser}
+                            onChange={(e) => setDonorUser(e.target.value)}
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-bold text-slate-600 mb-1">Password</label>
+                          <input
+                            type="password"
+                            value={donorPass}
+                            onChange={(e) => setDonorPass(e.target.value)}
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block font-bold text-rose-700 mb-1">
+                          Change Management Password (leave blank to keep current)
+                        </label>
+                        <input
+                          type="password"
+                          value={newMgmtPass}
+                          onChange={(e) => setNewMgmtPass(e.target.value)}
+                          placeholder="New management password..."
+                          className="w-full px-3 py-2 border border-rose-200 bg-rose-50/40 rounded-lg"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right Column: Free WhatsApp Alerts */}
+              <div className="lg:col-span-6 space-y-4">
+                <div className="bg-white border border-emerald-200 rounded-2xl p-4 shadow-sm space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900">
+                        Free WhatsApp Alert Bot (Success &amp; Error Reports)
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Sends instant WhatsApp summary after daily sync or immediate alert on error
+                      </p>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs font-bold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={waEnabled}
+                        onChange={(e) => setWaEnabled(e.target.checked)}
+                      />
+                      {waEnabled ? 'Enabled' : 'Disabled'}
+                    </label>
+                  </div>
+
+                  <div className="space-y-3 text-xs">
+                    <div>
+                      <label className="block font-bold text-slate-600 mb-1">Free Bot Provider</label>
+                      <select
+                        value={waProvider}
+                        onChange={(e) => setWaProvider(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                      >
+                        <option value="callmebot">CallMeBot (100% Free Personal WhatsApp API)</option>
+                        <option value="webhook">Custom Free Webhook (Telegram / Self-Hosted Bot)</option>
+                      </select>
+                    </div>
+
+                    {waProvider === 'callmebot' ? (
+                      <>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-bold text-slate-600 mb-1">
+                              WhatsApp Phone (with country code)
+                            </label>
+                            <input
+                              type="text"
+                              value={waPhone}
+                              onChange={(e) => setWaPhone(e.target.value)}
+                              placeholder="e.g., +88017XXXXXXXX"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-bold text-slate-600 mb-1">
+                              CallMeBot API Key {hasWaApiKey ? '(leave blank to keep)' : ''}
+                            </label>
+                            <input
+                              type="password"
+                              value={waApiKeyInput}
+                              onChange={(e) => setWaApiKeyInput(e.target.value)}
+                              placeholder={hasWaApiKey ? '•••••••• (Configured)' : 'Paste API Key'}
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-[11px] text-emerald-950 space-y-1">
+                          <p className="font-bold">How to get your Free CallMeBot API Key (30 seconds):</p>
+                          <ol className="list-decimal pl-4 space-y-0.5">
+                            <li>Save <code>+34 644 71 98 38</code> in your phone contacts as CallMeBot.</li>
+                            <li>Send this exact WhatsApp message to that number: <code>I allow callmebot to send me messages</code></li>
+                            <li>Copy the API key it replies with and paste it above.</li>
+                          </ol>
+                        </div>
+                      </>
+                    ) : (
+                      <div>
+                        <label className="block font-bold text-slate-600 mb-1">
+                          Custom Webhook URL (use <code>{'{message}'}</code> for GET or leave plain for JSON POST)
+                        </label>
+                        <input
+                          type="url"
+                          value={waWebhookUrl}
+                          onChange={(e) => setWaWebhookUrl(e.target.value)}
+                          placeholder="https://api.telegram.org/bot.../sendMessage?chat_id=...&text={message}"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono"
+                        />
                       </div>
                     )}
-                </div>
-            </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-
-                {/* COLUMN 1: Configuration */}
-                <div className="space-y-6 lg:col-span-1">
-                    <form onSubmit={handleSaveSettings} className="space-y-6">
-                        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-                            <div className="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
-                                <h3 className="font-bold text-sm text-slate-900 flex items-center">
-                                    <span className="text-lg mr-2">⏱️</span> Schedule Config
-                                </h3>
-                                <label className="flex items-center cursor-pointer">
-                                    <div className="relative">
-                                        <input type="checkbox" className="sr-only" checked={isActive} onChange={() => setIsActive(!isActive)} />
-                                        <div className={`block w-10 h-6 rounded-full transition-colors ${isActive ? 'bg-emerald-500' : 'bg-slate-300'}`}></div>
-                                        <div className={`dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition-transform ${isActive ? 'transform translate-x-4' : ''}`}></div>
-                                    </div>
-                                </label>
-                            </div>
-                            <div className="p-5 grid grid-cols-1 gap-4">
-                                <div className="flex space-x-2">
-                                    <div className="flex-1">
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1.5">Time</label>
-                                        <input type="time" value={fetchTime} onChange={(e) => setFetchTime(e.target.value)} className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-black outline-none" />
-                                    </div>
-                                    <div className="flex-1">
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1.5">Zone</label>
-                                        <select value={timezone} onChange={(e) => setTimezone(e.target.value)} className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-black outline-none">
-                                            {timezones.map(tz => ( <option key={tz} value={tz}>{tz}</option> ))}
-                                        </select>
-                                    </div>
-                                </div>
-                                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg flex items-start space-x-2 cursor-pointer" onClick={() => setIsPrevDay(!isPrevDay)}>
-                                    <input type="checkbox" checked={isPrevDay} onChange={() => {}} className="w-4 h-4 mt-0.5 text-amber-600 rounded" />
-                                    <div>
-                                        <p className="text-xs font-bold text-amber-900">Save as Prev Day</p>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-                            <div className="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
-                                <h3 className="font-bold text-sm text-slate-900 flex items-center">
-                                    <span className="text-lg mr-2">🔐</span> Credentials
-                                </h3>
-                                {!isCredentialsUnlocked && (
-                                    <button type="button" onClick={() => setShowPassModal(true)} className="text-[10px] font-bold bg-indigo-50 text-indigo-600 px-3 py-1 rounded-md hover:bg-indigo-100">
-                                        UNLOCK TO EDIT
-                                    </button>
-                                )}
-                            </div>
-                            <div className="p-5 space-y-4 relative">
-                                {!isCredentialsUnlocked && (
-                                    <div className="absolute inset-0 bg-white/60 backdrop-blur-[2px] z-10 flex items-center justify-center">
-                                        <div className="bg-white px-4 py-2 rounded-full shadow-sm border border-slate-200 flex items-center text-xs font-bold text-slate-500">
-                                            <span className="mr-2">🔒</span> Locked for Security
-                                        </div>
-                                    </div>
-                                )}
-
-                                <div>
-                                    <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1.5">Target URL</label>
-                                    <input type="url" value={isCredentialsUnlocked ? targetUrl : '*****************'} onChange={(e) => setTargetUrl(e.target.value)} disabled={!isCredentialsUnlocked} className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-black outline-none" />
-                                </div>
-                                <div className="grid grid-cols-2 gap-2">
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1.5">User</label>
-                                        <input type="text" value={isCredentialsUnlocked ? targetUser : '********'} onChange={(e) => setTargetUser(e.target.value)} disabled={!isCredentialsUnlocked} className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-black outline-none" />
-                                    </div>
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1.5">Pass</label>
-                                        <input type="password" value={isCredentialsUnlocked ? targetPass : '12345678'} onChange={(e) => setTargetPass(e.target.value)} disabled={!isCredentialsUnlocked} className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-black outline-none" />
-                                    </div>
-                                </div>
-                                {isCredentialsUnlocked && (
-                                    <div className="pt-2 border-t border-slate-100 mt-2">
-                                        <label className="block text-[10px] font-bold text-rose-500 uppercase mb-1.5">Update Management Password</label>
-                                        <input type="text" value={dbMgmtPass} onChange={(e) => setDbMgmtPass(e.target.value)} className="w-full px-3 py-2 bg-rose-50 border border-rose-200 rounded-lg text-xs font-bold text-rose-900 outline-none focus:border-rose-400" />
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-
-                        <button type="submit" disabled={isSaving} className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-md flex justify-center text-sm disabled:opacity-50">
-                            {isSaving ? <><Icons.Spinner /> Saving...</> : 'Save Config'}
-                        </button>
-                    </form>
-                </div>
-
-                {/* COLUMN 2: Specific Live Test */}
-                <div className="space-y-6 lg:col-span-1">
-                    <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden p-6 h-full flex flex-col justify-center relative">
-                        <h3 className="font-bold text-lg mb-2 flex items-center text-slate-800"><span className="mr-2">🧪</span> Specific WH Test</h3>
-                        <p className="text-xs text-slate-500 mb-6 leading-relaxed">
-                            Quickly test scraping for a single warehouse. Output shown below. <span className="font-bold text-rose-600">NOT saved to DB</span>.
-                        </p>
-
-                        <div className="space-y-4 w-full">
-                            <div>
-                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1.5">Select from Mappings</label>
-                                <select 
-                                    value={testWhCode} 
-                                    onChange={(e) => setTestWhCode(e.target.value)} 
-                                    className="w-full px-4 py-3 bg-slate-50 border border-slate-300 text-sm text-black font-bold outline-none focus:border-indigo-500 rounded-xl cursor-pointer" 
-                                >
-                                    <option value="" disabled>-- Select Donor WH Code --</option>
-                                    {mappings.map(m => (
-                                        <option key={m.id} value={m.donor_wh_code}>[{m.donor_wh_code}] {m.donor_wh_name}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            <button onClick={handleLiveTest} disabled={isTesting || !targetUrl || mappings.length === 0} className="w-full bg-slate-900 hover:bg-black text-white font-black py-3 rounded-xl shadow-sm flex justify-center disabled:opacity-50 uppercase tracking-widest text-xs mt-4">
-                                {isTesting ? <><Icons.Spinner /> Testing...</> : 'Run Live Test'}
-                            </button>
-                        </div>
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={notifySuccess}
+                          onChange={(e) => setNotifySuccess(e.target.checked)}
+                        />
+                        Notify on Successful Sync
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={notifyError}
+                          onChange={(e) => setNotifyError(e.target.checked)}
+                        />
+                        Immediate Alert on Error
+                      </label>
                     </div>
-                </div>
 
-                {/* COLUMN 3: FETCH AND SAVE ALL (MANUAL RUN) */}
-                <div className="space-y-6 lg:col-span-1">
-                    <div className="bg-gradient-to-br from-indigo-900 to-slate-900 rounded-2xl border border-slate-700 shadow-xl overflow-hidden p-6 h-full flex flex-col justify-center text-white relative">
-                        <h3 className="font-bold text-lg mb-2 flex items-center"><span className="mr-2">⚡</span> Fetch & Save All</h3>
-                        <p className="text-xs text-slate-400 mb-6 leading-relaxed">
-                            Loop through <b>ALL mapped warehouses</b>, fetch their stock, and <span className="font-bold text-emerald-400">permanently save</span> it to the database.
-                        </p>
-
-                        <div className="space-y-4 w-full">
-                            <div>
-                                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1.5">Stock Record Date</label>
-                                <input 
-                                    type="date" 
-                                    value={manualDate} 
-                                    onChange={(e) => setManualDate(e.target.value)} 
-                                    className="w-full px-4 py-3 bg-slate-800 border border-slate-600 text-sm text-white font-bold outline-none focus:bg-slate-700 rounded-xl color-scheme-dark" 
-                                />
-                                <p className="text-[9px] text-slate-500 mt-2">Old data for this date will be overwritten.</p>
-                            </div>
-
-                            <button onClick={handleManualSave} disabled={isManualFetching || mappings.length === 0 || !targetUrl} className="w-full bg-emerald-500 hover:bg-emerald-600 text-white font-black py-3 rounded-xl shadow-md flex justify-center disabled:opacity-50 uppercase tracking-widest text-xs mt-4">
-                                {isManualFetching ? <><Icons.Spinner /> Processing...</> : 'Fetch & Save Now'}
-                            </button>
-                        </div>
+                    <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        disabled={testingWa}
+                        onClick={handleTestWhatsApp}
+                        className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50"
+                      >
+                        {testingWa ? 'Sending Test...' : 'Send Test WhatsApp Alert'}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingSettings}
+                        className="flex-1 py-2 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold disabled:opacity-50"
+                      >
+                        {savingSettings ? 'Saving...' : 'Save All Configuration'}
+                      </button>
                     </div>
+                  </div>
                 </div>
+              </div>
+            </form>
 
-                {/* COLUMN 4: DATABASE MANAGEMENT (DELETE DATA) */}
-                <div className="space-y-6 lg:col-span-1">
-                    <div className="bg-rose-50 rounded-2xl border border-rose-200 shadow-sm overflow-hidden p-6 h-full flex flex-col justify-center relative">
-                        <h3 className="font-bold text-lg mb-2 flex items-center text-rose-900"><span className="mr-2">🗑️</span> Delete Data</h3>
-                        <p className="text-xs text-rose-600 mb-6 leading-relaxed">
-                            Permanently remove fetched data for a specific date or warehouse to fix errors.
-                        </p>
-
-                        <div className="space-y-4 w-full">
-                            <div>
-                                <label className="block text-[10px] font-bold text-rose-700 uppercase mb-1.5">Target Date to Delete</label>
-                                <input 
-                                    type="date" 
-                                    value={deleteDate} 
-                                    onChange={(e) => setDeleteDate(e.target.value)} 
-                                    className="w-full px-4 py-3 bg-white border border-rose-300 text-sm text-rose-900 font-bold outline-none focus:border-rose-500 rounded-xl" 
-                                />
-                            </div>
-                            
-                            <div>
-                                <label className="block text-[10px] font-bold text-rose-700 uppercase mb-1.5">Select Warehouse</label>
-                                <select 
-                                    value={deleteWhCode} 
-                                    onChange={(e) => setDeleteWhCode(e.target.value)} 
-                                    className="w-full px-4 py-3 bg-white border border-rose-300 text-sm text-rose-900 font-bold outline-none focus:border-rose-500 rounded-xl cursor-pointer" 
-                                >
-                                    <option value="ALL">ALL Warehouses</option>
-                                    {mappings.map(m => (
-                                        <option key={m.id} value={m.donor_wh_code}>[{m.donor_wh_code}] {m.donor_wh_name}</option>
-                                    ))}
-                                </select>
-                            </div>
-
-                            <button onClick={() => setShowDeleteModal(true)} disabled={isDeleting || !deleteDate} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl shadow-sm flex justify-center disabled:opacity-50 uppercase tracking-widest text-xs mt-4">
-                                {isDeleting ? <><Icons.Spinner /> Deleting...</> : 'Delete Records'}
-                            </button>
-                        </div>
-                    </div>
+            {/* Dynamic Warehouse Mappings Table */}
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+              <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    Dynamic CUBOID Warehouse Mapping ({mappings.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Link Donor CUBOID Warehouse Codes to your internal system warehouses
+                  </p>
                 </div>
-
-            </div>
-
-            {/* --- TERMINAL LOGS SECTION --- */}
-            <div className="bg-[#0f111a] rounded-2xl border border-slate-700 shadow-xl overflow-hidden mt-8">
-                <div className="p-3 border-b border-slate-800 bg-[#161a25] flex justify-between items-center">
-                    <h4 className="text-xs font-black text-emerald-400 uppercase tracking-wider flex items-center">
-                        <span className="mr-2 text-base">💻</span> Server Terminal Logs
-                    </h4>
-                    <div className="flex items-center gap-4">
-                        <label className="flex items-center cursor-pointer">
-                            <span className="text-[10px] text-slate-400 font-bold mr-2 uppercase">Auto Refresh (3s)</span>
-                            <div className="relative">
-                                <input type="checkbox" className="sr-only" checked={autoRefreshLogs} onChange={() => setAutoRefreshLogs(!autoRefreshLogs)} />
-                                <div className={`block w-8 h-4 rounded-full transition-colors ${autoRefreshLogs ? 'bg-emerald-500' : 'bg-slate-600'}`}></div>
-                                <div className={`dot absolute left-1 top-1 bg-white w-2 h-2 rounded-full transition-transform ${autoRefreshLogs ? 'transform translate-x-4' : ''}`}></div>
-                            </div>
-                        </label>
-                        <button onClick={fetchServerLogs} className="px-3 py-1 bg-slate-700 hover:bg-slate-600 text-white text-[10px] font-bold rounded-lg transition-colors flex items-center gap-1">
-                            <span>↻</span> Refresh
-                        </button>
-                    </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={addMapping}
+                    className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                  >
+                    + Add Mapping
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingMappings}
+                    onClick={handleSaveMappings}
+                    className="text-xs font-bold px-4 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {savingMappings ? 'Saving...' : 'Save Mappings'}
+                  </button>
                 </div>
-                <div className="p-4 h-64 overflow-y-auto font-mono text-[11px] md:text-xs text-slate-300 leading-relaxed custom-scrollbar flex flex-col">
-                    {serverLogs.length === 0 ? (
-                        <span className="text-slate-500">Waiting for server logs... (Start an action or refresh)</span> 
+              </div>
+
+              <div className="p-4 overflow-x-auto">
+                <table className="w-full text-xs text-left min-w-[650px]">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-[11px] uppercase text-slate-500">
+                      <th className="pb-2 pr-3 w-36">Donor WH Code</th>
+                      <th className="pb-2 pr-3">Donor WH Name</th>
+                      <th className="pb-2 pr-3">Internal System Warehouse</th>
+                      <th className="pb-2 w-16 text-center">Remove</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {mappings.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="py-6 text-center text-slate-400">
+                          No mappings configured. Click &ldquo;+ Add Mapping&rdquo; to add one.
+                        </td>
+                      </tr>
                     ) : (
-                        serverLogs.map((log, i) => {
-                            let colorClass = "text-slate-300";
-                            if (log.includes("Error") || log.includes("❌") || log.includes("Failed")) colorClass = "text-rose-400";
-                            else if (log.includes("Success") || log.includes("✅") || log.includes("Done") || log.includes("Saved")) colorClass = "text-emerald-400";
-                            else if (log.includes("⚠️")) colorClass = "text-amber-400";
-                            else if (log.includes("▶️") || log.includes("Processing") || log.includes("Fetching")) colorClass = "text-cyan-400";
-                            else if (log.includes("⚙️") || log.includes("Starting")) colorClass = "text-indigo-400";
-                            
-                            return <div key={i} className={`whitespace-pre-wrap ${colorClass}`}>{log}</div>
-                        })
+                      mappings.map((m) => (
+                        <tr key={m.id}>
+                          <td className="py-2 pr-3">
+                            <input
+                              type="text"
+                              value={m.donor_wh_code}
+                              onChange={(e) => updateMapping(m.id, 'donor_wh_code', e.target.value)}
+                              placeholder="e.g., 117"
+                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg font-mono font-bold"
+                            />
+                          </td>
+                          <td className="py-2 pr-3">
+                            <input
+                              type="text"
+                              value={m.donor_wh_name}
+                              onChange={(e) => updateMapping(m.id, 'donor_wh_name', e.target.value)}
+                              placeholder="Warehouse display name"
+                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg font-semibold"
+                            />
+                          </td>
+                          <td className="py-2 pr-3">
+                            <select
+                              value={m.system_wh_id}
+                              onChange={(e) => updateMapping(m.id, 'system_wh_id', e.target.value)}
+                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold"
+                            >
+                              <option value="">-- Select System WH --</option>
+                              {warehouses.map((w) => (
+                                <option key={w.id} value={w.id}>
+                                  {w.code ? `[${w.code}] ` : ''}
+                                  {w.name}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => removeMapping(m.id)}
+                              className="px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-bold"
+                            >
+                              ✕
+                            </button>
+                          </td>
+                        </tr>
+                      ))
                     )}
-                    <div ref={logsEndRef} />
-                </div>
+                  </tbody>
+                </table>
+              </div>
             </div>
-
-            {/* BOTTOM SECTION: Full Width Table for Test Results */}
-            {testData && (
-                <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden mt-8 animate-in slide-in-from-bottom-4 fade-in duration-500">
-                    <div className="p-4 border-b border-slate-100 bg-emerald-50/50 flex justify-between items-center">
-                        <h4 className="text-sm font-black text-emerald-800 uppercase tracking-wider flex items-center">
-                            <span className="text-lg mr-2">✅</span> Live Preview (Data extracted: {testData.length} items)
-                        </h4>
-                    </div>
-                    <div className="w-full overflow-x-auto custom-scrollbar max-h-[600px]">
-                        <table className="w-full text-left border-collapse min-w-[900px]">
-                            <thead className="bg-slate-100 border-b border-slate-200 sticky top-0 z-10 shadow-sm">
-                                <tr>
-                                    <th className="p-3 text-[10px] font-black text-slate-500 uppercase border-r border-slate-200 text-center w-12">SL</th>
-                                    <th className="p-3 text-[10px] font-black text-slate-600 uppercase border-r border-slate-200 text-center w-32">Donor WH Code</th>
-                                    <th className="p-3 text-[10px] font-black text-slate-600 uppercase border-r border-slate-200 w-64">Product Name</th>
-                                    <th className="p-3 text-[10px] font-black text-slate-600 uppercase border-r border-slate-200 text-center w-32">Product Code</th>
-                                    <th className="p-3 text-[10px] font-black text-indigo-700 uppercase border-r border-slate-200 text-center bg-indigo-50/50 w-32">Regular Qty</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                                {testData.map((d, i) => (
-                                    <tr key={i} className="hover:bg-slate-50">
-                                        <td className="p-3 text-center text-xs font-bold text-slate-400 border-r border-slate-100">{i + 1}</td>
-                                        <td className="p-3 border-r border-slate-100 text-center"><span className="text-[10px] font-mono font-bold px-2 py-0.5 bg-slate-100 rounded text-slate-600">{d.donor_warehouse_code}</span></td>
-                                        <td className="p-3 border-r border-slate-100"><p className="font-bold text-slate-900 text-sm line-clamp-2">{d.product_name}</p></td>
-                                        <td className="p-3 border-r border-slate-100 text-center"><p className="text-xs font-mono font-bold text-slate-600">{d.product_code}</p></td>
-                                        <td className="p-3 border-r border-slate-100 text-center bg-indigo-50/10"><span className="text-base font-black text-indigo-700">{d.quantity}</span></td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            )}
           </div>
         )}
       </div>
+
+      {/* Unlock Credentials Modal */}
+      {unlockModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          onClick={() => setUnlockModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-sm p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h3 className="text-base font-bold text-slate-900">Unlock CUBOID Credentials</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Enter your management password to view or update login details.
+              </p>
+            </div>
+            <form onSubmit={handleUnlockCredentials} className="space-y-3">
+              <input
+                type="password"
+                value={unlockPassInput}
+                onChange={(e) => setUnlockPassInput(e.target.value)}
+                placeholder="Management password..."
+                autoFocus
+                required
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+              {unlockError && <p className="text-xs text-rose-600 font-semibold">{unlockError}</p>}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUnlockModalOpen(false)}
+                  className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                >
+                  Unlock
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Protected Delete Stock Data Modal */}
+      {deleteModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          onClick={() => !deletingStock && setDeleteModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-rose-50 border-b border-rose-100">
+              <h3 className="text-base font-bold text-rose-950">Delete Saved CUBOID Stock Data</h3>
+              <p className="text-xs text-rose-800 mt-0.5">
+                Permanently removes fetched rows for a specific date and warehouse.
+              </p>
+            </div>
+            <form onSubmit={handleDeleteStock} className="p-5 space-y-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Stock Date</label>
+                <input
+                  type="date"
+                  value={deleteDate}
+                  onChange={(e) => setDeleteDate(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-bold"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Warehouse</label>
+                <select
+                  value={deleteWhCode}
+                  onChange={(e) => setDeleteWhCode(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                >
+                  <option value="ALL">ALL Warehouses</option>
+                  {mappings.map((m) => (
+                    <option key={m.id} value={m.donor_wh_code}>
+                      [{m.donor_wh_code}] {m.donor_wh_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold text-rose-700 mb-1">Management Password *</label>
+                <input
+                  type="password"
+                  value={deletePassInput}
+                  onChange={(e) => setDeletePassInput(e.target.value)}
+                  placeholder="Enter management password..."
+                  required
+                  className="w-full px-3 py-2 border border-rose-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={deletingStock}
+                  onClick={() => setDeleteModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={deletingStock}
+                  className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold disabled:opacity-50"
+                >
+                  {deletingStock ? 'Deleting...' : 'Delete Permanently'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
