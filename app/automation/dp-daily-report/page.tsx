@@ -94,6 +94,7 @@ interface SavedDistItem {
   product_id: string;
   quantity: number;
   total_hh: number;
+  manifest_total_hh?: number | null;
 }
 
 interface LiveResultRow {
@@ -108,6 +109,7 @@ interface LiveResultRow {
   total_rows: number;
   pdf_saved_path: string | null;
   created_at: string;
+  updated_at?: string | null;
 }
 
 interface WorkerPcItem {
@@ -136,11 +138,14 @@ interface DraftProductLine {
   qty_per_hh: number;
   report_column_header: string;
   quantity: number;
-  source_note: string;
+  item_hh: number;
+  hh_manually_edited: boolean;
 }
 
 interface DraftManifestBlock {
   manifest_id: string;
+  distribution_point_id: string;
+  stream_type: 'LPG' | 'NFI';
   title: string;
   portal_site_id: string | null;
   portal_manifest_name: string | null;
@@ -150,7 +155,7 @@ interface DraftManifestBlock {
   valid_from: string | null;
   valid_to: string | null;
   effective_active: boolean;
-  total_hh: number;
+  total_hh: string; // Optional manual-only field (blank by default, never summed, never changes qty/item_hh)
   entry_mode: 'auto' | 'manual' | 'hybrid';
   fetch_status: 'not_fetched' | 'matched' | 'no_rows' | 'manual_only';
   last_fetched_at: string | null;
@@ -158,6 +163,17 @@ interface DraftManifestBlock {
   raw_preview: string;
   products: DraftProductLine[];
 }
+
+const ALL_DPS_VALUE = 'ALL_DPS';
+
+const NO_SPINNER_CLS =
+  '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
+
+const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    e.preventDefault();
+  }
+};
 
 function getTodayDhaka(): string {
   try {
@@ -198,14 +214,59 @@ function normalizeHeader(h: string): string {
   return (h || '').toLowerCase().replace(/[^a-z0-9.]+/g, '');
 }
 
+// Detect Total / Grand Total rows even when the portal table has an empty leading column (r[0] === '')
+function isTotalSummaryRow(row: string[]): boolean {
+  if (!Array.isArray(row)) return false;
+  const firstNonEmpty = row
+    .slice(0, 3)
+    .map((c) => String(c || '').trim().toLowerCase())
+    .find((c) => c.length > 0);
+  if (!firstNonEmpty) return false;
+  return (
+    firstNonEmpty === 'total' ||
+    firstNonEmpty === 'grand total' ||
+    firstNonEmpty === 'sub total' ||
+    firstNonEmpty === 'subtotal' ||
+    firstNonEmpty.startsWith('total ') ||
+    firstNonEmpty.startsWith('total:') ||
+    firstNonEmpty.startsWith('grand total')
+  );
+}
+
+// Always pick the newest fetched live result for a given date + manifest (+ optional report name)
+function findLatestLiveResult(
+  lrSource: LiveResultRow[],
+  reportDate: string,
+  portalManifestName: string | null,
+  sourceReportName: string | null
+): LiveResultRow | undefined {
+  if (!portalManifestName) return undefined;
+  const targetManifest = portalManifestName.trim().toLowerCase();
+  const targetReport = (sourceReportName || '').trim().toLowerCase();
+
+  const matches = lrSource.filter((r) => {
+    if (r.begin_date !== reportDate) return false;
+    if ((r.manifest_name || '').trim().toLowerCase() !== targetManifest) return false;
+    if (targetReport && (r.report_name || '').trim().toLowerCase() !== targetReport) return false;
+    return true;
+  });
+
+  if (matches.length === 0) return undefined;
+  matches.sort((a, b) => {
+    const tA = new Date(a.updated_at || a.created_at || 0).getTime();
+    const tB = new Date(b.updated_at || b.created_at || 0).getTime();
+    return tB - tA;
+  });
+  return matches[0];
+}
+
 // Parse a live portal HTML result table according to the manifest's configured report_category
 function extractAutoQuantitiesFromLiveResult(
   liveRes: LiveResultRow,
   manifest: MasterManifest,
   rules: ManifestItemRule[]
 ): {
-  totalHh: number;
-  productQuantities: Record<string, { qty: number; note: string }>;
+  productQuantities: Record<string, { qty: number }>;
   rawPreview: string;
   hasData: boolean;
 } {
@@ -214,17 +275,19 @@ function extractAutoQuantitiesFromLiveResult(
 
   if (headers.length === 0 || rows.length === 0) {
     return {
-      totalHh: 0,
       productQuantities: {},
       rawPreview: 'Portal returned 0 rows for this date.',
       hasData: false,
     };
   }
 
-  const totalRow = rows.find((r) => {
-    const first = String(r[0] || '').trim().toLowerCase();
-    return first === 'total' || first === 'grand total' || first.startsWith('total ');
-  });
+  const totalRows = rows.filter(isTotalSummaryRow);
+  const totalRow =
+    totalRows.find((r) =>
+      r.slice(0, 3).some((c) => String(c || '').trim().toLowerCase().includes('grand total'))
+    ) || (totalRows.length > 0 ? totalRows[totalRows.length - 1] : undefined);
+
+  const dataRowsOnly = rows.filter((r) => !isTotalSummaryRow(r));
 
   const colValues: number[] = headers.map((_, colIdx) => {
     if (totalRow) {
@@ -232,7 +295,7 @@ function extractAutoQuantitiesFromLiveResult(
       return v !== null ? v : 0;
     }
     let sum = 0;
-    for (const r of rows) {
+    for (const r of dataRowsOnly) {
       const v = parseNumberCell(r[colIdx]);
       if (v !== null) sum += v;
     }
@@ -240,7 +303,7 @@ function extractAutoQuantitiesFromLiveResult(
   });
 
   let totalColIdx = headers.findIndex((h) => {
-    const low = h.trim().toLowerCase();
+    const low = String(h || '').trim().toLowerCase();
     return low === 'total' || low === 'grand total' || low === 'total hh' || low === 'beneficiaries';
   });
 
@@ -254,14 +317,13 @@ function extractAutoQuantitiesFromLiveResult(
   }
 
   const extractedTotalCount = totalColIdx >= 0 ? Math.round(colValues[totalColIdx] || 0) : 0;
-  const productQuantities: Record<string, { qty: number; note: string }> = {};
+  const productQuantities: Record<string, { qty: number }> = {};
 
   if (manifest.report_category === 'column_mapped') {
-    let sumMapped = 0;
     for (const rule of rules) {
       const targetColName = (rule.report_column_header || '').trim();
       if (!targetColName) {
-        productQuantities[rule.product_id] = { qty: 0, note: 'No column header configured' };
+        productQuantities[rule.product_id] = { qty: 0 };
         continue;
       }
 
@@ -272,28 +334,23 @@ function extractAutoQuantitiesFromLiveResult(
       }
 
       if (colIdx >= 0) {
-        const val = Math.round(colValues[colIdx] || 0);
-        sumMapped += val;
-        productQuantities[rule.product_id] = {
-          qty: val,
-          note: `Auto from column "${headers[colIdx]}"`,
-        };
+        productQuantities[rule.product_id] = { qty: Math.round(colValues[colIdx] || 0) };
       } else {
-        productQuantities[rule.product_id] = {
-          qty: 0,
-          note: `Column "${targetColName}" not found in report`,
-        };
+        productQuantities[rule.product_id] = { qty: 0 };
       }
     }
 
-    const totalHh = extractedTotalCount > 0 ? extractedTotalCount : sumMapped;
+    const previewParts = headers
+      .map((h, i) => {
+        const cleanH = String(h || '').trim();
+        if (!cleanH || cleanH.toLowerCase() === 'date') return null;
+        return `${cleanH}: ${colValues[i]}`;
+      })
+      .filter(Boolean);
+
     return {
-      totalHh,
       productQuantities,
-      rawPreview: headers
-        .slice(1)
-        .map((h, i) => `${h}: ${colValues[i + 1]}`)
-        .join(' | '),
+      rawPreview: previewParts.join(' | '),
       hasData: true,
     };
   }
@@ -301,14 +358,10 @@ function extractAutoQuantitiesFromLiveResult(
   for (const rule of rules) {
     const mult = Number(rule.qty_per_hh) > 0 ? Number(rule.qty_per_hh) : 1;
     const calcQty = Math.round(extractedTotalCount * mult);
-    productQuantities[rule.product_id] = {
-      qty: calcQty,
-      note: `Auto: ${extractedTotalCount} HH × ${mult}`,
-    };
+    productQuantities[rule.product_id] = { qty: calcQty };
   }
 
   return {
-    totalHh: extractedTotalCount,
     productQuantities,
     rawPreview: `${headers[totalColIdx] || 'Total'}: ${extractedTotalCount}`,
     hasData: true,
@@ -336,10 +389,10 @@ export default function DpDailyReportGeneratorPage() {
   const [savedDistItems, setSavedDistItems] = useState<SavedDistItem[]>([]);
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
 
-  // Workspace Selection
+  // Workspace Selection (Unified ALL LPG + NFI by default, plus ALL_DPS mode)
   const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
-  const [streamType, setStreamType] = useState<'LPG' | 'NFI'>('LPG');
+  const [streamFilter, setStreamFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
   const [includePendingManifests, setIncludePendingManifests] = useState<boolean>(true);
   const [includeInactiveManifests, setIncludeInactiveManifests] = useState<boolean>(false);
 
@@ -347,7 +400,6 @@ export default function DpDailyReportGeneratorPage() {
   const [operatorName, setOperatorName] = useState<string>('Joti Golder');
   const [operatorEmail, setOperatorEmail] = useState<string>('');
   const [remarks, setRemarks] = useState<string>('');
-  const [editingDistId, setEditingDistId] = useState<string | null>(null);
 
   // Auto-Fetch Options & Polling
   const [downloadPdf, setDownloadPdf] = useState<boolean>(false);
@@ -447,7 +499,7 @@ export default function DpDailyReportGeneratorPage() {
           } else {
             showNotice(
               'ok',
-              'Portal data fetched! Product quantities have been auto-calculated below.'
+              'Portal data fetched (LPG → NFI)! Product quantities and Item HH updated below.'
             );
           }
           applyLiveResultsToDraft(
@@ -491,112 +543,158 @@ export default function DpDailyReportGeneratorPage() {
   };
 
   // Helpers
-  const selectedDp = dps.find((d) => d.id === selectedDpId) || null;
-  const activeWarehouseId =
-    streamType === 'LPG' ? selectedDp?.lpg_warehouse_id || null : selectedDp?.nfi_warehouse_id || null;
+  const isAllDpsMode = selectedDpId === ALL_DPS_VALUE;
+  const selectedDp = !isAllDpsMode ? dps.find((d) => d.id === selectedDpId) || null : null;
 
   const siteById = (id: string | null) => sites.find((s) => s.id === id) || null;
+  const dpById = (id: string | null) => dps.find((d) => d.id === id) || null;
   const productById = (id: string) => products.find((p) => p.id === id) || null;
-  const dpNameById = (id: string) => dps.find((d) => d.id === id)?.name || 'Unknown DP';
+  const dpNameById = (id: string | null) => dpById(id)?.name || 'Unknown DP';
 
-  const manifestMatchesStream = (m: MasterManifest, stream: 'LPG' | 'NFI'): boolean => {
+  const getWarehouseIdFor = (dpId: string, stream: 'LPG' | 'NFI'): string | null => {
+    const dp = dpById(dpId);
+    if (!dp) return null;
+    return stream === 'LPG' ? dp.lpg_warehouse_id || null : dp.nfi_warehouse_id || null;
+  };
+
+  const detectManifestStream = (m: MasterManifest): 'LPG' | 'NFI' => {
     const portal = siteById(m.portal_site_id);
     if (portal) {
-      const name = portal.site_name.toLowerCase();
-      if (stream === 'LPG') return name.includes('lpg');
-      if (stream === 'NFI') return name.includes('nfi');
+      const name = `${portal.site_name} ${portal.site_code || ''}`.toLowerCase();
+      if (name.includes('lpg')) return 'LPG';
+      if (name.includes('nfi')) return 'NFI';
     }
     const txt = `${m.manifest_type || ''} ${m.title || ''}`.toLowerCase();
     const looksLpg =
-      txt.includes('lpg') || txt.includes('refill') || txt.includes('pressure cooker') || txt.includes('pcrep');
-    return stream === 'LPG' ? looksLpg : !looksLpg;
+      txt.includes('lpg') ||
+      txt.includes('refill') ||
+      txt.includes('pressure cooker') ||
+      txt.includes('pcrep');
+    return looksLpg ? 'LPG' : 'NFI';
   };
 
-  const existingSavedForSelection = savedDistributions.find(
-    (d) =>
-      d.distribution_point_id === selectedDpId &&
-      d.distribution_date === reportDate &&
-      d.distribution_type.toUpperCase() === streamType
-  );
+  const findSavedDist = (dpId: string, stream: 'LPG' | 'NFI'): SavedDistribution | null => {
+    return (
+      savedDistributions.find(
+        (d) =>
+          d.distribution_point_id === dpId &&
+          d.distribution_date === reportDate &&
+          d.distribution_type.toUpperCase() === stream
+      ) || null
+    );
+  };
 
-  const buildDraftBlocks = (
-    overrideLiveResults?: LiveResultRow[],
-    overrideSavedDist?: SavedDistribution | null
-  ) => {
+  const buildDraftBlocks = (overrideLiveResults?: LiveResultRow[]) => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
       return;
     }
 
     const lrSource = overrideLiveResults || liveResults;
-    const savedDist =
-      overrideSavedDist !== undefined ? overrideSavedDist : existingSavedForSelection || null;
+    const targetDpIds = isAllDpsMode ? dps.map((d) => d.id) : [selectedDpId];
+    const targetDpSet = new Set(targetDpIds);
 
-    setEditingDistId(savedDist ? savedDist.id : null);
-    setRemarks(savedDist?.remarks || '');
-
-    const savedItemsForDist = savedDist
-      ? savedDistItems.filter((it) => it.distribution_id === savedDist.id)
-      : [];
+    // Load remarks from single DP if editing an existing report
+    if (!isAllDpsMode) {
+      const existingRemark =
+        findSavedDist(selectedDpId, 'LPG')?.remarks ||
+        findSavedDist(selectedDpId, 'NFI')?.remarks ||
+        '';
+      setRemarks(existingRemark);
+    } else {
+      setRemarks('');
+    }
 
     const eligibleManifests = manifests.filter((m) => {
-      if (m.distribution_point_id !== selectedDpId) return false;
-      if (!manifestMatchesStream(m, streamType)) return false;
+      if (!m.distribution_point_id || !targetDpSet.has(m.distribution_point_id)) return false;
+      const stream = detectManifestStream(m);
+      if (streamFilter !== 'ALL' && stream !== streamFilter) return false;
       if (!includeInactiveManifests && !m.effective_active) return false;
       if (!includePendingManifests && m.review_status === 'pending_review') return false;
       return true;
     });
 
+    // Include any manifests that already have saved items today for the target DP(s)
     const includedIds = new Set(eligibleManifests.map((m) => m.id));
-    for (const si of savedItemsForDist) {
-      if (si.manifest_id && !includedIds.has(si.manifest_id)) {
-        const extraM = manifests.find((m) => m.id === si.manifest_id);
-        if (extraM) {
-          eligibleManifests.push(extraM);
-          includedIds.add(extraM.id);
+    for (const dist of savedDistributions) {
+      if (dist.distribution_date !== reportDate) continue;
+      if (!targetDpSet.has(dist.distribution_point_id)) continue;
+      const dStream: 'LPG' | 'NFI' =
+        dist.distribution_type.toUpperCase() === 'NFI' ? 'NFI' : 'LPG';
+      if (streamFilter !== 'ALL' && dStream !== streamFilter) continue;
+
+      const itemsForThisDist = savedDistItems.filter((si) => si.distribution_id === dist.id);
+      for (const si of itemsForThisDist) {
+        if (si.manifest_id && !includedIds.has(si.manifest_id)) {
+          const extraM = manifests.find((m) => m.id === si.manifest_id);
+          if (extraM) {
+            eligibleManifests.push(extraM);
+            includedIds.add(extraM.id);
+          }
         }
       }
     }
 
-    const blocks: DraftManifestBlock[] = eligibleManifests.map((m) => {
-      const rules = manifestItems.filter((it) => it.manifest_id === m.id);
-      const savedForThisManifest = savedItemsForDist.filter((si) => si.manifest_id === m.id);
+    // Sort: DP sort_order -> LPG first, then NFI -> Manifest sort_order
+    const dpOrderMap = new Map<string, number>();
+    dps.forEach((d, idx) => dpOrderMap.set(d.id, idx));
 
-      const matchedLive =
-        m.portal_manifest_name && m.source_daily_report_name
-          ? lrSource.find(
-              (r) =>
-                r.begin_date === reportDate &&
-                r.manifest_name.trim().toLowerCase() ===
-                  m.portal_manifest_name!.trim().toLowerCase() &&
-                r.report_name.trim().toLowerCase() ===
-                  m.source_daily_report_name!.trim().toLowerCase()
-            )
-          : m.portal_manifest_name
-          ? lrSource.find(
-              (r) =>
-                r.begin_date === reportDate &&
-                r.manifest_name.trim().toLowerCase() ===
-                  m.portal_manifest_name!.trim().toLowerCase()
-            )
-          : undefined;
+    eligibleManifests.sort((a, b) => {
+      const dpDiff =
+        (dpOrderMap.get(a.distribution_point_id || '') ?? 999) -
+        (dpOrderMap.get(b.distribution_point_id || '') ?? 999);
+      if (dpDiff !== 0) return dpDiff;
+      const streamA = detectManifestStream(a) === 'LPG' ? 0 : 1;
+      const streamB = detectManifestStream(b) === 'LPG' ? 0 : 1;
+      if (streamA !== streamB) return streamA - streamB;
+      return (a.sort_order ?? 999) - (b.sort_order ?? 999);
+    });
+
+    const blocks: DraftManifestBlock[] = eligibleManifests.map((m) => {
+      const dpId = m.distribution_point_id || selectedDpId;
+      const stream = detectManifestStream(m);
+      const rules = manifestItems.filter((it) => it.manifest_id === m.id);
+      const savedDist = findSavedDist(dpId, stream);
+      const savedForThisManifest = savedDist
+        ? savedDistItems.filter(
+            (si) => si.distribution_id === savedDist.id && si.manifest_id === m.id
+          )
+        : [];
+
+      const matchedLive = findLatestLiveResult(
+        lrSource,
+        reportDate,
+        m.portal_manifest_name,
+        m.source_daily_report_name
+      );
 
       if (savedForThisManifest.length > 0) {
-        const maxHh = savedForThisManifest.reduce((acc, r) => Math.max(acc, r.total_hh || 0), 0);
+        const savedManifestHhRow = savedForThisManifest.find(
+          (r) => typeof r.manifest_total_hh === 'number' && r.manifest_total_hh !== null
+        );
+        const savedOptionalTotalHh = savedManifestHhRow
+          ? String(savedManifestHhRow.manifest_total_hh)
+          : '';
+
         const prodLines: DraftProductLine[] = savedForThisManifest.map((si, idx) => {
           const matchedRule = rules.find((r) => r.product_id === si.product_id);
+          const qty = si.quantity || 0;
+          const itemHh = si.total_hh ?? qty;
           return {
             key: `${m.id}_${si.product_id}_${idx}`,
             product_id: si.product_id,
             qty_per_hh: matchedRule?.qty_per_hh || 1,
             report_column_header: matchedRule?.report_column_header || '',
-            quantity: si.quantity || 0,
-            source_note: 'Loaded from saved distribution',
+            quantity: qty,
+            item_hh: itemHh,
+            hh_manually_edited: itemHh !== qty,
           };
         });
 
         return {
           manifest_id: m.id,
+          distribution_point_id: dpId,
+          stream_type: stream,
           title: m.title,
           portal_site_id: m.portal_site_id,
           portal_manifest_name: m.portal_manifest_name,
@@ -606,10 +704,10 @@ export default function DpDailyReportGeneratorPage() {
           valid_from: m.valid_from,
           valid_to: m.valid_to,
           effective_active: m.effective_active,
-          total_hh: maxHh,
+          total_hh: savedOptionalTotalHh,
           entry_mode: 'hybrid',
           fetch_status: matchedLive ? 'matched' : 'not_fetched',
-          last_fetched_at: matchedLive?.created_at || null,
+          last_fetched_at: matchedLive?.updated_at || matchedLive?.created_at || null,
           pdf_saved_path: matchedLive?.pdf_saved_path || null,
           raw_preview: '',
           products: prodLines,
@@ -618,17 +716,23 @@ export default function DpDailyReportGeneratorPage() {
 
       if (matchedLive && m.report_category !== 'manual_only') {
         const parsed = extractAutoQuantitiesFromLiveResult(matchedLive, m, rules);
-        const prodLines: DraftProductLine[] = rules.map((r, idx) => ({
-          key: `${m.id}_${r.product_id}_${idx}`,
-          product_id: r.product_id,
-          qty_per_hh: Number(r.qty_per_hh) || 1,
-          report_column_header: r.report_column_header || '',
-          quantity: parsed.productQuantities[r.product_id]?.qty ?? 0,
-          source_note: parsed.productQuantities[r.product_id]?.note || 'Auto-calculated',
-        }));
+        const prodLines: DraftProductLine[] = rules.map((r, idx) => {
+          const qty = parsed.productQuantities[r.product_id]?.qty ?? 0;
+          return {
+            key: `${m.id}_${r.product_id}_${idx}`,
+            product_id: r.product_id,
+            qty_per_hh: Number(r.qty_per_hh) || 1,
+            report_column_header: r.report_column_header || '',
+            quantity: qty,
+            item_hh: qty,
+            hh_manually_edited: false,
+          };
+        });
 
         return {
           manifest_id: m.id,
+          distribution_point_id: dpId,
+          stream_type: stream,
           title: m.title,
           portal_site_id: m.portal_site_id,
           portal_manifest_name: m.portal_manifest_name,
@@ -638,10 +742,10 @@ export default function DpDailyReportGeneratorPage() {
           valid_from: m.valid_from,
           valid_to: m.valid_to,
           effective_active: m.effective_active,
-          total_hh: parsed.totalHh,
+          total_hh: '', // Optional — stays blank by default
           entry_mode: 'auto',
           fetch_status: parsed.hasData ? 'matched' : 'no_rows',
-          last_fetched_at: matchedLive.created_at,
+          last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
           pdf_saved_path: matchedLive.pdf_saved_path || null,
           raw_preview: parsed.rawPreview,
           products: prodLines,
@@ -654,12 +758,14 @@ export default function DpDailyReportGeneratorPage() {
         qty_per_hh: Number(r.qty_per_hh) || 1,
         report_column_header: r.report_column_header || '',
         quantity: 0,
-        source_note:
-          m.report_category === 'manual_only' ? 'Manual entry' : 'Awaiting fetch or manual input',
+        item_hh: 0,
+        hh_manually_edited: false,
       }));
 
       return {
         manifest_id: m.id,
+        distribution_point_id: dpId,
+        stream_type: stream,
         title: m.title,
         portal_site_id: m.portal_site_id,
         portal_manifest_name: m.portal_manifest_name,
@@ -669,7 +775,7 @@ export default function DpDailyReportGeneratorPage() {
         valid_from: m.valid_from,
         valid_to: m.valid_to,
         effective_active: m.effective_active,
-        total_hh: 0,
+        total_hh: '', // Optional — stays blank by default
         entry_mode: m.report_category === 'manual_only' ? 'manual' : 'auto',
         fetch_status: m.report_category === 'manual_only' ? 'manual_only' : 'not_fetched',
         last_fetched_at: null,
@@ -682,7 +788,7 @@ export default function DpDailyReportGeneratorPage() {
     setDraftBlocks(blocks);
   };
 
-  const currentContextKey = `${selectedDpId}|${reportDate}|${streamType}|${includePendingManifests}|${includeInactiveManifests}|${savedDistributions.length}`;
+  const currentContextKey = `${selectedDpId}|${reportDate}|${streamFilter}|${includePendingManifests}|${includeInactiveManifests}|${savedDistributions.length}`;
   useEffect(() => {
     if (!loading && selectedDpId && reportDate && currentContextKey !== draftInitializedKey) {
       buildDraftBlocks();
@@ -704,21 +810,12 @@ export default function DpDailyReportGeneratorPage() {
         if (!mObj) return block;
 
         const rules = allRules.filter((r) => r.manifest_id === block.manifest_id);
-        const matchedLive = block.source_daily_report_name
-          ? latestLiveResults.find(
-              (r) =>
-                r.begin_date === reportDate &&
-                r.manifest_name.trim().toLowerCase() ===
-                  block.portal_manifest_name!.trim().toLowerCase() &&
-                r.report_name.trim().toLowerCase() ===
-                  block.source_daily_report_name!.trim().toLowerCase()
-            )
-          : latestLiveResults.find(
-              (r) =>
-                r.begin_date === reportDate &&
-                r.manifest_name.trim().toLowerCase() ===
-                  block.portal_manifest_name!.trim().toLowerCase()
-            );
+        const matchedLive = findLatestLiveResult(
+          latestLiveResults,
+          reportDate,
+          block.portal_manifest_name,
+          block.source_daily_report_name
+        );
 
         if (!matchedLive) return block;
 
@@ -726,26 +823,33 @@ export default function DpDailyReportGeneratorPage() {
 
         const nextProducts: DraftProductLine[] =
           block.products.length > 0
-            ? block.products.map((pl) => ({
-                ...pl,
-                quantity: parsed.productQuantities[pl.product_id]?.qty ?? pl.quantity,
-                source_note: parsed.productQuantities[pl.product_id]?.note || pl.source_note,
-              }))
-            : rules.map((r, idx) => ({
-                key: `${block.manifest_id}_${r.product_id}_${idx}`,
-                product_id: r.product_id,
-                qty_per_hh: Number(r.qty_per_hh) || 1,
-                report_column_header: r.report_column_header || '',
-                quantity: parsed.productQuantities[r.product_id]?.qty ?? 0,
-                source_note: parsed.productQuantities[r.product_id]?.note || 'Auto-calculated',
-              }));
+            ? block.products.map((pl) => {
+                const nextQty = parsed.productQuantities[pl.product_id]?.qty ?? pl.quantity;
+                return {
+                  ...pl,
+                  quantity: nextQty,
+                  item_hh: pl.hh_manually_edited ? pl.item_hh : nextQty,
+                };
+              })
+            : rules.map((r, idx) => {
+                const qty = parsed.productQuantities[r.product_id]?.qty ?? 0;
+                return {
+                  key: `${block.manifest_id}_${r.product_id}_${idx}`,
+                  product_id: r.product_id,
+                  qty_per_hh: Number(r.qty_per_hh) || 1,
+                  report_column_header: r.report_column_header || '',
+                  quantity: qty,
+                  item_hh: qty,
+                  hh_manually_edited: false,
+                };
+              });
 
         return {
           ...block,
-          total_hh: parsed.totalHh,
+          // Do NOT overwrite optional total_hh — keep whatever user typed (or blank)
           entry_mode: 'auto',
           fetch_status: parsed.hasData ? 'matched' : 'no_rows',
-          last_fetched_at: matchedLive.created_at,
+          last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
           pdf_saved_path: matchedLive.pdf_saved_path || null,
           raw_preview: parsed.rawPreview,
           products: nextProducts,
@@ -754,7 +858,7 @@ export default function DpDailyReportGeneratorPage() {
     );
   };
 
-  // Trigger Auto-Fetch (Multi-PC Target Routing aware)
+  // Trigger Auto-Fetch (Runs LPG portal(s) FIRST, then NFI portal(s) SECOND)
   const handleAutoFetchDailyData = async () => {
     if (workerStatus === 'offline') {
       showNotice(
@@ -786,13 +890,20 @@ export default function DpDailyReportGeneratorPage() {
     if (fetchableBlocks.length === 0) {
       showNotice(
         'err',
-        'No auto-fetchable manifests found in this DP/Stream. Ensure Manifests have a Source Daily Report configured in Master Manifests.'
+        'No auto-fetchable manifests found in current view. Ensure Manifests have a Source Daily Report configured in Master Manifests.'
       );
       return;
     }
 
+    // Group by portal site, ordering LPG sites strictly BEFORE NFI sites
+    const sortedFetchables = [...fetchableBlocks].sort((a, b) => {
+      const pA = a.stream_type === 'LPG' ? 0 : 1;
+      const pB = b.stream_type === 'LPG' ? 0 : 1;
+      return pA - pB;
+    });
+
     const bySite = new Map<string, any[]>();
-    for (const b of fetchableBlocks) {
+    for (const b of sortedFetchables) {
       const list = bySite.get(b.portal_site_id!) || [];
       list.push({
         report_name: b.source_daily_report_name!,
@@ -821,7 +932,7 @@ export default function DpDailyReportGeneratorPage() {
       setActiveJobIds(res.job_ids || []);
       showNotice(
         'ok',
-        `Auto-fetching ${fetchableBlocks.length} active manifest(s) for ${reportDate}...`
+        `Auto-fetching ${fetchableBlocks.length} active manifest(s) for ${reportDate} (LPG first, then NFI)...`
       );
     } catch (err: any) {
       showNotice('err', err.message);
@@ -830,25 +941,16 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Draft editing handlers (Hybrid Auto + Manual)
-  const updateBlockTotalHh = (manifestId: string, newHh: number) => {
-    const safeHh = Math.max(0, newHh);
+  // Optional Manifest Total HH handler — NEVER modifies Distributed Qty or Item HH
+  const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
+    const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
       prev.map((b) => {
         if (b.manifest_id !== manifestId) return b;
-        const recalcProducts =
-          b.report_category === 'single_product' || b.report_category === 'kit_multiplier'
-            ? b.products.map((pl) => ({
-                ...pl,
-                quantity: Math.round(safeHh * (pl.qty_per_hh || 1)),
-                source_note: `Recalculated: ${safeHh} HH × ${pl.qty_per_hh || 1}`,
-              }))
-            : b.products;
         return {
           ...b,
-          total_hh: safeHh,
+          total_hh: cleaned,
           entry_mode: b.entry_mode === 'auto' ? 'hybrid' : b.entry_mode,
-          products: recalcProducts,
         };
       })
     );
@@ -874,6 +976,25 @@ export default function DpDailyReportGeneratorPage() {
     );
   };
 
+  const handleProductQtyChange = (manifestId: string, pl: DraftProductLine, rawVal: string) => {
+    const cleaned = rawVal.replace(/[^0-9]/g, '');
+    const nextQty = cleaned ? parseInt(cleaned, 10) : 0;
+    const shouldSyncHh = !pl.hh_manually_edited || pl.item_hh === pl.quantity;
+    updateProductLine(manifestId, pl.key, {
+      quantity: nextQty,
+      ...(shouldSyncHh ? { item_hh: nextQty, hh_manually_edited: false } : {}),
+    });
+  };
+
+  const handleProductHhChange = (manifestId: string, pl: DraftProductLine, rawVal: string) => {
+    const cleaned = rawVal.replace(/[^0-9]/g, '');
+    const nextHh = cleaned ? parseInt(cleaned, 10) : 0;
+    updateProductLine(manifestId, pl.key, {
+      item_hh: nextHh,
+      hh_manually_edited: nextHh !== pl.quantity,
+    });
+  };
+
   const addManualProductLine = (manifestId: string) => {
     setDraftBlocks((prev) =>
       prev.map((b) => {
@@ -889,21 +1010,12 @@ export default function DpDailyReportGeneratorPage() {
               qty_per_hh: 1,
               report_column_header: '',
               quantity: 0,
-              source_note: 'Manual addition',
+              item_hh: 0,
+              hh_manually_edited: false,
             },
           ],
         };
       })
-    );
-  };
-
-  const removeProductLine = (manifestId: string, lineKey: string) => {
-    setDraftBlocks((prev) =>
-      prev.map((b) =>
-        b.manifest_id === manifestId
-          ? { ...b, products: b.products.filter((pl) => pl.key !== lineKey) }
-          : b
-      )
     );
   };
 
@@ -916,11 +1028,14 @@ export default function DpDailyReportGeneratorPage() {
     const m = manifests.find((x) => x.id === manualAddManifestId);
     if (!m) return;
     const rules = manifestItems.filter((it) => it.manifest_id === m.id);
+    const dpId = m.distribution_point_id || (!isAllDpsMode ? selectedDpId : dps[0]?.id || '');
 
     setDraftBlocks((prev) => [
       ...prev,
       {
         manifest_id: m.id,
+        distribution_point_id: dpId,
+        stream_type: detectManifestStream(m),
         title: m.title,
         portal_site_id: m.portal_site_id,
         portal_manifest_name: m.portal_manifest_name,
@@ -930,7 +1045,7 @@ export default function DpDailyReportGeneratorPage() {
         valid_from: m.valid_from,
         valid_to: m.valid_to,
         effective_active: m.effective_active,
-        total_hh: 0,
+        total_hh: '',
         entry_mode: 'manual',
         fetch_status: 'manual_only',
         last_fetched_at: null,
@@ -942,101 +1057,197 @@ export default function DpDailyReportGeneratorPage() {
           qty_per_hh: Number(r.qty_per_hh) || 1,
           report_column_header: r.report_column_header || '',
           quantity: 0,
-          source_note: 'Manual entry',
+          item_hh: 0,
+          hh_manually_edited: false,
         })),
       },
     ]);
     setManualAddManifestId('');
   };
 
-  // --- LIVE WAREHOUSE STOCK RECONCILIATION ---
-  const stockByProductId = new Map<string, number>();
-  if (activeWarehouseId) {
-    for (const inv of inventoryRows) {
-      if (inv.warehouse_id === activeWarehouseId) {
-        stockByProductId.set(inv.product_id, inv.quantity || 0);
-      }
+  // --- PER-WAREHOUSE STOCK LOOKUP (Supports Both LPG & NFI + All DPs at once) ---
+  const stockByWhAndProduct = new Map<string, number>();
+  for (const inv of inventoryRows) {
+    stockByWhAndProduct.set(`${inv.warehouse_id}::${inv.product_id}`, inv.quantity || 0);
+  }
+
+  const prevSavedQtyByDistAndProduct = new Map<string, number>();
+  for (const dist of savedDistributions) {
+    if (dist.distribution_date !== reportDate) continue;
+    const stream = dist.distribution_type.toUpperCase() === 'NFI' ? 'NFI' : 'LPG';
+    const itemsForDist = savedDistItems.filter((si) => si.distribution_id === dist.id);
+    for (const si of itemsForDist) {
+      const k = `${dist.distribution_point_id}::${stream}::${si.product_id}`;
+      prevSavedQtyByDistAndProduct.set(
+        k,
+        (prevSavedQtyByDistAndProduct.get(k) || 0) + (si.quantity || 0)
+      );
     }
   }
 
-  const prevSavedQtyByProduct = new Map<string, number>();
-  if (editingDistId) {
-    for (const si of savedDistItems) {
-      if (si.distribution_id === editingDistId) {
-        prevSavedQtyByProduct.set(
-          si.product_id,
-          (prevSavedQtyByProduct.get(si.product_id) || 0) + (si.quantity || 0)
-        );
-      }
-    }
-  }
+  const getAvailableStockFor = (
+    dpId: string,
+    stream: 'LPG' | 'NFI',
+    productId: string
+  ): { whId: string | null; available: number } => {
+    const whId = getWarehouseIdFor(dpId, stream);
+    if (!whId || !productId) return { whId, available: 0 };
+    const currentStock = stockByWhAndProduct.get(`${whId}::${productId}`) ?? 0;
+    const prevSaved = prevSavedQtyByDistAndProduct.get(`${dpId}::${stream}::${productId}`) || 0;
+    return { whId, available: currentStock + prevSaved };
+  };
 
+  // Product summary grouped by (DP + Stream + Product)
   const productSummaryList = (() => {
-    const totals = new Map<string, { qty: number; hh: number }>();
+    const totals = new Map<
+      string,
+      {
+        dp_id: string;
+        stream: 'LPG' | 'NFI';
+        product_id: string;
+        qty: number;
+        itemHh: number;
+      }
+    >();
+
     for (const b of draftBlocks) {
       for (const pl of b.products) {
-        if (!pl.product_id || pl.quantity <= 0) continue;
-        const cur = totals.get(pl.product_id) || { qty: 0, hh: 0 };
-        cur.qty += pl.quantity;
-        cur.hh += b.total_hh || 0;
-        totals.set(pl.product_id, cur);
+        if (!pl.product_id || (pl.quantity <= 0 && pl.item_hh <= 0)) continue;
+        const k = `${b.distribution_point_id}::${b.stream_type}::${pl.product_id}`;
+        const cur = totals.get(k) || {
+          dp_id: b.distribution_point_id,
+          stream: b.stream_type,
+          product_id: pl.product_id,
+          qty: 0,
+          itemHh: 0,
+        };
+        cur.qty += pl.quantity || 0;
+        cur.itemHh += pl.item_hh || 0;
+        totals.set(k, cur);
       }
     }
 
-    return Array.from(totals.entries()).map(([productId, val]) => {
-      const prod = productById(productId);
-      const currentStock = stockByProductId.get(productId) ?? 0;
-      const effectiveAvailable = currentStock + (prevSavedQtyByProduct.get(productId) || 0);
-      const remainingAfter = effectiveAvailable - val.qty;
+    return Array.from(totals.entries()).map(([key, val]) => {
+      const prod = productById(val.product_id);
+      const { whId, available } = getAvailableStockFor(val.dp_id, val.stream, val.product_id);
+      const remainingAfter = available - val.qty;
       return {
-        product_id: productId,
+        key,
+        dp_id: val.dp_id,
+        dp_name: dpNameById(val.dp_id),
+        stream: val.stream,
+        product_id: val.product_id,
         product_name: prod?.name || 'Unknown Product',
-        product_code: prod?.code || '',
         unit_type: prod?.unit_type || 'pcs',
         draft_qty: val.qty,
-        current_stock: currentStock,
-        effective_available: effectiveAvailable,
+        draft_hh: val.itemHh,
+        warehouse_id: whId,
+        effective_available: available,
         remaining_after: remainingAfter,
-        is_shortage: Boolean(activeWarehouseId) && remainingAfter < 0,
+        is_shortage: Boolean(whId) && remainingAfter < 0,
       };
     });
   })();
 
-  const totalDraftHh = draftBlocks.reduce((acc, b) => acc + (b.total_hh || 0), 0);
+  const totalItemHh = productSummaryList.reduce((acc, p) => acc + p.draft_hh, 0);
   const totalDraftQty = productSummaryList.reduce((acc, p) => acc + p.draft_qty, 0);
   const stockShortages = productSummaryList.filter((p) => p.is_shortage);
 
-  const flatItemsToSave = draftBlocks.flatMap((b) =>
-    b.products
-      .filter((pl) => pl.product_id && (pl.quantity > 0 || b.total_hh > 0))
-      .map((pl) => ({
-        manifest_id: b.manifest_id,
-        product_id: pl.product_id,
-        quantity: pl.quantity,
-        total_hh: b.total_hh,
-      }))
-  );
+  // Build Save Groups: grouped by (distribution_point_id, stream_type)
+  const saveGroups = (() => {
+    const groupMap = new Map<
+      string,
+      {
+        distribution_id: string | null;
+        distribution_point_id: string;
+        dp_name: string;
+        warehouse_id: string | null;
+        distribution_type: 'LPG' | 'NFI';
+        items: {
+          manifest_id: string;
+          product_id: string;
+          quantity: number;
+          total_hh: number;
+          manifest_total_hh: number | null;
+        }[];
+      }
+    >();
+
+    for (const b of draftBlocks) {
+      const nonZeroLines = b.products.filter(
+        (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+      );
+      if (nonZeroLines.length === 0) continue;
+
+      const gk = `${b.distribution_point_id}::${b.stream_type}`;
+      if (!groupMap.has(gk)) {
+        const existing = findSavedDist(b.distribution_point_id, b.stream_type);
+        groupMap.set(gk, {
+          distribution_id: existing?.id || null,
+          distribution_point_id: b.distribution_point_id,
+          dp_name: dpNameById(b.distribution_point_id),
+          warehouse_id: getWarehouseIdFor(b.distribution_point_id, b.stream_type),
+          distribution_type: b.stream_type,
+          items: [],
+        });
+      }
+
+      const parsedManifestHh = b.total_hh.trim() !== '' ? parseInt(b.total_hh.trim(), 10) : null;
+      const grp = groupMap.get(gk)!;
+      for (const pl of nonZeroLines) {
+        grp.items.push({
+          manifest_id: b.manifest_id,
+          product_id: pl.product_id,
+          quantity: pl.quantity,
+          total_hh: pl.item_hh, // Saved to existing `total_hh` column
+          manifest_total_hh: Number.isFinite(parsedManifestHh as number)
+            ? parsedManifestHh
+            : null, // Optional new `manifest_total_hh` column
+        });
+      }
+    }
+
+    return Array.from(groupMap.values());
+  })();
+
+  const totalLinesToSave = saveGroups.reduce((acc, g) => acc + g.items.length, 0);
+  const anyGroupHasWarehouse = saveGroups.some((g) => Boolean(g.warehouse_id));
+
+  // Group Draft Blocks by DP for clean UI rendering
+  const blocksByDp = (() => {
+    const map = new Map<string, DraftManifestBlock[]>();
+    for (const b of draftBlocks) {
+      const list = map.get(b.distribution_point_id) || [];
+      list.push(b);
+      map.set(b.distribution_point_id, list);
+    }
+    return Array.from(map.entries()).map(([dpId, list]) => ({
+      dpId,
+      dpName: dpNameById(dpId),
+      lpgCount: list.filter((x) => x.stream_type === 'LPG').length,
+      nfiCount: list.filter((x) => x.stream_type === 'NFI').length,
+      lpgSaved: Boolean(findSavedDist(dpId, 'LPG')),
+      nfiSaved: Boolean(findSavedDist(dpId, 'NFI')),
+      blocks: list,
+    }));
+  })();
 
   const handleConfirmSaveReport = async () => {
-    if (!selectedDpId || !reportDate) return;
+    if (saveGroups.length === 0 || !reportDate) return;
     setSavingReport(true);
     try {
-      const res = await callApi('save_distribution', {
-        distribution_id: editingDistId,
-        distribution_point_id: selectedDpId,
-        warehouse_id: activeWarehouseId,
+      const res = await callApi('save_distribution_batch', {
         distribution_date: reportDate,
-        distribution_type: streamType,
         remarks,
         operator_name: operatorName,
         operator_email: operatorEmail,
         adjust_inventory: adjustInventoryOnSave,
-        items: flatItemsToSave,
+        groups: saveGroups,
       });
       setSaveModalOpen(false);
       await fetchData(reportDate);
       setDraftInitializedKey('');
-      showNotice('ok', res.message || 'Distribution report saved.');
+      showNotice('ok', res.message || 'Distribution report(s) saved.');
     } catch (err: any) {
       showNotice('err', err.message);
     } finally {
@@ -1045,38 +1256,46 @@ export default function DpDailyReportGeneratorPage() {
   };
 
   const handleCopyWhatsAppSummary = async () => {
-    if (!selectedDp) return;
+    const headerTitle = isAllDpsMode
+      ? 'All Distribution Points'
+      : selectedDp?.name || 'Distribution Point';
     const lines: string[] = [
-      `*Daily Distribution Report (${streamType})*`,
-      `DP: ${selectedDp.name}`,
+      `*Daily Distribution Report (${streamFilter === 'ALL' ? 'LPG & NFI' : streamFilter})*`,
+      `DP: ${headerTitle}`,
       `Date: ${reportDate} (GMT+6)`,
-      `Total HH: ${totalDraftHh} | Total Units: ${totalDraftQty}`,
+      `Total Items HH: ${totalItemHh} | Total Units: ${totalDraftQty}`,
       '',
     ];
 
-    for (const b of draftBlocks) {
-      const nonZero = b.products.filter((p) => p.product_id && p.quantity > 0);
-      if (nonZero.length === 0 && b.total_hh === 0) continue;
-      lines.push(`• *${b.title}* (HH: ${b.total_hh})`);
-      for (const p of nonZero) {
-        const prod = productById(p.product_id);
-        lines.push(`   - ${prod?.name || 'Item'}: ${p.quantity}`);
-      }
-    }
+    for (const dpGroup of blocksByDp) {
+      const activeInDp = dpGroup.blocks.filter((b) =>
+        b.products.some((p) => p.product_id && (p.quantity > 0 || p.item_hh > 0))
+      );
+      if (activeInDp.length === 0) continue;
 
-    if (productSummaryList.length > 0) {
-      lines.push('', '*Product Totals:*');
-      for (const ps of productSummaryList) {
-        lines.push(`- ${ps.product_name}: ${ps.draft_qty} ${ps.unit_type}`);
+      if (isAllDpsMode) {
+        lines.push(`*--- ${dpGroup.dpName} ---*`);
       }
+
+      for (const b of activeInDp) {
+        const nonZero = b.products.filter((p) => p.product_id && (p.quantity > 0 || p.item_hh > 0));
+        const optHh = b.total_hh.trim() ? ` | Manifest HH: ${b.total_hh.trim()}` : '';
+        lines.push(`• [${b.stream_type}] *${b.title}*${optHh}`);
+        for (const p of nonZero) {
+          const prod = productById(p.product_id);
+          const hhLabel = p.item_hh !== p.quantity ? ` (${p.item_hh} HH)` : '';
+          lines.push(`   - ${prod?.name || 'Item'}: ${p.quantity}${hhLabel}`);
+        }
+      }
+      lines.push('');
     }
 
     if (remarks.trim()) {
-      lines.push('', `Remarks: ${remarks.trim()}`);
+      lines.push(`Remarks: ${remarks.trim()}`);
     }
 
     try {
-      await navigator.clipboard.writeText(lines.join('\n'));
+      await navigator.clipboard.writeText(lines.join('\n').trim());
       showNotice('ok', 'Formatted WhatsApp EOD summary copied to clipboard.');
     } catch {
       showNotice('err', 'Could not access clipboard.');
@@ -1150,6 +1369,9 @@ export default function DpDailyReportGeneratorPage() {
       ? 'bg-amber-100 text-amber-800 border-amber-300'
       : 'bg-rose-100 text-rose-800 border-rose-300';
 
+  const lpgInDraftCount = draftBlocks.filter((b) => b.stream_type === 'LPG').length;
+  const nfiInDraftCount = draftBlocks.filter((b) => b.stream_type === 'NFI').length;
+
   return (
     <div className="min-h-screen bg-slate-50 p-3 sm:p-4 md:p-6 text-slate-800">
       <div className="w-full max-w-[1680px] mx-auto space-y-4">
@@ -1160,7 +1382,7 @@ export default function DpDailyReportGeneratorPage() {
               DP Daily Distribution Report Generator (Auto + Manual)
             </h1>
             <p className="text-xs text-slate-500">
-              Auto-fetch portal figures by category, route across Multi-PC workers, reconcile warehouse stock, and save directly to distributions
+              Unified LPG &amp; NFI daily reporting, All-DP batch fetch (LPG → NFI sequence), stock check &amp; direct save
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1219,14 +1441,30 @@ export default function DpDailyReportGeneratorPage() {
         <div className="bg-white border border-indigo-200 rounded-xl p-4 shadow-sm space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end text-xs">
             <div className="lg:col-span-3">
-              <label className="block font-bold text-slate-700 mb-1">
-                Distribution Point (DP) *
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="font-bold text-slate-700">Distribution Point (DP) *</label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedDpId(isAllDpsMode ? dps[0]?.id || '' : ALL_DPS_VALUE)
+                  }
+                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border transition ${
+                    isAllDpsMode
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+                  }`}
+                >
+                  {isAllDpsMode ? '✓ All DPs Active' : 'Switch to All DPs'}
+                </button>
+              </div>
               <select
                 value={selectedDpId}
                 onChange={(e) => setSelectedDpId(e.target.value)}
                 className="w-full px-3 py-2 border-2 border-indigo-300 rounded-lg bg-indigo-50/40 font-bold text-sm text-slate-900"
               >
+                <option value={ALL_DPS_VALUE}>
+                  ★ All Distribution Points (All Active Manifests)
+                </option>
                 {dps.map((dp) => (
                   <option key={dp.id} value={dp.id}>
                     {dp.name} {dp.code ? `(${dp.code})` : ''}
@@ -1236,13 +1474,24 @@ export default function DpDailyReportGeneratorPage() {
             </div>
 
             <div className="lg:col-span-2">
-              <label className="block font-bold text-slate-700 mb-1">Distribution Stream</label>
-              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-100 border border-slate-200">
+              <label className="block font-bold text-slate-700 mb-1">Stream View</label>
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 border border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setStreamType('LPG')}
+                  onClick={() => setStreamFilter('ALL')}
                   className={`py-1.5 rounded-md font-bold text-xs ${
-                    streamType === 'LPG'
+                    streamFilter === 'ALL'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStreamFilter('LPG')}
+                  className={`py-1.5 rounded-md font-bold text-xs ${
+                    streamFilter === 'LPG'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
                   }`}
@@ -1251,9 +1500,9 @@ export default function DpDailyReportGeneratorPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setStreamType('NFI')}
+                  onClick={() => setStreamFilter('NFI')}
                   className={`py-1.5 rounded-md font-bold text-xs ${
-                    streamType === 'NFI'
+                    streamFilter === 'NFI'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
                   }`}
@@ -1293,7 +1542,11 @@ export default function DpDailyReportGeneratorPage() {
                 disabled={triggeringFetch || activeJobIds.length > 0 || draftBlocks.length === 0}
                 className="flex-1 py-2 px-3 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50"
               >
-                {activeJobIds.length > 0 ? 'Auto-Fetching...' : '⚡ Auto-Fetch Daily Data'}
+                {activeJobIds.length > 0
+                  ? 'Fetching LPG → NFI...'
+                  : isAllDpsMode
+                  ? '⚡ Fetch All DPs (LPG → NFI)'
+                  : '⚡ Auto-Fetch Daily Data'}
               </button>
               <button
                 type="button"
@@ -1309,7 +1562,7 @@ export default function DpDailyReportGeneratorPage() {
             </div>
           </div>
 
-          {/* Secondary options row (with Multi-PC Target PC Dropdown) */}
+          {/* Secondary options row */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
             <div className="flex flex-wrap items-center gap-3.5">
               <div className="flex items-center gap-1.5">
@@ -1362,21 +1615,16 @@ export default function DpDailyReportGeneratorPage() {
               </label>
             </div>
 
-            <div className="flex items-center gap-2 text-[11px]">
-              {editingDistId ? (
-                <span className="px-2.5 py-1 rounded-full bg-amber-100 text-amber-900 font-bold border border-amber-300">
-                  Editing Existing Saved Report ({reportDate || todayDhaka})
-                </span>
-              ) : (
-                <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 font-bold border border-emerald-200">
-                  New Report Draft ({reportDate || todayDhaka})
-                </span>
-              )}
-              {!activeWarehouseId && selectedDp && (
-                <span className="px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 font-semibold border border-rose-200">
-                  No {streamType} Warehouse linked to {selectedDp.name}
-                </span>
-              )}
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 font-bold border border-indigo-200">
+                LPG: {lpgInDraftCount}
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 font-bold border border-emerald-200">
+                NFI: {nfiInDraftCount}
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold border border-slate-200">
+                Date: {reportDate || todayDhaka}
+              </span>
             </div>
           </div>
 
@@ -1385,7 +1633,7 @@ export default function DpDailyReportGeneratorPage() {
             <div className="bg-slate-900 text-slate-100 rounded-xl p-3.5 text-xs font-mono">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <span className="font-bold text-emerald-400">
-                  Live Auto-Fetch Console ({activeJobIds.length > 0 ? 'Running' : 'Completed'}
+                  Live Auto-Fetch Console ({activeJobIds.length > 0 ? 'Running LPG → NFI' : 'Completed'}
                   {claimedWorkerNames ? ` • PC: ${claimedWorkerNames}` : ''})
                 </span>
                 {activeJobIds.length === 0 && (
@@ -1416,12 +1664,14 @@ export default function DpDailyReportGeneratorPage() {
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-            {/* LEFT (8 cols): Unified Auto + Manual Manifest Draft Blocks */}
-            <div className="xl:col-span-8 space-y-3">
+            {/* LEFT (8 cols): Unified LPG + NFI Manifest Draft Blocks (Single DP or All DPs Grouped) */}
+            <div className="xl:col-span-8 space-y-4">
               {/* Add Extra Manual Manifest Bar */}
               <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 shadow-sm">
                 <span className="text-xs font-bold text-slate-800">
-                  Manifests in Draft ({draftBlocks.length}) — {selectedDp?.name || 'Select DP'} ({streamType})
+                  Manifests in Draft ({draftBlocks.length}) —{' '}
+                  {isAllDpsMode ? `All DPs (${blocksByDp.length})` : selectedDp?.name || 'Select DP'}{' '}
+                  ({streamFilter === 'ALL' ? 'LPG + NFI' : streamFilter})
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <select
@@ -1434,7 +1684,8 @@ export default function DpDailyReportGeneratorPage() {
                       .filter((m) => !draftBlocks.some((b) => b.manifest_id === m.id))
                       .map((m) => (
                         <option key={m.id} value={m.id}>
-                          {m.title} ({dpNameById(m.distribution_point_id || '')})
+                          [{detectManifestStream(m)}] {m.title} (
+                          {dpNameById(m.distribution_point_id)})
                         </option>
                       ))}
                   </select>
@@ -1452,10 +1703,11 @@ export default function DpDailyReportGeneratorPage() {
               {draftBlocks.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2 shadow-sm">
                   <p className="text-sm font-bold text-slate-700">
-                    No active {streamType} manifests mapped to {selectedDp?.name || 'this DP'}
+                    No active manifests found for{' '}
+                    {isAllDpsMode ? 'any Distribution Point' : selectedDp?.name || 'this DP'}
                   </p>
                   <p className="text-xs text-slate-500">
-                    Assign manifests to this DP in{' '}
+                    Assign manifests to DPs in{' '}
                     <Link
                       href="/automation/dp-manifests"
                       className="text-indigo-600 font-bold underline"
@@ -1466,209 +1718,274 @@ export default function DpDailyReportGeneratorPage() {
                   </p>
                 </div>
               ) : (
-                draftBlocks.map((block) => (
-                  <div
-                    key={block.manifest_id}
-                    className={`bg-white rounded-xl border overflow-hidden shadow-sm ${
-                      block.fetch_status === 'matched' ? 'border-emerald-300' : 'border-slate-200'
-                    }`}
-                  >
-                    {/* Manifest Header */}
-                    <div
-                      className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
-                        block.fetch_status === 'matched'
-                          ? 'bg-emerald-50/50 border-emerald-200'
-                          : 'bg-slate-50 border-slate-200'
-                      }`}
-                    >
-                      <div className="space-y-1 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
-                              block.entry_mode === 'auto'
-                                ? 'bg-indigo-600 text-white'
-                                : block.entry_mode === 'hybrid'
-                                ? 'bg-amber-500 text-white'
-                                : 'bg-slate-700 text-white'
+                blocksByDp.map((dpGroup) => (
+                  <div key={dpGroup.dpId} className="space-y-3">
+                    {/* DP Section Header (Always shown in All-DPs mode, or cleanly shown as summary bar) */}
+                    {isAllDpsMode && (
+                      <div className="bg-slate-900 text-white rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-extrabold">{dpGroup.dpName}</span>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/30 text-indigo-100 border border-indigo-400/40">
+                            {dpGroup.lpgCount} LPG
+                          </span>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/30 text-emerald-100 border border-emerald-400/40">
+                            {dpGroup.nfiCount} NFI
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[10px]">
+                          {dpGroup.lpgSaved && (
+                            <span className="px-2 py-0.5 rounded bg-amber-400/20 text-amber-200 font-bold">
+                              LPG Saved
+                            </span>
+                          )}
+                          {dpGroup.nfiSaved && (
+                            <span className="px-2 py-0.5 rounded bg-amber-400/20 text-amber-200 font-bold">
+                              NFI Saved
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {dpGroup.blocks.map((block) => {
+                      const isLpg = block.stream_type === 'LPG';
+                      return (
+                        <div
+                          key={block.manifest_id}
+                          className={`bg-white rounded-xl border overflow-hidden shadow-sm border-l-4 ${
+                            isLpg ? 'border-l-indigo-600' : 'border-l-emerald-600'
+                          } ${
+                            block.fetch_status === 'matched'
+                              ? 'border-emerald-300'
+                              : 'border-slate-200'
+                          }`}
+                        >
+                          {/* Manifest Header */}
+                          <div
+                            className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
+                              block.fetch_status === 'matched'
+                                ? 'bg-emerald-50/40 border-emerald-200'
+                                : 'bg-slate-50 border-slate-200'
                             }`}
                           >
-                            {block.entry_mode}
-                          </span>
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
-                            {block.report_category.replace('_', ' ')}
-                          </span>
-                          {block.manifest_type && (
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
-                              {block.manifest_type}
-                            </span>
-                          )}
-                          {block.fetch_status === 'matched' && (
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                              ✓ Auto-Matched ({formatDhakaTime(block.last_fetched_at)})
-                            </span>
-                          )}
-                          {block.fetch_status === 'no_rows' && (
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
-                              0 rows on portal for {reportDate}
-                            </span>
-                          )}
-                        </div>
-                        <h3 className="text-sm font-bold text-slate-900 [overflow-wrap:anywhere]">
-                          {block.title}
-                        </h3>
-                        {block.source_daily_report_name && (
-                          <p className="text-[11px] text-slate-500">
-                            Source Report: <strong>{block.source_daily_report_name}</strong>
-                            {block.raw_preview && (
-                              <span className="ml-2 text-indigo-700 font-mono">
-                                [{block.raw_preview}]
-                              </span>
-                            )}
-                          </p>
-                        )}
-                      </div>
+                            <div className="space-y-1 min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {/* Prominent LPG / NFI Stream Badge */}
+                                <span
+                                  className={`text-[10px] font-extrabold uppercase px-2.5 py-0.5 rounded-full text-white ${
+                                    isLpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                  }`}
+                                >
+                                  {block.stream_type}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
+                                    block.entry_mode === 'auto'
+                                      ? 'bg-slate-800 text-white'
+                                      : block.entry_mode === 'hybrid'
+                                      ? 'bg-amber-500 text-white'
+                                      : 'bg-slate-600 text-white'
+                                  }`}
+                                >
+                                  {block.entry_mode}
+                                </span>
+                                {block.manifest_type && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
+                                    {block.manifest_type}
+                                  </span>
+                                )}
+                                {block.fetch_status === 'matched' && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                    ✓ Auto-Matched ({formatDhakaTime(block.last_fetched_at)})
+                                  </span>
+                                )}
+                                {block.fetch_status === 'no_rows' && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
+                                    0 rows on portal for {reportDate}
+                                  </span>
+                                )}
+                              </div>
+                              <h3 className="text-sm font-bold text-slate-900 [overflow-wrap:anywhere]">
+                                {block.title}
+                              </h3>
+                              {block.source_daily_report_name && (
+                                <p className="text-[11px] text-slate-500">
+                                  Source Report: <strong>{block.source_daily_report_name}</strong>
+                                  {block.raw_preview && (
+                                    <span className="ml-2 text-indigo-700 font-mono">
+                                      [{block.raw_preview}]
+                                    </span>
+                                  )}
+                                </p>
+                              )}
+                            </div>
 
-                      {/* Editable Total HH */}
-                      <div className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-lg px-3 py-1.5">
-                        <label className="text-xs font-bold text-slate-600">Total HH:</label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={block.total_hh}
-                          onChange={(e) =>
-                            updateBlockTotalHh(
-                              block.manifest_id,
-                              parseInt(e.target.value || '0', 10) || 0
-                            )
-                          }
-                          className="w-20 text-right font-extrabold text-sm text-indigo-700 focus:outline-none"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Product Lines Table */}
-                    <div className="p-3.5 space-y-2">
-                      {block.products.length === 0 ? (
-                        <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
-                          <span>
-                            No warehouse products mapped to this manifest yet. Add one manually below or configure default products in Master Manifests.
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => addManualProductLine(block.manifest_id)}
-                            className="text-xs font-bold px-2.5 py-1 rounded bg-slate-900 text-white"
-                          >
-                            + Add Product Line
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="overflow-x-auto">
-                            <table className="w-full text-xs text-left border-collapse">
-                              <thead>
-                                <tr className="border-b border-slate-200 text-[11px] text-slate-500 uppercase">
-                                  <th className="py-1.5 pr-2">Warehouse Product</th>
-                                  <th className="py-1.5 px-2">Rule / Source</th>
-                                  <th className="py-1.5 px-2 text-right">Avail. Stock</th>
-                                  <th className="py-1.5 px-2 text-right w-32">Distributed Qty</th>
-                                  <th className="py-1.5 pl-2 w-10"></th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-100">
-                                {block.products.map((pl) => {
-                                  const avail =
-                                    (stockByProductId.get(pl.product_id) ?? 0) +
-                                    (prevSavedQtyByProduct.get(pl.product_id) || 0);
-                                  const isOver = Boolean(activeWarehouseId) && pl.quantity > avail;
-
-                                  return (
-                                    <tr key={pl.key} className="hover:bg-slate-50/70">
-                                      <td className="py-2 pr-2 min-w-[210px]">
-                                        <select
-                                          value={pl.product_id}
-                                          onChange={(e) =>
-                                            updateProductLine(block.manifest_id, pl.key, {
-                                              product_id: e.target.value,
-                                            })
-                                          }
-                                          className="w-full px-2 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold"
-                                        >
-                                          <option value="">-- Select Product --</option>
-                                          {products.map((p) => (
-                                            <option key={p.id} value={p.id}>
-                                              {p.name} {p.code ? `[${p.code}]` : ''}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      </td>
-                                      <td className="py-2 px-2 text-[11px] text-slate-500">
-                                        {pl.source_note}
-                                      </td>
-                                      <td className="py-2 px-2 text-right font-mono">
-                                        {activeWarehouseId && pl.product_id ? (
-                                          <span
-                                            className={`font-bold ${
-                                              isOver ? 'text-rose-600' : 'text-slate-700'
-                                            }`}
-                                          >
-                                            {avail}
-                                          </span>
-                                        ) : (
-                                          <span className="text-slate-400">-</span>
-                                        )}
-                                      </td>
-                                      <td className="py-2 px-2 text-right">
-                                        <input
-                                          type="number"
-                                          min={0}
-                                          value={pl.quantity}
-                                          onChange={(e) =>
-                                            updateProductLine(block.manifest_id, pl.key, {
-                                              quantity: Math.max(
-                                                0,
-                                                parseInt(e.target.value || '0', 10) || 0
-                                              ),
-                                              source_note: 'Manually edited',
-                                            })
-                                          }
-                                          className={`w-28 px-2.5 py-1.5 text-right font-bold rounded-lg border ${
-                                            isOver
-                                              ? 'border-rose-400 bg-rose-50 text-rose-800'
-                                              : 'border-slate-300 bg-white text-slate-900'
-                                          }`}
-                                        />
-                                      </td>
-                                      <td className="py-2 pl-2 text-right">
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            removeProductLine(block.manifest_id, pl.key)
-                                          }
-                                          className="text-xs px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-bold"
-                                          title="Remove product line"
-                                        >
-                                          ✕
-                                        </button>
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
-                          </div>
-
-                          <div className="pt-1 flex justify-end">
-                            <button
-                              type="button"
-                              onClick={() => addManualProductLine(block.manifest_id)}
-                              className="text-[11px] font-bold text-indigo-600 hover:underline"
+                            {/* Optional Independent Total HH (Blank by default, never changes Qty/Item HH) */}
+                            <div
+                              className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-lg px-3 py-1.5"
+                              title="Optional manifest-level Total HH (for CRI / unique HH tracking). Does not change product quantities."
                             >
-                              + Add Manual Product Row
-                            </button>
+                              <label className="text-xs font-bold text-slate-600">
+                                Total HH:
+                              </label>
+                              <input
+                                type="number"
+                                inputMode="numeric"
+                                min={0}
+                                value={block.total_hh}
+                                placeholder="Optional"
+                                onWheel={(e) => e.currentTarget.blur()}
+                                onKeyDown={preventArrowKeyStep}
+                                onChange={(e) =>
+                                  updateBlockTotalHh(block.manifest_id, e.target.value)
+                                }
+                                className={`w-20 text-right font-extrabold text-sm text-indigo-700 placeholder:text-slate-300 placeholder:font-normal focus:outline-none ${NO_SPINNER_CLS}`}
+                              />
+                            </div>
                           </div>
-                        </>
-                      )}
-                    </div>
+
+                          {/* Product Lines Table (No Rule/Source column, No Delete icon) */}
+                          <div className="p-3.5 space-y-2">
+                            {block.products.length === 0 ? (
+                              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                                <span>
+                                  No warehouse products mapped to this manifest yet. Add one manually below or configure default products in Master Manifests.
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => addManualProductLine(block.manifest_id)}
+                                  className="text-xs font-bold px-2.5 py-1 rounded bg-slate-900 text-white"
+                                >
+                                  + Add Product Line
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-xs text-left border-collapse">
+                                    <thead>
+                                      <tr className="border-b border-slate-200 text-[11px] text-slate-500 uppercase">
+                                        <th className="py-1.5 pr-2">Warehouse Product</th>
+                                        <th className="py-1.5 px-2 text-right w-28">
+                                          Avail. Stock
+                                        </th>
+                                        <th className="py-1.5 px-2 text-right w-32">
+                                          Distributed Qty
+                                        </th>
+                                        <th className="py-1.5 pl-2 text-right w-32">Item HH</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {block.products.map((pl) => {
+                                        const { whId, available } = getAvailableStockFor(
+                                          block.distribution_point_id,
+                                          block.stream_type,
+                                          pl.product_id
+                                        );
+                                        const isOver = Boolean(whId) && pl.quantity > available;
+
+                                        return (
+                                          <tr key={pl.key} className="hover:bg-slate-50/70">
+                                            <td className="py-2 pr-2 min-w-[220px]">
+                                              <select
+                                                value={pl.product_id}
+                                                onChange={(e) =>
+                                                  updateProductLine(block.manifest_id, pl.key, {
+                                                    product_id: e.target.value,
+                                                  })
+                                                }
+                                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold"
+                                              >
+                                                <option value="">-- Select Product --</option>
+                                                {products.map((p) => (
+                                                  <option key={p.id} value={p.id}>
+                                                    {p.name} {p.code ? `[${p.code}]` : ''}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                            </td>
+                                            <td className="py-2 px-2 text-right font-mono">
+                                              {whId && pl.product_id ? (
+                                                <span
+                                                  className={`font-bold ${
+                                                    isOver ? 'text-rose-600' : 'text-slate-700'
+                                                  }`}
+                                                >
+                                                  {available}
+                                                </span>
+                                              ) : (
+                                                <span className="text-slate-400">-</span>
+                                              )}
+                                            </td>
+                                            <td className="py-2 px-2 text-right">
+                                              <input
+                                                type="number"
+                                                inputMode="numeric"
+                                                min={0}
+                                                value={pl.quantity === 0 ? '' : pl.quantity}
+                                                placeholder="0"
+                                                onWheel={(e) => e.currentTarget.blur()}
+                                                onKeyDown={preventArrowKeyStep}
+                                                onChange={(e) =>
+                                                  handleProductQtyChange(
+                                                    block.manifest_id,
+                                                    pl,
+                                                    e.target.value
+                                                  )
+                                                }
+                                                className={`w-28 px-2.5 py-1.5 text-right font-bold rounded-lg border ${NO_SPINNER_CLS} ${
+                                                  isOver
+                                                    ? 'border-rose-400 bg-rose-50 text-rose-800'
+                                                    : 'border-slate-300 bg-white text-slate-900'
+                                                }`}
+                                              />
+                                            </td>
+                                            <td className="py-2 pl-2 text-right">
+                                              <input
+                                                type="number"
+                                                inputMode="numeric"
+                                                min={0}
+                                                value={pl.item_hh === 0 ? '' : pl.item_hh}
+                                                placeholder="0"
+                                                onWheel={(e) => e.currentTarget.blur()}
+                                                onKeyDown={preventArrowKeyStep}
+                                                onChange={(e) =>
+                                                  handleProductHhChange(
+                                                    block.manifest_id,
+                                                    pl,
+                                                    e.target.value
+                                                  )
+                                                }
+                                                title="Individual product HH (saved to existing total_hh column for Daily Report)"
+                                                className={`w-28 px-2.5 py-1.5 text-right font-bold rounded-lg border ${NO_SPINNER_CLS} ${
+                                                  pl.hh_manually_edited
+                                                    ? 'border-indigo-400 bg-indigo-50/70 text-indigo-900'
+                                                    : 'border-slate-300 bg-white text-indigo-700'
+                                                }`}
+                                              />
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+
+                                <div className="pt-1 flex justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={() => addManualProductLine(block.manifest_id)}
+                                    className="text-[11px] font-bold text-indigo-600 hover:underline"
+                                  >
+                                    + Add Manual Product Row
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 ))
               )}
@@ -1694,7 +2011,8 @@ export default function DpDailyReportGeneratorPage() {
                 <div className="p-4 bg-slate-900 text-white space-y-1">
                   <h2 className="text-sm font-bold">Stock Check &amp; Final Report Summary</h2>
                   <p className="text-[11px] text-slate-300">
-                    {selectedDp?.name || 'DP'} • {streamType} • {reportDate}
+                    {isAllDpsMode ? 'All Distribution Points' : selectedDp?.name || 'DP'} •{' '}
+                    {streamFilter === 'ALL' ? 'LPG & NFI' : streamFilter} • {reportDate}
                   </p>
                 </div>
 
@@ -1702,10 +2020,10 @@ export default function DpDailyReportGeneratorPage() {
                   <div className="grid grid-cols-2 gap-2.5 text-center">
                     <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-100">
                       <span className="text-[10px] font-bold text-indigo-700 uppercase block">
-                        Total HH
+                        Total Items HH
                       </span>
                       <span className="text-xl font-extrabold text-indigo-950">
-                        {totalDraftHh}
+                        {totalItemHh}
                       </span>
                     </div>
                     <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-100">
@@ -1738,37 +2056,53 @@ export default function DpDailyReportGeneratorPage() {
                         No non-zero product quantities in draft yet.
                       </p>
                     ) : (
-                      <div className="border border-slate-200 rounded-lg overflow-hidden">
+                      <div className="border border-slate-200 rounded-lg overflow-hidden max-h-64 overflow-y-auto">
                         <table className="w-full text-[11px] text-left border-collapse">
-                          <thead className="bg-slate-100 text-slate-600">
+                          <thead className="bg-slate-100 text-slate-600 sticky top-0">
                             <tr>
                               <th className="px-2.5 py-1.5">Product</th>
+                              <th className="px-2 py-1.5 text-right">HH</th>
                               <th className="px-2 py-1.5 text-right">Qty</th>
                               <th className="px-2 py-1.5 text-right">Stock</th>
-                              <th className="px-2 py-1.5 text-right">Rem.</th>
+                              <th className="px-2.5 py-1.5 text-right">Rem.</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
                             {productSummaryList.map((ps) => (
                               <tr
-                                key={ps.product_id}
+                                key={ps.key}
                                 className={ps.is_shortage ? 'bg-rose-50 text-rose-900' : ''}
                               >
                                 <td className="px-2.5 py-1.5 font-semibold break-words">
+                                  <span
+                                    className={`inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded mr-1 text-white ${
+                                      ps.stream === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
+                                    }`}
+                                  >
+                                    {ps.stream}
+                                  </span>
                                   {ps.product_name}
+                                  {isAllDpsMode && (
+                                    <span className="block text-[9px] text-slate-400 font-normal">
+                                      {ps.dp_name}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="px-2 py-1.5 text-right font-bold text-indigo-700">
+                                  {ps.draft_hh}
                                 </td>
                                 <td className="px-2 py-1.5 text-right font-bold">
                                   {ps.draft_qty}
                                 </td>
                                 <td className="px-2 py-1.5 text-right font-mono">
-                                  {activeWarehouseId ? ps.effective_available : '-'}
+                                  {ps.warehouse_id ? ps.effective_available : '-'}
                                 </td>
                                 <td
                                   className={`px-2.5 py-1.5 text-right font-mono font-bold ${
                                     ps.is_shortage ? 'text-rose-700' : 'text-emerald-700'
                                   }`}
                                 >
-                                  {activeWarehouseId ? ps.remaining_after : '-'}
+                                  {ps.warehouse_id ? ps.remaining_after : '-'}
                                 </td>
                               </tr>
                             ))}
@@ -1782,10 +2116,12 @@ export default function DpDailyReportGeneratorPage() {
                     <button
                       type="button"
                       onClick={() => setSaveModalOpen(true)}
-                      disabled={flatItemsToSave.length === 0 || !selectedDpId}
+                      disabled={saveGroups.length === 0}
                       className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-40 shadow-sm"
                     >
-                      {editingDistId
+                      {saveGroups.length > 1
+                        ? `Review & Save ${saveGroups.length} Reports (${totalLinesToSave} Lines)`
+                        : saveGroups[0]?.distribution_id
                         ? 'Review & Update Saved Report'
                         : 'Review & Save Distribution Report'}
                     </button>
@@ -1793,7 +2129,7 @@ export default function DpDailyReportGeneratorPage() {
                     <button
                       type="button"
                       onClick={handleCopyWhatsAppSummary}
-                      disabled={flatItemsToSave.length === 0}
+                      disabled={saveGroups.length === 0}
                       className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40"
                     >
                       Copy WhatsApp EOD Summary
@@ -1828,19 +2164,18 @@ export default function DpDailyReportGeneratorPage() {
                         (it) => it.distribution_id === dist.id
                       );
                       const sumQty = dItems.reduce((a, b) => a + (b.quantity || 0), 0);
-                      const isCurrent = editingDistId === dist.id;
+                      const isLpg = dist.distribution_type.toUpperCase() !== 'NFI';
 
                       return (
-                        <div
-                          key={dist.id}
-                          className={`p-3 space-y-1.5 text-xs ${
-                            isCurrent ? 'bg-indigo-50/60' : 'hover:bg-slate-50'
-                          }`}
-                        >
+                        <div key={dist.id} className="p-3 space-y-1.5 text-xs hover:bg-slate-50">
                           <div className="flex items-start justify-between gap-2">
                             <div>
                               <div className="flex items-center gap-1.5">
-                                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded bg-slate-800 text-white">
+                                <span
+                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded text-white ${
+                                    isLpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                  }`}
+                                >
                                   {dist.distribution_type}
                                 </span>
                                 <span className="font-bold text-slate-900">
@@ -1860,13 +2195,11 @@ export default function DpDailyReportGeneratorPage() {
                                 type="button"
                                 onClick={() => {
                                   setSelectedDpId(dist.distribution_point_id);
-                                  const st =
-                                    dist.distribution_type.toUpperCase() === 'NFI' ? 'NFI' : 'LPG';
-                                  setStreamType(st);
+                                  setStreamFilter('ALL');
                                   setDraftInitializedKey('');
                                   showNotice(
                                     'ok',
-                                    `Loaded ${dpNameById(dist.distribution_point_id)} (${st}) into editor.`
+                                    `Loaded ${dpNameById(dist.distribution_point_id)} into editor.`
                                   );
                                 }}
                                 className="text-[11px] font-semibold px-2 py-1 rounded bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
@@ -1912,12 +2245,12 @@ export default function DpDailyReportGeneratorPage() {
             >
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  {editingDistId
-                    ? 'Confirm Update to Daily Distribution Report'
-                    : 'Confirm Save Daily Distribution Report'}
+                  Confirm Save Daily Distribution Report ({saveGroups.length} Batch
+                  {saveGroups.length > 1 ? 'es' : ''})
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  {selectedDp?.name} • {streamType} • {reportDate} (GMT+6)
+                  {isAllDpsMode ? 'All Distribution Points' : selectedDp?.name} • {reportDate}{' '}
+                  (GMT+6)
                 </p>
               </div>
               <button
@@ -1938,9 +2271,9 @@ export default function DpDailyReportGeneratorPage() {
                   </p>
                   <ul className="list-disc pl-5 space-y-0.5 font-semibold">
                     {stockShortages.map((s) => (
-                      <li key={s.product_id}>
-                        {s.product_name}: Draft {s.draft_qty} vs Available {s.effective_available}{' '}
-                        (Short by {Math.abs(s.remaining_after)})
+                      <li key={s.key}>
+                        [{s.stream}] {s.product_name} ({s.dp_name}): Draft {s.draft_qty} vs
+                        Available {s.effective_available} (Short by {Math.abs(s.remaining_after)})
                       </li>
                     ))}
                   </ul>
@@ -1953,16 +2286,40 @@ export default function DpDailyReportGeneratorPage() {
                   <strong className="text-slate-900">{operatorName || 'Operator'}</strong>
                 </div>
                 <div>
-                  <span className="text-slate-500">Total Lines:</span>{' '}
-                  <strong className="text-slate-900">{flatItemsToSave.length}</strong>
+                  <span className="text-slate-500">Reports to Save:</span>{' '}
+                  <strong className="text-slate-900">
+                    {saveGroups.length} ({totalLinesToSave} lines)
+                  </strong>
                 </div>
                 <div>
-                  <span className="text-slate-500">Total HH:</span>{' '}
-                  <strong className="text-indigo-700">{totalDraftHh}</strong>
+                  <span className="text-slate-500">Total Items HH:</span>{' '}
+                  <strong className="text-indigo-700">{totalItemHh}</strong>
                 </div>
                 <div>
                   <span className="text-slate-500">Total Units:</span>{' '}
                   <strong className="text-emerald-700">{totalDraftQty}</strong>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="font-bold text-slate-700">Reports included in this Save:</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {saveGroups.map((g) => (
+                    <span
+                      key={`${g.distribution_point_id}_${g.distribution_type}`}
+                      className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-slate-800"
+                    >
+                      <span
+                        className={`mr-1.5 px-1.5 py-0.5 rounded text-[9px] text-white ${
+                          g.distribution_type === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
+                        }`}
+                      >
+                        {g.distribution_type}
+                      </span>
+                      {g.dp_name} ({g.items.length} line{g.items.length > 1 ? 's' : ''})
+                      {g.distribution_id ? ' • Update' : ' • New'}
+                    </span>
+                  ))}
                 </div>
               </div>
 
@@ -1971,13 +2328,29 @@ export default function DpDailyReportGeneratorPage() {
                   <thead className="bg-slate-100 text-slate-600">
                     <tr>
                       <th className="px-3 py-2">Product</th>
+                      <th className="px-3 py-2 text-right">Item HH</th>
                       <th className="px-3 py-2 text-right">Distributed Qty</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {productSummaryList.map((ps) => (
-                      <tr key={ps.product_id}>
-                        <td className="px-3 py-1.5 font-semibold">{ps.product_name}</td>
+                      <tr key={ps.key}>
+                        <td className="px-3 py-1.5 font-semibold">
+                          <span
+                            className={`inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded mr-1 text-white ${
+                              ps.stream === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
+                            }`}
+                          >
+                            {ps.stream}
+                          </span>
+                          {ps.product_name}
+                          {isAllDpsMode && (
+                            <span className="text-[10px] text-slate-400 ml-1">({ps.dp_name})</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-bold text-indigo-700">
+                          {ps.draft_hh}
+                        </td>
                         <td className="px-3 py-1.5 text-right font-bold">{ps.draft_qty}</td>
                       </tr>
                     ))}
@@ -1985,7 +2358,7 @@ export default function DpDailyReportGeneratorPage() {
                 </table>
               </div>
 
-              {activeWarehouseId && (
+              {anyGroupHasWarehouse && (
                 <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50/70 border border-amber-200 cursor-pointer">
                   <input
                     type="checkbox"
@@ -2028,7 +2401,7 @@ export default function DpDailyReportGeneratorPage() {
                   ? 'Saving...'
                   : stockShortages.length > 0
                   ? 'Save Anyway (Acknowledge Shortage)'
-                  : 'Confirm & Save Report'}
+                  : `Confirm & Save (${saveGroups.length})`}
               </button>
             </div>
           </div>
@@ -2054,8 +2427,8 @@ export default function DpDailyReportGeneratorPage() {
                   Delete Saved Distribution Report
                 </h3>
                 <p className="text-xs text-rose-800 mt-0.5">
-                  {dpNameById(deleteDistTarget.distribution_point_id)} ({deleteDistTarget.distribution_type}) •{' '}
-                  {deleteDistTarget.distribution_date}
+                  {dpNameById(deleteDistTarget.distribution_point_id)} (
+                  {deleteDistTarget.distribution_type}) • {deleteDistTarget.distribution_date}
                 </p>
               </div>
               <button

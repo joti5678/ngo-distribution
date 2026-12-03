@@ -14,8 +14,12 @@ function normalizeWorkers(rows: any[]) {
   return (rows || []).map((w) => {
     const hbTime = w.last_heartbeat ? new Date(w.last_heartbeat).getTime() : 0;
     const isFresh = hbTime > 0 && Math.abs(now - hbTime) < 90000;
-    const effectiveStatus: 'online' | 'busy' | 'offline' =
-      isFresh && w.status !== 'offline' ? (w.status === 'busy' ? 'busy' : 'online') : 'offline';
+    let effectiveStatus: 'online' | 'busy' | 'paused' | 'offline' = 'offline';
+    if (isFresh && w.status !== 'offline') {
+      if (w.status === 'busy') effectiveStatus = 'busy';
+      else if (w.status === 'paused' || w.is_paused) effectiveStatus = 'paused';
+      else effectiveStatus = 'online';
+    }
 
     return {
       worker_id: w.worker_id,
@@ -39,6 +43,15 @@ export async function GET(req: NextRequest) {
   try {
     const supabase = getGdtAdminSupabase();
     const jobId = req.nextUrl.searchParams.get('jobId');
+    const jobIdsParam = req.nextUrl.searchParams.get('jobIds') || '';
+    const jobIds = Array.from(
+      new Set(
+        [
+          ...(jobId ? [jobId] : []),
+          ...jobIdsParam.split(',').map((s) => s.trim()),
+        ].filter(Boolean)
+      )
+    );
     const todayDhaka = getTodayDhakaIso();
 
     const [
@@ -56,7 +69,9 @@ export async function GET(req: NextRequest) {
     ] = await Promise.all([
       supabase
         .from('gdt_sites')
-        .select('id, site_name, site_code, sort_order, last_catalog_synced_at')
+        .select(
+          'id, site_name, site_code, sort_order, last_catalog_synced_at, status_source_report_name'
+        )
         .eq('is_active', true)
         .order('sort_order', { ascending: true }),
       supabase
@@ -87,7 +102,7 @@ export async function GET(req: NextRequest) {
       supabase
         .from('manifests')
         .select(
-          'id, title, portal_site_id, portal_manifest_name, camp_id, distribution_point_id, manifest_type, valid_from, valid_to, is_active, status_override, review_status, target_total, delivered_count, pending_count, litigation_count, last_status_synced_at'
+          'id, title, portal_site_id, portal_manifest_name, camp_id, distribution_point_id, manifest_type, valid_from, valid_to, is_active, status_override, review_status, target_total, delivered_count, pending_count, litigation_count, verified_count, last_status_synced_at'
         ),
       supabase
         .from('gdt_query_presets')
@@ -97,8 +112,9 @@ export async function GET(req: NextRequest) {
       supabase
         .from('gdt_live_results')
         .select('*')
+        .order('updated_at', { ascending: false, nullsFirst: false })
         .order('created_at', { ascending: false })
-        .limit(100),
+        .limit(120),
       supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true }),
       supabase.from('gdt_worker_status').select('*').eq('id', 1).maybeSingle(),
       supabase
@@ -166,6 +182,7 @@ export async function GET(req: NextRequest) {
           delivered_count: 0,
           pending_count: 0,
           litigation_count: 0,
+          verified_count: 0,
         };
       }
 
@@ -184,19 +201,41 @@ export async function GET(req: NextRequest) {
         delivered_count: matchedMaster.delivered_count || 0,
         pending_count: matchedMaster.pending_count || 0,
         litigation_count: matchedMaster.litigation_count || 0,
+        verified_count: matchedMaster.verified_count || 0,
       };
     });
 
-    let job = null;
-    if (jobId) {
-      const { data: jobData } = await supabase
+    // Enrich live results with DP info and master manifest metadata
+    const enrichedResults = (results || []).map((res: any) => {
+      const cleanName = (res.manifest_name || '').trim().toLowerCase();
+      const matchedMaster =
+        (res.site_id ? masterBySiteAndName.get(`${res.site_id}::${cleanName}`) : null) ||
+        masterByNameFallback.get(cleanName) ||
+        null;
+      const resolvedCampId = res.camp_id || matchedMaster?.camp_id || null;
+      const resolvedDpId =
+        matchedMaster?.distribution_point_id ||
+        (resolvedCampId ? campDpMap.get(resolvedCampId) || null : null);
+
+      return {
+        ...res,
+        camp_id: resolvedCampId,
+        distribution_point_id: resolvedDpId,
+        manifest_type: matchedMaster?.manifest_type || null,
+        valid_from: res.beneficiary_status?.begin_date || matchedMaster?.valid_from || null,
+        valid_to: res.beneficiary_status?.end_date || matchedMaster?.valid_to || null,
+      };
+    });
+
+    let jobs: any[] = [];
+    if (jobIds.length > 0) {
+      const { data: jobsData } = await supabase
         .from('gdt_jobs')
         .select(
-          'id, job_type, status, target_worker_id, claimed_by_worker, logs, error_message, updated_at'
+          'id, site_id, job_type, status, target_worker_id, claimed_by_worker, logs, error_message, updated_at'
         )
-        .eq('id', jobId)
-        .maybeSingle();
-      job = jobData;
+        .in('id', jobIds);
+      jobs = jobsData || [];
     }
 
     const workers = normalizeWorkers(workerRows || []);
@@ -224,7 +263,7 @@ export async function GET(req: NextRequest) {
         manifests: enrichedManifests,
         master_manifests: masterManifests || [],
         presets: presets || [],
-        results: results || [],
+        results: enrichedResults,
         workers,
         default_target_worker: sysSettings?.default_target_worker || 'AUTO',
         worker: {
@@ -234,7 +273,8 @@ export async function GET(req: NextRequest) {
           last_heartbeat: legacyWorker?.last_heartbeat || workers[0]?.last_heartbeat || null,
           worker_name: legacyWorker?.worker_name || workers[0]?.worker_name || 'Office-Laptop',
         },
-        job,
+        job: jobs[0] || null,
+        jobs,
       },
       { headers: { 'Cache-Control': 'no-store, max-age=0' } }
     );
@@ -280,34 +320,72 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 1. Trigger multi-report live fetch (with Multi-PC target_worker_id)
+    // 1. Trigger Single-Site OR Multi-Site Live Fetch (Always LPG first, then NFI second!)
     if (action === 'fetch_reports') {
       const {
         site_id,
+        site_batches,
         items,
         begin_date,
         end_date,
         download_pdf,
+        download_excel,
+        include_status_hint,
         show_browser,
         record_video,
         target_worker_id,
       } = payload || {};
 
-      if (!site_id || !Array.isArray(items) || items.length === 0) {
+      // Normalize into site_batches array
+      const batches: { site_id: string; items: any[] }[] =
+        Array.isArray(site_batches) && site_batches.length > 0
+          ? site_batches
+          : site_id && Array.isArray(items) && items.length > 0
+          ? [{ site_id, items }]
+          : [];
+
+      if (batches.length === 0) {
         return NextResponse.json(
           { error: 'Please select at least one report or manifest to fetch.' },
           { status: 400 }
         );
       }
 
+      const { data: siteRows } = await supabase
+        .from('gdt_sites')
+        .select('id, site_name, site_code, status_source_report_name');
+
+      const siteMetaMap = new Map<
+        string,
+        { label: string; statusReport: string | null }
+      >();
+      for (const s of siteRows || []) {
+        siteMetaMap.set(s.id, {
+          label: `${s.site_name || ''} ${s.site_code || ''}`.toLowerCase(),
+          statusReport: s.status_source_report_name || null,
+        });
+      }
+
+      const getSitePriority = (sId: string): number => {
+        const lbl = siteMetaMap.get(sId)?.label || '';
+        if (lbl.includes('lpg')) return 0; // LPG first
+        if (lbl.includes('nfi')) return 1; // NFI second
+        return 2;
+      };
+
+      const sortedBatches = [...batches].sort(
+        (a, b) => getSitePriority(a.site_id) - getSitePriority(b.site_id)
+      );
+
       const nowIso = new Date().toISOString();
       const cleanTargetWorker = sanitizeTargetWorkerId(target_worker_id);
 
+      const allItems = sortedBatches.flatMap((b) => b.items || []);
       const uniqueReportIds = Array.from(
-        new Set(items.map((i: any) => i.report_id).filter(Boolean))
+        new Set(allItems.map((i: any) => i.report_id).filter(Boolean))
       ) as string[];
       const uniqueManifestIds = Array.from(
-        new Set(items.map((i: any) => i.manifest_id).filter(Boolean))
+        new Set(allItems.map((i: any) => i.manifest_id).filter(Boolean))
       ) as string[];
 
       if (uniqueReportIds.length > 0) {
@@ -340,28 +418,82 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const { data: createdJob, error } = await supabase
-        .from('gdt_jobs')
-        .insert({
-          site_id,
-          job_type: 'fetch_reports',
-          status: 'pending',
-          target_worker_id: cleanTargetWorker,
-          payload: {
-            items,
-            begin_date,
-            end_date: end_date || begin_date,
-            download_pdf: Boolean(download_pdf),
-            show_browser: show_browser ?? true,
-            record_video: Boolean(record_video),
-          },
-          logs: [],
-        })
-        .select('id, status, target_worker_id')
-        .single();
+      const baseMs = Date.now();
+      const createdJobs: any[] = [];
 
-      if (error) throw error;
-      return NextResponse.json({ ok: true, job: createdJob });
+      for (let i = 0; i < sortedBatches.length; i++) {
+        const b = sortedBatches[i];
+        if (!b.site_id || !Array.isArray(b.items) || b.items.length === 0) continue;
+
+        const orderedTs = new Date(baseMs + i * 1000).toISOString();
+        const statusReportForSite = siteMetaMap.get(b.site_id)?.statusReport || null;
+
+        const { data: createdJob, error } = await supabase
+          .from('gdt_jobs')
+          .insert({
+            site_id: b.site_id,
+            job_type: 'fetch_reports',
+            status: 'pending',
+            target_worker_id: cleanTargetWorker,
+            created_at: orderedTs,
+            updated_at: orderedTs,
+            payload: {
+              items: b.items,
+              begin_date,
+              end_date: end_date || begin_date,
+              download_pdf: Boolean(download_pdf),
+              download_excel: Boolean(download_excel),
+              include_status_hint: include_status_hint ?? true,
+              status_source_report_name: statusReportForSite,
+              show_browser: show_browser ?? true,
+              record_video: Boolean(record_video),
+            },
+            logs: [],
+          })
+          .select('id, site_id, status, target_worker_id')
+          .single();
+
+        if (error) throw error;
+        if (createdJob) createdJobs.push(createdJob);
+      }
+
+      if (createdJobs.length === 0) {
+        return NextResponse.json(
+          { error: 'No valid fetch items could be queued.' },
+          { status: 400 }
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        job: createdJobs[0],
+        jobs: createdJobs,
+        job_ids: createdJobs.map((j) => j.id),
+      });
+    }
+
+    // 1B. Save Dynamic Status Source Report Settings per Portal (e.g. LPG -> Details Beneficiary Report 2025, NFI -> Details Beneficiary Reports)
+    if (action === 'save_status_source_settings') {
+      const updates: { site_id: string; status_source_report_name: string | null }[] =
+        Array.isArray(payload?.updates) ? payload.updates : [];
+
+      for (const u of updates) {
+        if (!u.site_id) continue;
+        const cleanVal = String(u.status_source_report_name || '').trim() || null;
+        const { error } = await supabase
+          .from('gdt_sites')
+          .update({
+            status_source_report_name: cleanVal,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', u.site_id);
+        if (error) throw error;
+      }
+
+      return NextResponse.json({
+        ok: true,
+        message: 'Status source report settings saved for each server.',
+      });
     }
 
     // 2. Global Hide / Show for a Report
@@ -384,13 +516,11 @@ export async function POST(req: NextRequest) {
     // 3. Unhide all reports for a portal globally
     if (action === 'unhide_all_reports') {
       const { site_id } = payload || {};
-      if (!site_id) {
-        return NextResponse.json({ error: 'Portal ID is required.' }, { status: 400 });
+      let q = supabase.from('gdt_report_catalog').update({ is_hidden: false });
+      if (site_id && site_id !== 'ALL') {
+        q = q.eq('site_id', site_id);
       }
-      const { error } = await supabase
-        .from('gdt_report_catalog')
-        .update({ is_hidden: false })
-        .eq('site_id', site_id);
+      const { error } = await q;
       if (error) throw error;
       return NextResponse.json({ ok: true, message: 'All hidden reports restored.' });
     }

@@ -33,8 +33,12 @@ function normalizeWorkers(rows: any[]) {
   return (rows || []).map((w) => {
     const hbTime = w.last_heartbeat ? new Date(w.last_heartbeat).getTime() : 0;
     const isFresh = hbTime > 0 && Math.abs(now - hbTime) < 90000;
-    const effectiveStatus: 'online' | 'busy' | 'offline' =
-      isFresh && w.status !== 'offline' ? (w.status === 'busy' ? 'busy' : 'online') : 'offline';
+    let effectiveStatus: 'online' | 'busy' | 'paused' | 'offline' = 'offline';
+    if (isFresh && w.status !== 'offline') {
+      if (w.status === 'busy') effectiveStatus = 'busy';
+      else if (w.status === 'paused' || w.is_paused) effectiveStatus = 'paused';
+      else effectiveStatus = 'online';
+    }
 
     return {
       worker_id: w.worker_id,
@@ -69,6 +73,216 @@ function computeEffectiveActive(
   if (m.valid_to) return todayDhaka <= m.valid_to;
   if (m.valid_from) return todayDhaka >= m.valid_from;
   return Boolean(m.is_active);
+}
+
+function parseOptionalInt(val: any): number | null {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const num = parseInt(s, 10);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+async function upsertSingleDistributionGroup(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  params: {
+    distribution_id?: string | null;
+    distribution_point_id: string;
+    warehouse_id?: string | null;
+    distribution_date: string;
+    distribution_type: string;
+    remarks?: string;
+    operator_name?: string;
+    operator_email?: string;
+    adjust_inventory?: boolean;
+    items: any[];
+  }
+): Promise<{ distribution_id: string; item_count: number; updated: boolean; edit_count: number }> {
+  const {
+    distribution_id,
+    distribution_point_id,
+    warehouse_id,
+    distribution_date,
+    distribution_type,
+    remarks,
+    operator_name,
+    operator_email,
+    adjust_inventory,
+    items,
+  } = params;
+
+  const validItems = (Array.isArray(items) ? items : [])
+    .map((it: any) => ({
+      manifest_id: it.manifest_id || null,
+      product_id: it.product_id,
+      quantity: Math.max(0, parseInt(String(it.quantity || 0), 10) || 0),
+      total_hh: Math.max(0, parseInt(String(it.total_hh || 0), 10) || 0),
+      manifest_total_hh: parseOptionalInt(it.manifest_total_hh),
+    }))
+    .filter((it: any) => it.product_id && (it.quantity > 0 || it.total_hh > 0));
+
+  if (validItems.length === 0) {
+    throw new Error(
+      `No product with quantity or HH greater than 0 for ${distribution_type}.`
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const nowGmt6 = getNowDhakaDisplay();
+  const cleanName = (operator_name || 'Operator').trim();
+  const cleanEmail = (operator_email || '').trim() || null;
+
+  let existingDist: any = null;
+  if (distribution_id) {
+    const { data } = await supabase
+      .from('distributions')
+      .select('*')
+      .eq('id', distribution_id)
+      .maybeSingle();
+    existingDist = data;
+  } else {
+    const { data } = await supabase
+      .from('distributions')
+      .select('*')
+      .eq('distribution_point_id', distribution_point_id)
+      .eq('distribution_date', distribution_date)
+      .eq('distribution_type', distribution_type)
+      .maybeSingle();
+    existingDist = data;
+  }
+
+  const prevProductTotals = new Map<string, number>();
+  if (existingDist?.id) {
+    const { data: oldItems } = await supabase
+      .from('distribution_items')
+      .select('product_id, quantity')
+      .eq('distribution_id', existingDist.id);
+    for (const oi of oldItems || []) {
+      prevProductTotals.set(
+        oi.product_id,
+        (prevProductTotals.get(oi.product_id) || 0) + (oi.quantity || 0)
+      );
+    }
+  }
+
+  let savedDistId: string;
+  let editCount = 0;
+
+  if (existingDist?.id) {
+    editCount = (existingDist.edit_count || 0) + 1;
+    const { error: updErr } = await supabase
+      .from('distributions')
+      .update({
+        warehouse_id: warehouse_id || existingDist.warehouse_id || null,
+        remarks: (remarks || '').trim() || null,
+        updated_by_name: cleanName,
+        updated_by_email: cleanEmail,
+        last_edited_at_gmt6: nowGmt6,
+        edit_count: editCount,
+        updated_at: nowIso,
+      })
+      .eq('id', existingDist.id);
+    if (updErr) throw updErr;
+
+    savedDistId = existingDist.id;
+
+    const { error: delItemsErr } = await supabase
+      .from('distribution_items')
+      .delete()
+      .eq('distribution_id', savedDistId);
+    if (delItemsErr) throw delItemsErr;
+  } else {
+    const { data: inserted, error: insErr } = await supabase
+      .from('distributions')
+      .insert({
+        distribution_point_id,
+        warehouse_id: warehouse_id || null,
+        distribution_date,
+        distribution_type,
+        remarks: (remarks || '').trim() || null,
+        created_by_name: cleanName,
+        created_by_email: cleanEmail,
+        updated_by_name: cleanName,
+        updated_by_email: cleanEmail,
+        submitted_at_gmt6: nowGmt6,
+        last_edited_at_gmt6: nowGmt6,
+        edit_count: 0,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('id')
+      .single();
+
+    if (insErr || !inserted) throw insErr || new Error('Failed to save distribution header.');
+    savedDistId = inserted.id;
+  }
+
+  const rowsToInsert = validItems.map((it: any) => ({
+    distribution_id: savedDistId,
+    manifest_id: it.manifest_id,
+    product_id: it.product_id,
+    quantity: it.quantity,
+    total_hh: it.total_hh, // Individual item HH (used by Daily Report)
+    manifest_total_hh: it.manifest_total_hh, // Optional manifest-level Total HH (null if left blank)
+  }));
+
+  const { error: insItemsErr } = await supabase
+    .from('distribution_items')
+    .insert(rowsToInsert);
+  if (insItemsErr) throw insItemsErr;
+
+  const targetWarehouseId = warehouse_id || existingDist?.warehouse_id || null;
+  if (adjust_inventory && targetWarehouseId) {
+    const newProductTotals = new Map<string, number>();
+    for (const it of validItems) {
+      newProductTotals.set(
+        it.product_id,
+        (newProductTotals.get(it.product_id) || 0) + it.quantity
+      );
+    }
+
+    const affectedProductIds = Array.from(
+      new Set([...prevProductTotals.keys(), ...newProductTotals.keys()])
+    );
+
+    for (const prodId of affectedProductIds) {
+      const oldQty = prevProductTotals.get(prodId) || 0;
+      const newQty = newProductTotals.get(prodId) || 0;
+      const delta = newQty - oldQty;
+      if (delta === 0) continue;
+
+      const { data: invRow } = await supabase
+        .from('inventory')
+        .select('id, quantity')
+        .eq('warehouse_id', targetWarehouseId)
+        .eq('product_id', prodId)
+        .maybeSingle();
+
+      if (invRow) {
+        await supabase
+          .from('inventory')
+          .update({
+            quantity: (invRow.quantity || 0) - delta,
+            last_updated: nowIso,
+          })
+          .eq('id', invRow.id);
+      } else {
+        await supabase.from('inventory').insert({
+          warehouse_id: targetWarehouseId,
+          product_id: prodId,
+          quantity: -delta,
+          last_updated: nowIso,
+        });
+      }
+    }
+  }
+
+  return {
+    distribution_id: savedDistId,
+    item_count: validItems.length,
+    updated: Boolean(existingDist?.id),
+    edit_count: editCount,
+  };
 }
 
 export async function GET(req: NextRequest) {
@@ -132,7 +346,7 @@ export async function GET(req: NextRequest) {
         .select('*')
         .eq('begin_date', targetDate)
         .order('created_at', { ascending: false })
-        .limit(200),
+        .limit(250),
       supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true }),
       supabase.from('gdt_worker_status').select('*').eq('id', 1).maybeSingle(),
       supabase
@@ -142,7 +356,6 @@ export async function GET(req: NextRequest) {
         .maybeSingle(),
     ]);
 
-    // Fetch distribution_items for distributions saved on targetDate
     const distIds = (distributions || []).map((d) => d.id);
     let distItems: any[] = [];
     if (distIds.length > 0) {
@@ -153,7 +366,6 @@ export async function GET(req: NextRequest) {
       distItems = itemsData || [];
     }
 
-    // Fetch active jobs if polling
     let jobs: any[] = [];
     if (jobIds.length > 0) {
       const { data: jobsData } = await supabase
@@ -233,7 +445,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Delete access unlocked.' });
     }
 
-    // 1. Trigger Auto-Fetch Jobs for Active Manifests (grouped by Portal Site, with Multi-PC Target Routing)
+    // 1. Trigger Auto-Fetch Jobs (Always runs LPG portal(s) FIRST, then NFI portal(s) SECOND)
     if (action === 'trigger_auto_fetch') {
       const { date, site_batches, download_pdf, show_browser, target_worker_id } = payload || {};
       if (!date || !Array.isArray(site_batches) || site_batches.length === 0) {
@@ -243,11 +455,50 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const { data: siteRows } = await supabase
+        .from('gdt_sites')
+        .select('id, site_name, site_code');
+      const siteInfoMap = new Map<string, string>();
+      for (const s of siteRows || []) {
+        siteInfoMap.set(s.id, `${s.site_name || ''} ${s.site_code || ''}`.toLowerCase());
+      }
+
+      const getSitePriority = (siteId: string): number => {
+        const label = siteInfoMap.get(siteId) || '';
+        if (label.includes('lpg')) return 0; // LPG runs first
+        if (label.includes('nfi')) return 1; // NFI runs right after LPG
+        return 2;
+      };
+
+      const sortedBatches = [...site_batches].sort(
+        (a, b) => getSitePriority(a.site_id) - getSitePriority(b.site_id)
+      );
+
       const cleanTargetWorker = sanitizeTargetWorkerId(target_worker_id);
       const createdJobIds: string[] = [];
+      const baseTimeMs = Date.now();
 
-      for (const batch of site_batches) {
+      for (let i = 0; i < sortedBatches.length; i++) {
+        const batch = sortedBatches[i];
         if (!batch.site_id || !Array.isArray(batch.items) || batch.items.length === 0) continue;
+
+        // Deduplicate items by report_name + manifest_name within same portal batch
+        const seen = new Set<string>();
+        const uniqueItems = batch.items.filter((it: any) => {
+          const k = `${String(it.report_name || '').trim().toLowerCase()}||${String(
+            it.manifest_name || ''
+          )
+            .trim()
+            .toLowerCase()}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+
+        if (uniqueItems.length === 0) continue;
+
+        // Explicit staggered created_at ensures worker claims LPG first, then NFI
+        const orderedTimestamp = new Date(baseTimeMs + i * 1000).toISOString();
 
         const { data: createdJob, error } = await supabase
           .from('gdt_jobs')
@@ -256,8 +507,10 @@ export async function POST(req: NextRequest) {
             job_type: 'fetch_reports',
             status: 'pending',
             target_worker_id: cleanTargetWorker,
+            created_at: orderedTimestamp,
+            updated_at: orderedTimestamp,
             payload: {
-              items: batch.items,
+              items: uniqueItems,
               begin_date: date,
               end_date: date,
               download_pdf: Boolean(download_pdf),
@@ -283,11 +536,65 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         ok: true,
         job_ids: createdJobIds,
-        message: `Auto-fetch queued (${createdJobIds.length} portal job(s)).`,
+        message: `Auto-fetch queued (${createdJobIds.length} portal job(s): LPG first, then NFI).`,
       });
     }
 
-    // 2. Save or Update Unified Auto + Manual Distribution Report into distributions & distribution_items
+    // 2A. Save Batch of Distribution Reports (Supports Unified LPG + NFI & All DPs at once)
+    if (action === 'save_distribution_batch') {
+      const {
+        distribution_date,
+        remarks,
+        operator_name,
+        operator_email,
+        adjust_inventory,
+        groups,
+      } = payload || {};
+
+      if (!distribution_date || !Array.isArray(groups) || groups.length === 0) {
+        return NextResponse.json(
+          { error: 'Date and at least one DP/Stream group with items are required.' },
+          { status: 400 }
+        );
+      }
+
+      let savedCount = 0;
+      let totalItems = 0;
+
+      for (const grp of groups) {
+        if (!grp.distribution_point_id || !grp.distribution_type) continue;
+        const result = await upsertSingleDistributionGroup(supabase, {
+          distribution_id: grp.distribution_id || null,
+          distribution_point_id: grp.distribution_point_id,
+          warehouse_id: grp.warehouse_id || null,
+          distribution_date,
+          distribution_type: grp.distribution_type,
+          remarks,
+          operator_name,
+          operator_email,
+          adjust_inventory,
+          items: grp.items || [],
+        });
+        savedCount++;
+        totalItems += result.item_count;
+      }
+
+      if (savedCount === 0) {
+        return NextResponse.json(
+          { error: 'Enter at least one product with quantity or HH greater than 0 before saving.' },
+          { status: 400 }
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        saved_groups: savedCount,
+        total_items: totalItems,
+        message: `Saved ${savedCount} distribution report(s) (${totalItems} product line(s)) for ${distribution_date}.`,
+      });
+    }
+
+    // 2B. Single Distribution Save (Backward Compatible)
     if (action === 'save_distribution') {
       const {
         distribution_id,
@@ -309,176 +616,25 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const validItems = (Array.isArray(items) ? items : [])
-        .map((it: any) => ({
-          manifest_id: it.manifest_id || null,
-          product_id: it.product_id,
-          quantity: Math.max(0, parseInt(String(it.quantity || 0), 10) || 0),
-          total_hh: Math.max(0, parseInt(String(it.total_hh || 0), 10) || 0),
-        }))
-        .filter((it: any) => it.product_id && (it.quantity > 0 || it.total_hh > 0));
-
-      if (validItems.length === 0) {
-        return NextResponse.json(
-          { error: 'Enter at least one product with quantity or HH greater than 0 before saving.' },
-          { status: 400 }
-        );
-      }
-
-      const nowIso = new Date().toISOString();
-      const nowGmt6 = getNowDhakaDisplay();
-      const cleanName = (operator_name || 'Operator').trim();
-      const cleanEmail = (operator_email || '').trim() || null;
-
-      let existingDist: any = null;
-      if (distribution_id) {
-        const { data } = await supabase
-          .from('distributions')
-          .select('*')
-          .eq('id', distribution_id)
-          .maybeSingle();
-        existingDist = data;
-      } else {
-        const { data } = await supabase
-          .from('distributions')
-          .select('*')
-          .eq('distribution_point_id', distribution_point_id)
-          .eq('distribution_date', distribution_date)
-          .eq('distribution_type', distribution_type)
-          .maybeSingle();
-        existingDist = data;
-      }
-
-      const prevProductTotals = new Map<string, number>();
-      if (existingDist?.id) {
-        const { data: oldItems } = await supabase
-          .from('distribution_items')
-          .select('product_id, quantity')
-          .eq('distribution_id', existingDist.id);
-        for (const oi of oldItems || []) {
-          prevProductTotals.set(
-            oi.product_id,
-            (prevProductTotals.get(oi.product_id) || 0) + (oi.quantity || 0)
-          );
-        }
-      }
-
-      let savedDistId: string;
-
-      if (existingDist?.id) {
-        const nextEditCount = (existingDist.edit_count || 0) + 1;
-        const { error: updErr } = await supabase
-          .from('distributions')
-          .update({
-            warehouse_id: warehouse_id || existingDist.warehouse_id || null,
-            remarks: (remarks || '').trim() || null,
-            updated_by_name: cleanName,
-            updated_by_email: cleanEmail,
-            last_edited_at_gmt6: nowGmt6,
-            edit_count: nextEditCount,
-            updated_at: nowIso,
-          })
-          .eq('id', existingDist.id);
-        if (updErr) throw updErr;
-
-        savedDistId = existingDist.id;
-
-        const { error: delItemsErr } = await supabase
-          .from('distribution_items')
-          .delete()
-          .eq('distribution_id', savedDistId);
-        if (delItemsErr) throw delItemsErr;
-      } else {
-        const { data: inserted, error: insErr } = await supabase
-          .from('distributions')
-          .insert({
-            distribution_point_id,
-            warehouse_id: warehouse_id || null,
-            distribution_date,
-            distribution_type,
-            remarks: (remarks || '').trim() || null,
-            created_by_name: cleanName,
-            created_by_email: cleanEmail,
-            updated_by_name: cleanName,
-            updated_by_email: cleanEmail,
-            submitted_at_gmt6: nowGmt6,
-            last_edited_at_gmt6: nowGmt6,
-            edit_count: 0,
-            created_at: nowIso,
-            updated_at: nowIso,
-          })
-          .select('id')
-          .single();
-
-        if (insErr || !inserted) throw insErr || new Error('Failed to save distribution header.');
-        savedDistId = inserted.id;
-      }
-
-      const rowsToInsert = validItems.map((it: any) => ({
-        distribution_id: savedDistId,
-        manifest_id: it.manifest_id,
-        product_id: it.product_id,
-        quantity: it.quantity,
-        total_hh: it.total_hh,
-      }));
-
-      const { error: insItemsErr } = await supabase
-        .from('distribution_items')
-        .insert(rowsToInsert);
-      if (insItemsErr) throw insItemsErr;
-
-      const targetWarehouseId = warehouse_id || existingDist?.warehouse_id || null;
-      if (adjust_inventory && targetWarehouseId) {
-        const newProductTotals = new Map<string, number>();
-        for (const it of validItems) {
-          newProductTotals.set(
-            it.product_id,
-            (newProductTotals.get(it.product_id) || 0) + it.quantity
-          );
-        }
-
-        const affectedProductIds = Array.from(
-          new Set([...prevProductTotals.keys(), ...newProductTotals.keys()])
-        );
-
-        for (const prodId of affectedProductIds) {
-          const oldQty = prevProductTotals.get(prodId) || 0;
-          const newQty = newProductTotals.get(prodId) || 0;
-          const delta = newQty - oldQty;
-          if (delta === 0) continue;
-
-          const { data: invRow } = await supabase
-            .from('inventory')
-            .select('id, quantity')
-            .eq('warehouse_id', targetWarehouseId)
-            .eq('product_id', prodId)
-            .maybeSingle();
-
-          if (invRow) {
-            await supabase
-              .from('inventory')
-              .update({
-                quantity: (invRow.quantity || 0) - delta,
-                last_updated: nowIso,
-              })
-              .eq('id', invRow.id);
-          } else {
-            await supabase.from('inventory').insert({
-              warehouse_id: targetWarehouseId,
-              product_id: prodId,
-              quantity: -delta,
-              last_updated: nowIso,
-            });
-          }
-        }
-      }
+      const result = await upsertSingleDistributionGroup(supabase, {
+        distribution_id,
+        distribution_point_id,
+        warehouse_id,
+        distribution_date,
+        distribution_type,
+        remarks,
+        operator_name,
+        operator_email,
+        adjust_inventory,
+        items,
+      });
 
       return NextResponse.json({
         ok: true,
-        distribution_id: savedDistId,
-        message: existingDist
-          ? `Distribution report updated (${validItems.length} item(s), Edit #${(existingDist.edit_count || 0) + 1}).`
-          : `Distribution report saved successfully (${validItems.length} item(s)).`,
+        distribution_id: result.distribution_id,
+        message: result.updated
+          ? `Distribution report updated (${result.item_count} item(s), Edit #${result.edit_count}).`
+          : `Distribution report saved successfully (${result.item_count} item(s)).`,
       });
     }
 

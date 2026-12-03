@@ -9,6 +9,7 @@ interface PortalItem {
   site_code: string;
   sort_order: number;
   last_catalog_synced_at: string | null;
+  status_source_report_name?: string | null;
 }
 
 interface CampItem {
@@ -61,6 +62,7 @@ interface ManifestItem {
   delivered_count: number;
   pending_count: number;
   litigation_count: number;
+  verified_count?: number;
 }
 
 interface MasterManifestLite {
@@ -79,6 +81,7 @@ interface PresetItem {
   site_id: string;
   preset_name: string;
   items: {
+    site_id?: string;
     report_id: string;
     manifest_id?: string | null;
     report_name: string;
@@ -89,6 +92,21 @@ interface PresetItem {
   last_used_at: string | null;
 }
 
+interface BeneficiaryStatusMeta {
+  manifest_name: string;
+  begin_date: string | null;
+  end_date: string | null;
+  begin_date_raw?: string;
+  end_date_raw?: string;
+  delivered: number;
+  litigation: number;
+  pending_delivery: number;
+  verified: number;
+  total: number;
+  source_report?: string;
+  fetched_at?: string;
+}
+
 interface LiveResultItem {
   id: string;
   job_id: string | null;
@@ -96,16 +114,22 @@ interface LiveResultItem {
   report_name: string;
   manifest_name: string;
   camp_id: string | null;
+  distribution_point_id?: string | null;
+  manifest_type?: string | null;
+  valid_from?: string | null;
+  valid_to?: string | null;
   begin_date: string;
   end_date: string | null;
   headers: string[];
   rows: string[][];
   total_rows: number;
   status_summary: Record<string, number>;
+  beneficiary_status?: BeneficiaryStatusMeta | null;
   pdf_saved_path: string | null;
   excel_saved_path: string | null;
   is_saved: boolean;
   created_at: string;
+  updated_at?: string | null;
 }
 
 interface WorkerPcItem {
@@ -118,9 +142,13 @@ interface WorkerPcItem {
   last_heartbeat: string | null;
 }
 
-interface JobLog {
-  time: string;
-  message: string;
+interface JobStatusItem {
+  id: string;
+  site_id: string;
+  status: string;
+  claimed_by_worker?: string | null;
+  logs: { time: string; message: string }[];
+  error_message: string | null;
 }
 
 interface DeleteModalState {
@@ -132,6 +160,8 @@ interface DeleteModalState {
   action: string;
   payload: any;
 }
+
+const ALL_PORTALS = 'ALL';
 
 function getTodayDhaka(): string {
   try {
@@ -160,7 +190,7 @@ function getMonthBounds(ym: string): { start: string; end: string; label: string
   return { start, end, label };
 }
 
-function formatDhakaTime(iso: string | null): string {
+function formatDhakaTime(iso: string | null | undefined): string {
   if (!iso) return '-';
   try {
     return (
@@ -238,6 +268,140 @@ function getValidityBadge(
   return { text: `${diffDays}d left`, cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
 }
 
+function parseNumberCell(val: string | undefined | null): number | null {
+  if (val === undefined || val === null) return null;
+  const cleaned = String(val).replace(/,/g, '').trim();
+  if (!cleaned || !/^-?\d+(\.\d+)?$/.test(cleaned)) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function isTotalSummaryRow(row: string[]): boolean {
+  if (!Array.isArray(row)) return false;
+  const firstNonEmpty = row
+    .slice(0, 3)
+    .map((c) => String(c || '').trim().toLowerCase())
+    .find((c) => c.length > 0);
+  if (!firstNonEmpty) return false;
+  return (
+    firstNonEmpty === 'total' ||
+    firstNonEmpty === 'grand total' ||
+    firstNonEmpty === 'sub total' ||
+    firstNonEmpty === 'subtotal' ||
+    firstNonEmpty.startsWith('total ') ||
+    firstNonEmpty.startsWith('total:') ||
+    firstNonEmpty.startsWith('grand total')
+  );
+}
+
+// Extract clean sports-scoreboard metrics from any single-column or multi-column HTML report table
+function extractScoreboardMetrics(headers: string[], rows: string[][]): {
+  primaryScore: number | null;
+  primaryLabel: string;
+  metrics: { label: string; value: number; isTotal: boolean }[];
+} {
+  if (!Array.isArray(headers) || !Array.isArray(rows) || headers.length === 0 || rows.length === 0) {
+    return { primaryScore: null, primaryLabel: 'Score', metrics: [] };
+  }
+
+  const totalRows = rows.filter(isTotalSummaryRow);
+  const totalRow =
+    totalRows.find((r) =>
+      r.slice(0, 3).some((c) => String(c || '').trim().toLowerCase().includes('grand total'))
+    ) || (totalRows.length > 0 ? totalRows[totalRows.length - 1] : undefined);
+  const dataRows = rows.filter((r) => !isTotalSummaryRow(r));
+
+  const metrics: { label: string; value: number; isTotal: boolean }[] = [];
+
+  headers.forEach((rawHeader, idx) => {
+    const label = String(rawHeader || '').trim();
+    if (!label) return;
+    const low = label.toLowerCase();
+    if (low === 'date' || low === 'sl' || low === 'sl#' || low === 's/n' || low === 'camp' || low === 'site') {
+      return;
+    }
+
+    let val: number | null = null;
+    if (totalRow) {
+      val = parseNumberCell(totalRow[idx]);
+    } else {
+      let sum = 0;
+      let foundNum = false;
+      for (const r of dataRows) {
+        const n = parseNumberCell(r[idx]);
+        if (n !== null) {
+          sum += n;
+          foundNum = true;
+        }
+      }
+      if (foundNum) val = sum;
+    }
+
+    if (val !== null) {
+      const isTotal =
+        low === 'total' || low === 'grand total' || low === 'total hh' || low === 'beneficiaries';
+      metrics.push({ label, value: Math.round(val), isTotal });
+    }
+  });
+
+  // Deduplicate if single-manifest column has exact same value as Total column
+  let displayMetrics = metrics;
+  if (metrics.length === 2 && metrics[1].isTotal && metrics[0].value === metrics[1].value) {
+    displayMetrics = [metrics[1]];
+  }
+
+  const totalMetric =
+    displayMetrics.find((m) => m.isTotal) ||
+    (displayMetrics.length > 0 ? displayMetrics[displayMetrics.length - 1] : null);
+
+  return {
+    primaryScore: totalMetric ? totalMetric.value : null,
+    primaryLabel: totalMetric ? totalMetric.label : 'Total',
+    metrics: displayMetrics,
+  };
+}
+
+function getResolvedBeneficiaryStatus(resItem: LiveResultItem): BeneficiaryStatusMeta | null {
+  if (resItem.beneficiary_status) {
+    return resItem.beneficiary_status;
+  }
+  const sum = resItem.status_summary || {};
+  const entries = Object.entries(sum);
+  if (entries.length === 0) return null;
+
+  let delivered = 0;
+  let litigation = 0;
+  let pending = 0;
+  let verified = 0;
+  let total = 0;
+
+  for (const [k, v] of entries) {
+    const lk = k.trim().toLowerCase();
+    const num = Number(v) || 0;
+    if (lk === 'delivered') delivered = num;
+    else if (lk === 'litigation') litigation = num;
+    else if (lk.includes('pending')) pending = num;
+    else if (lk.includes('verified')) verified = num;
+    else if (lk === 'total' || lk === 'grand total') total = num;
+  }
+
+  if (total === 0) total = delivered + litigation + pending + verified;
+  if (total === 0 && delivered === 0 && pending === 0 && litigation === 0 && verified === 0) {
+    return null;
+  }
+
+  return {
+    manifest_name: resItem.manifest_name,
+    begin_date: resItem.valid_from || null,
+    end_date: resItem.valid_to || null,
+    delivered,
+    litigation,
+    pending_delivery: pending,
+    verified,
+    total,
+  };
+}
+
 export default function DpLiveDashboardPage() {
   const resultsSectionRef = useRef<HTMLDivElement | null>(null);
   const defaultWorkerInitialized = useRef(false);
@@ -258,8 +422,8 @@ export default function DpLiveDashboardPage() {
   const [presets, setPresets] = useState<PresetItem[]>([]);
   const [results, setResults] = useState<LiveResultItem[]>([]);
 
-  // View & Validity Period State
-  const [selectedSiteId, setSelectedSiteId] = useState<string>('');
+  // View & Validity Period State (Default: ALL portals — LPG first, then NFI!)
+  const [selectedSiteId, setSelectedSiteId] = useState<string>(ALL_PORTALS);
   const [browseLayout, setBrowseLayout] = useState<'by_report' | 'by_dp'>('by_report');
   const [selectorMode, setSelectorMode] = useState<'all' | 'favorites' | 'recent' | 'presets'>(
     'all'
@@ -287,12 +451,18 @@ export default function DpLiveDashboardPage() {
   // Date & Execution Options
   const [beginDate, setBeginDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
+  const [includeStatusHint, setIncludeStatusHint] = useState<boolean>(true);
   const [downloadPdf, setDownloadPdf] = useState<boolean>(false);
+  const [downloadExcel, setDownloadExcel] = useState<boolean>(false);
   const [showBrowser, setShowBrowser] = useState<boolean>(true);
   const [recordVideo, setRecordVideo] = useState<boolean>(false);
 
-  // Global Report Manager Modal
+  // Modals: Global Report Manager & Dynamic Status Source Settings
   const [manageReportsOpen, setManageReportsOpen] = useState<boolean>(false);
+  const [statusSettingsOpen, setStatusSettingsOpen] = useState<boolean>(false);
+  const [statusSourceDrafts, setStatusSourceDrafts] = useState<Record<string, string>>({});
+  const [savingStatusSources, setSavingStatusSources] = useState<boolean>(false);
+
   const [dragReportId, setDragReportId] = useState<string | null>(null);
   const [dragManifest, setDragManifest] = useState<{ reportId: string; manifestId: string } | null>(
     null
@@ -302,15 +472,16 @@ export default function DpLiveDashboardPage() {
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [presetNameInput, setPresetNameInput] = useState('');
 
-  // Results Workspace
+  // Results Scoreboard Workspace
   const [resultsTab, setResultsTab] = useState<'live' | 'saved'>('live');
+  const [verifiedOnlyFilter, setVerifiedOnlyFilter] = useState<boolean>(false);
+  const [expandedTableById, setExpandedTableById] = useState<Record<string, boolean>>({});
   const [resultSearchById, setResultSearchById] = useState<Record<string, string>>({});
+  const [refreshingCardId, setRefreshingCardId] = useState<string | null>(null);
 
-  // Live Job Polling
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [activeJobStatus, setActiveJobStatus] = useState<string>('');
-  const [activeJobClaimedBy, setActiveJobClaimedBy] = useState<string | null>(null);
-  const [activeJobLogs, setActiveJobLogs] = useState<JobLog[]>([]);
+  // Live Multi-Job Polling (Supports LPG -> NFI sequence)
+  const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
+  const [activeJobs, setActiveJobs] = useState<JobStatusItem[]>([]);
   const [submittingJob, setSubmittingJob] = useState(false);
 
   // Notification banner
@@ -335,7 +506,7 @@ export default function DpLiveDashboardPage() {
     resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  // Initialize Dhaka dates on client mount (Next.js 16 Cache Components safe)
+  // Client-mount date init (Next.js 16 Cache Components safe)
   useEffect(() => {
     const today = getTodayDhaka();
     setTodayDhaka(today);
@@ -344,12 +515,13 @@ export default function DpLiveDashboardPage() {
     setSelectedMonth((prev) => prev || today.slice(0, 7));
   }, []);
 
-  const fetchDashboardData = async (jobIdOverride?: string | null) => {
+  const fetchDashboardData = async (jobIdsOverride?: string[]) => {
     try {
-      const targetJobId = jobIdOverride !== undefined ? jobIdOverride : activeJobId;
-      const url = targetJobId
-        ? `/api/gdt/live?jobId=${encodeURIComponent(targetJobId)}`
-        : '/api/gdt/live';
+      const targetJobs = jobIdsOverride !== undefined ? jobIdsOverride : activeJobIds;
+      const url =
+        targetJobs.length > 0
+          ? `/api/gdt/live?jobIds=${encodeURIComponent(targetJobs.join(','))}`
+          : '/api/gdt/live';
       const res = await fetch(url, { cache: 'no-store' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load dashboard');
@@ -380,20 +552,19 @@ export default function DpLiveDashboardPage() {
         setTargetWorkerId(data.default_target_worker);
       }
 
-      if (!selectedSiteId && data.sites && data.sites.length > 0) {
-        setSelectedSiteId(data.sites[0].id);
-      }
-
-      if (data.job) {
-        setActiveJobStatus(data.job.status);
-        setActiveJobClaimedBy(data.job.claimed_by_worker || null);
-        setActiveJobLogs(Array.isArray(data.job.logs) ? data.job.logs : []);
-        if (data.job.status === 'done' || data.job.status === 'error') {
-          setActiveJobId(null);
-          if (data.job.status === 'done') {
-            showNotice('ok', 'Live report fetch completed — scroll down to inspect results.');
-          } else if (data.job.error_message) {
-            showNotice('err', `Worker error: ${data.job.error_message}`);
+      if (Array.isArray(data.jobs) && targetJobs.length > 0) {
+        setActiveJobs(data.jobs);
+        const allFinished =
+          data.jobs.length === targetJobs.length &&
+          data.jobs.every((j: JobStatusItem) => j.status === 'done' || j.status === 'error');
+        if (allFinished) {
+          setActiveJobIds([]);
+          setRefreshingCardId(null);
+          const hasErr = data.jobs.some((j: JobStatusItem) => j.status === 'error');
+          if (hasErr) {
+            showNotice('err', 'Live fetch finished with warnings. Check live console below.');
+          } else {
+            showNotice('ok', 'Live scoreboard updated! Check the refreshed scores below.');
           }
         }
       }
@@ -409,12 +580,12 @@ export default function DpLiveDashboardPage() {
   }, []);
 
   useEffect(() => {
-    const intervalMs = activeJobId ? 2500 : 12000;
+    const intervalMs = activeJobIds.length > 0 ? 2500 : 12000;
     const timer = setInterval(() => {
-      fetchDashboardData(activeJobId);
+      fetchDashboardData(activeJobIds);
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [activeJobId, selectedSiteId]);
+  }, [activeJobIds, selectedSiteId]);
 
   const callLiveApi = async (action: string, payload?: any, masterPassword?: string) => {
     const res = await fetch('/api/gdt/live', {
@@ -429,11 +600,26 @@ export default function DpLiveDashboardPage() {
   };
 
   // Helpers
-  const siteNameById = (id: string | null) =>
-    sites.find((s) => s.id === id)?.site_name || 'Portal';
+  const isAllPortals = selectedSiteId === ALL_PORTALS;
+  const siteById = (id: string | null) => sites.find((s) => s.id === id) || null;
+  const siteNameById = (id: string | null) => siteById(id)?.site_name || 'Portal';
+  const isLpgSite = (id: string | null) => {
+    const s = siteById(id);
+    if (!s) return true;
+    return `${s.site_name} ${s.site_code}`.toLowerCase().includes('lpg');
+  };
+  const getSitePriority = (id: string | null) => {
+    const s = siteById(id);
+    if (!s) return 2;
+    const lbl = `${s.site_name} ${s.site_code}`.toLowerCase();
+    if (lbl.includes('lpg')) return 0;
+    if (lbl.includes('nfi')) return 1;
+    return 2;
+  };
+
   const campNameById = (id: string | null) =>
     id ? camps.find((c) => c.id === id)?.camp_name || 'Unmapped' : 'Unmapped';
-  const dpNameById = (id: string | null) =>
+  const dpNameById = (id: string | null | undefined) =>
     id ? dps.find((d) => d.id === id)?.name || null : null;
   const reportById = (id: string) => reports.find((r) => r.id === id);
 
@@ -447,16 +633,21 @@ export default function DpLiveDashboardPage() {
       ? `Month: ${selectedMonth ? getMonthBounds(selectedMonth).label : '...'}`
       : `Date: ${beginDate || '...'}`;
 
-  const allPortalReports = reports
-    .filter((r) => r.site_id === selectedSiteId)
-    .sort((a, b) => (a.sort_order || 9999) - (b.sort_order || 9999));
+  // Reports scoped to selected portal (or ALL portals ordered LPG -> NFI)
+  const allScopedReports = reports
+    .filter((r) => isAllPortals || r.site_id === selectedSiteId)
+    .sort((a, b) => {
+      const pDiff = getSitePriority(a.site_id) - getSitePriority(b.site_id);
+      if (pDiff !== 0) return pDiff;
+      return (a.sort_order || 9999) - (b.sort_order || 9999);
+    });
 
-  const visiblePortalReports = allPortalReports.filter((r) => !r.is_hidden);
-  const hiddenReportsCount = allPortalReports.length - visiblePortalReports.length;
+  const visiblePortalReports = allScopedReports.filter((r) => !r.is_hidden);
+  const hiddenReportsCount = allScopedReports.length - visiblePortalReports.length;
 
-  const portalReportIds = new Set(allPortalReports.map((r) => r.id));
-  const portalManifests = dynamicManifests.filter((m) => portalReportIds.has(m.report_id));
-  const portalPresets = presets.filter((p) => p.site_id === selectedSiteId);
+  const scopedReportIds = new Set(allScopedReports.map((r) => r.id));
+  const portalManifests = dynamicManifests.filter((m) => scopedReportIds.has(m.report_id));
+  const portalPresets = presets.filter((p) => isAllPortals || p.site_id === selectedSiteId);
 
   const manifestCountByReportId = new Map<string, number>();
   for (const m of portalManifests) {
@@ -468,7 +659,9 @@ export default function DpLiveDashboardPage() {
   const visibleSummaryReportsCount = visiblePortalReports.filter(isDirectSummaryReport).length;
 
   const portalMasterCounts = (() => {
-    const portalMasters = masterManifests.filter((mm) => mm.portal_site_id === selectedSiteId);
+    const portalMasters = masterManifests.filter(
+      (mm) => isAllPortals || mm.portal_site_id === selectedSiteId
+    );
     let active = 0;
     let inactive = 0;
     for (const mm of portalMasters) {
@@ -485,7 +678,7 @@ export default function DpLiveDashboardPage() {
     return { active, inactive, unscanned: unscannedNames.size, total: portalMasters.length };
   })();
 
-  // Filter & separate Regular Manifest Reports (TOP) vs Direct Summary Reports (BOTTOM)
+  // Filter & separate Regular Manifest Reports vs Direct Summary Reports
   const { regularReportEntries, summaryReportEntries } = (() => {
     const q = searchText.trim().toLowerCase();
     const regular: {
@@ -658,13 +851,15 @@ export default function DpLiveDashboardPage() {
     .filter((m) => selectedManifestIds[m.id])
     .map((m) => {
       const rep = reportById(m.report_id);
-      return rep && rep.site_id === selectedSiteId ? { report: rep, manifest: m } : null;
+      return rep && (isAllPortals || rep.site_id === selectedSiteId)
+        ? { report: rep, manifest: m }
+        : null;
     })
     .filter(
       (x): x is { report: ReportItem; manifest: (typeof dynamicManifests)[number] } => x !== null
     );
 
-  const selectedSummaryQueue = allPortalReports.filter((r) => selectedSummaryReportIds[r.id]);
+  const selectedSummaryQueue = allScopedReports.filter((r) => selectedSummaryReportIds[r.id]);
   const totalSelectedCount = selectedManifestQueue.length + selectedSummaryQueue.length;
 
   const needsDateRange =
@@ -699,13 +894,13 @@ export default function DpLiveDashboardPage() {
     setSelectedSummaryReportIds({});
   };
 
-  const handleFetchSelected = async () => {
+  const ensureWorkerReady = (): boolean => {
     if (workerStatus === 'offline') {
       showNotice(
         'err',
         'No online Daily Helper worker PC detected. Make sure Daily Helper is running on an office PC.'
       );
-      return;
+      return false;
     }
     if (targetWorkerId !== 'AUTO') {
       const targetPc = workers.find((w) => w.worker_id === targetWorkerId);
@@ -714,9 +909,15 @@ export default function DpLiveDashboardPage() {
           'err',
           `Selected PC "${targetPc.worker_name}" is currently ${targetPc.status.toUpperCase()}. Switch Target PC to Auto or resume it.`
         );
-        return;
+        return false;
       }
     }
+    return true;
+  };
+
+  // Multi-portal sequential fetch (LPG first, then NFI)
+  const handleFetchSelected = async () => {
+    if (!ensureWorkerReady()) return;
     if (totalSelectedCount === 0) {
       showNotice('err', 'Select at least one manifest or summary report first.');
       return;
@@ -724,12 +925,12 @@ export default function DpLiveDashboardPage() {
 
     setSubmittingJob(true);
     try {
-      setActiveJobLogs([]);
-      setActiveJobStatus('pending');
-      setActiveJobClaimedBy(null);
+      setActiveJobs([]);
 
-      const items = [
-        ...selectedManifestQueue.map(({ report, manifest }) => ({
+      const bySite = new Map<string, any[]>();
+      for (const { report, manifest } of selectedManifestQueue) {
+        const list = bySite.get(report.site_id) || [];
+        list.push({
           report_id: report.id,
           manifest_id: manifest.id,
           report_name: report.report_name,
@@ -738,8 +939,13 @@ export default function DpLiveDashboardPage() {
           date_mode: report.date_mode,
           read_mode: report.read_mode,
           is_summary: false,
-        })),
-        ...selectedSummaryQueue.map((report) => ({
+        });
+        bySite.set(report.site_id, list);
+      }
+
+      for (const report of selectedSummaryQueue) {
+        const list = bySite.get(report.site_id) || [];
+        list.push({
           report_id: report.id,
           manifest_id: null,
           report_name: report.report_name,
@@ -748,31 +954,122 @@ export default function DpLiveDashboardPage() {
           date_mode: report.date_mode,
           read_mode: report.read_mode,
           is_summary: true,
-        })),
-      ];
+        });
+        bySite.set(report.site_id, list);
+      }
+
+      const site_batches = Array.from(bySite.entries())
+        .sort(([a], [b]) => getSitePriority(a) - getSitePriority(b))
+        .map(([site_id, items]) => ({ site_id, items }));
 
       const effectiveBegin = beginDate || todayDhaka || getTodayDhaka();
       const effectiveEnd = needsDateRange ? endDate || effectiveBegin : effectiveBegin;
 
       const res = await callLiveApi('fetch_reports', {
-        site_id: selectedSiteId,
-        items,
+        site_batches,
         begin_date: effectiveBegin,
         end_date: effectiveEnd,
         download_pdf: downloadPdf,
+        download_excel: downloadExcel,
+        include_status_hint: includeStatusHint,
         show_browser: showBrowser,
         record_video: recordVideo,
         target_worker_id: targetWorkerId,
       });
 
-      setActiveJobId(res.job.id);
+      const jobIds: string[] = res.job_ids || (res.job?.id ? [res.job.id] : []);
+      setActiveJobIds(jobIds);
       setResultsTab('live');
-      showNotice('ok', `Live fetch started for ${items.length} item(s).`);
+      showNotice(
+        'ok',
+        `Live fetch started for ${totalSelectedCount} item(s) across ${site_batches.length} server(s) (LPG → NFI).`
+      );
       setTimeout(() => scrollToResults(), 250);
     } catch (err: any) {
       showNotice('err', err.message);
     } finally {
       setSubmittingJob(false);
+    }
+  };
+
+  // 1-Click Refresh on a Single Live Scorecard (Replaces same date/manifest slot in-place!)
+  const handleRefreshSingleCard = async (resItem: LiveResultItem) => {
+    if (!ensureWorkerReady()) return;
+    if (!resItem.site_id) {
+      showNotice('err', 'Portal site ID missing on this result.');
+      return;
+    }
+
+    setRefreshingCardId(resItem.id);
+    try {
+      setActiveJobs([]);
+      const isSummary = resItem.manifest_name === 'Summary Report (Direct)';
+      const matchedRep = reports.find(
+        (r) => r.site_id === resItem.site_id && r.report_name === resItem.report_name
+      );
+
+      const res = await callLiveApi('fetch_reports', {
+        site_batches: [
+          {
+            site_id: resItem.site_id,
+            items: [
+              {
+                report_id: matchedRep?.id,
+                report_name: resItem.report_name,
+                manifest_name: resItem.manifest_name,
+                camp_id: resItem.camp_id,
+                date_mode: matchedRep?.date_mode || (resItem.end_date ? 'range' : 'single'),
+                read_mode: matchedRep?.read_mode || 'html',
+                is_summary: isSummary,
+              },
+            ],
+          },
+        ],
+        begin_date: resItem.begin_date,
+        end_date: resItem.end_date || resItem.begin_date,
+        download_pdf: downloadPdf,
+        download_excel: downloadExcel,
+        include_status_hint: includeStatusHint,
+        show_browser: showBrowser,
+        record_video: false,
+        target_worker_id: targetWorkerId,
+      });
+
+      const jobIds: string[] = res.job_ids || (res.job?.id ? [res.job.id] : []);
+      setActiveJobIds(jobIds);
+      showNotice('ok', `Refreshing "${resItem.manifest_name}" (${resItem.begin_date})...`);
+    } catch (err: any) {
+      setRefreshingCardId(null);
+      showNotice('err', err.message);
+    }
+  };
+
+  // Dynamic Status Source Settings Modal Handlers
+  const openStatusSettingsModal = () => {
+    const draft: Record<string, string> = {};
+    for (const s of sites) {
+      draft[s.id] = s.status_source_report_name || '';
+    }
+    setStatusSourceDrafts(draft);
+    setStatusSettingsOpen(true);
+  };
+
+  const handleSaveStatusSources = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingStatusSources(true);
+    try {
+      const updates = sites.map((s) => ({
+        site_id: s.id,
+        status_source_report_name: statusSourceDrafts[s.id] || null,
+      }));
+      const res = await callLiveApi('save_status_source_settings', { updates });
+      setStatusSettingsOpen(false);
+      await fetchDashboardData();
+      showNotice('ok', res.message || 'Status source reports saved.');
+    } catch (err: any) {
+      showNotice('err', err.message);
+    } finally {
+      setSavingStatusSources(false);
     }
   };
 
@@ -793,9 +1090,8 @@ export default function DpLiveDashboardPage() {
   };
 
   const handleUnhideAllReports = async () => {
-    if (!selectedSiteId) return;
     setReports((prev) =>
-      prev.map((r) => (r.site_id === selectedSiteId ? { ...r, is_hidden: false } : r))
+      prev.map((r) => (isAllPortals || r.site_id === selectedSiteId ? { ...r, is_hidden: false } : r))
     );
     try {
       const res = await callLiveApi('unhide_all_reports', { site_id: selectedSiteId });
@@ -806,13 +1102,14 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  const persistReportOrder = async (reorderedPortalReports: ReportItem[]) => {
-    const orderedIds = reorderedPortalReports.map((r) => r.id);
-    setReports((prev) => {
-      const others = prev.filter((r) => r.site_id !== selectedSiteId);
-      const updated = reorderedPortalReports.map((r, idx) => ({ ...r, sort_order: idx + 1 }));
-      return [...others, ...updated];
-    });
+  const persistReportOrder = async (reorderedScopedReports: ReportItem[]) => {
+    const orderedIds = reorderedScopedReports.map((r) => r.id);
+    const idOrder = new Map<string, number>();
+    orderedIds.forEach((id, idx) => idOrder.set(id, idx + 1));
+
+    setReports((prev) =>
+      prev.map((r) => (idOrder.has(r.id) ? { ...r, sort_order: idOrder.get(r.id)! } : r))
+    );
     try {
       await callLiveApi('reorder_reports', { orderedIds });
       showNotice('ok', 'Report sequence saved globally.');
@@ -823,7 +1120,7 @@ export default function DpLiveDashboardPage() {
 
   const handleReportDrop = async (targetReportId: string) => {
     if (!dragReportId || dragReportId === targetReportId) return;
-    const currentList = [...allPortalReports];
+    const currentList = [...allScopedReports];
     const fromIdx = currentList.findIndex((r) => r.id === dragReportId);
     const toIdx = currentList.findIndex((r) => r.id === targetReportId);
     if (fromIdx < 0 || toIdx < 0) return;
@@ -835,7 +1132,7 @@ export default function DpLiveDashboardPage() {
   };
 
   const handleMoveReportStep = async (reportId: string, dir: -1 | 1) => {
-    const currentList = [...allPortalReports];
+    const currentList = [...allScopedReports];
     const idx = currentList.findIndex((r) => r.id === reportId);
     const targetIdx = idx + dir;
     if (idx < 0 || targetIdx < 0 || targetIdx >= currentList.length) return;
@@ -898,23 +1195,13 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  const handleToggleReadMode = async (rep: ReportItem) => {
-    const nextMode: 'html' | 'excel' = rep.read_mode === 'excel' ? 'html' : 'excel';
-    setReports((prev) => prev.map((r) => (r.id === rep.id ? { ...r, read_mode: nextMode } : r)));
-    try {
-      await callLiveApi('update_report_read_mode', { report_id: rep.id, read_mode: nextMode });
-      showNotice('ok', `"${rep.report_name}" read mode changed to ${nextMode.toUpperCase()}.`);
-    } catch (err: any) {
-      showNotice('err', err.message);
-    }
-  };
-
   const handleSavePreset = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!presetNameInput.trim() || totalSelectedCount === 0) return;
     try {
       const items = [
         ...selectedManifestQueue.map(({ report, manifest }) => ({
+          site_id: report.site_id,
           report_id: report.id,
           manifest_id: manifest.id,
           report_name: report.report_name,
@@ -922,6 +1209,7 @@ export default function DpLiveDashboardPage() {
           is_summary: false,
         })),
         ...selectedSummaryQueue.map((r) => ({
+          site_id: r.site_id,
           report_id: r.id,
           manifest_id: null,
           report_name: r.report_name,
@@ -929,8 +1217,12 @@ export default function DpLiveDashboardPage() {
           is_summary: true,
         })),
       ];
+      const presetSiteId = !isAllPortals
+        ? selectedSiteId
+        : items[0]?.site_id || sites[0]?.id || '';
+
       await callLiveApi('save_preset', {
-        site_id: selectedSiteId,
+        site_id: presetSiteId,
         preset_name: presetNameInput.trim(),
         items,
       });
@@ -952,7 +1244,7 @@ export default function DpLiveDashboardPage() {
       if (item.is_summary || !item.manifest_id) {
         const rep =
           reports.find((r) => r.id === item.report_id) ||
-          reports.find((r) => r.site_id === selectedSiteId && r.report_name === item.report_name);
+          reports.find((r) => r.report_name === item.report_name);
         if (rep && isDirectSummaryReport(rep)) {
           nextSumSel[rep.id] = true;
           continue;
@@ -996,7 +1288,7 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  // Master Password Protected Interactive Delete Modal
+  // Master Password Protected Delete Modal
   const openProtectedDelete = (config: DeleteModalState) => {
     setDeleteModal(config);
     setDeleteModalError('');
@@ -1046,18 +1338,41 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  const visibleResults = results.filter((r) => {
+  const scopedResultsBase = results.filter((r) => {
     const matchesTab = resultsTab === 'saved' ? r.is_saved : !r.is_saved;
-    const matchesSite = !selectedSiteId || !r.site_id || r.site_id === selectedSiteId;
+    const matchesSite = isAllPortals || !r.site_id || r.site_id === selectedSiteId;
     return matchesTab && matchesSite;
   });
 
+  const verifiedWarningCardsCount = scopedResultsBase.filter((r) => {
+    const bs = getResolvedBeneficiaryStatus(r);
+    return bs && bs.verified > 0;
+  }).length;
+
+  const visibleResults = verifiedOnlyFilter
+    ? scopedResultsBase.filter((r) => {
+        const bs = getResolvedBeneficiaryStatus(r);
+        return bs && bs.verified > 0;
+      })
+    : scopedResultsBase;
+
   const unsavedCount = results.filter(
-    (r) => !r.is_saved && (!selectedSiteId || !r.site_id || r.site_id === selectedSiteId)
+    (r) => !r.is_saved && (isAllPortals || !r.site_id || r.site_id === selectedSiteId)
   ).length;
   const savedCount = results.filter(
-    (r) => r.is_saved && (!selectedSiteId || !r.site_id || r.site_id === selectedSiteId)
+    (r) => r.is_saved && (isAllPortals || !r.site_id || r.site_id === selectedSiteId)
   ).length;
+
+  const allConsoleLogs = activeJobs.flatMap((j) =>
+    (j.logs || []).map((l) => ({
+      time: l.time,
+      message: l.message,
+      siteName: siteNameById(j.site_id),
+    }))
+  );
+  const claimedWorkerNames = Array.from(
+    new Set(activeJobs.map((j) => j.claimed_by_worker).filter(Boolean))
+  ).join(', ');
 
   const refDateForRemaining = validityMode === 'date' ? beginDate : todayDhaka;
 
@@ -1075,10 +1390,10 @@ export default function DpLiveDashboardPage() {
         <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
           <div>
             <h1 className="text-xl font-bold text-slate-900">
-              DP Live Reports &amp; Distribution Status
+              DP Live Scoreboard &amp; Distribution Status
             </h1>
             <p className="text-xs text-slate-500">
-              Clean single-column workspace • Dynamic {periodLabel} active highlighting • Multi-PC worker routing
+              Interactive live scoring • Auto LPG → NFI sequence • Replace-on-refresh • Verified beneficiary warnings
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1093,15 +1408,22 @@ export default function DpLiveDashboardPage() {
                 ? 'Worker: Running...'
                 : 'Workers: Offline'}
             </span>
-            {(unsavedCount > 0 || savedCount > 0 || activeJobLogs.length > 0) && (
+            {(unsavedCount > 0 || savedCount > 0 || allConsoleLogs.length > 0) && (
               <button
                 type="button"
                 onClick={scrollToResults}
                 className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
               >
-                ↓ Live Results ({unsavedCount})
+                ↓ Live Scoreboard ({unsavedCount})
               </button>
             )}
+            <button
+              type="button"
+              onClick={openStatusSettingsModal}
+              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100"
+            >
+              ⚙ Status Source
+            </button>
             {deleteUnlocked && (
               <button
                 type="button"
@@ -1110,7 +1432,7 @@ export default function DpLiveDashboardPage() {
                   setDeletePasswordSession('');
                   showNotice('ok', 'Delete controls locked.');
                 }}
-                className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100"
+                className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-300 hover:bg-slate-200"
               >
                 Lock Delete
               </button>
@@ -1119,19 +1441,19 @@ export default function DpLiveDashboardPage() {
               href="/automation/dp-manifests"
               className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
             >
-              Master Manifests &amp; Sync
+              Master Manifests
             </Link>
             <Link
               href="/automation/dp-daily-report"
               className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700"
             >
-              Daily Report Generator
+              Daily Report
             </Link>
             <Link
               href="/automation/gdt-setup"
               className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
             >
-              DP Setup &amp; Vault
+              DP Setup
             </Link>
           </div>
         </div>
@@ -1155,74 +1477,66 @@ export default function DpLiveDashboardPage() {
           </div>
         )}
 
-        {/* SECTION 1: PORTAL SWITCHER + EXECUTION & DATE PARAMETERS BAR */}
+        {/* SECTION 1: PORTAL SWITCHER (ALL LPG->NFI) + EXECUTION BAR */}
         <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
-          {/* Row 1: Portal Switcher & Master Parity Counts */}
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-extrabold text-slate-400 uppercase mr-1">Portal:</span>
-              {sites.map((site) => (
-                <button
-                  key={site.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedSiteId(site.id);
-                    clearSelection();
-                  }}
-                  className={`px-4 py-1.5 rounded-lg text-sm font-bold transition ${
-                    selectedSiteId === site.id
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {site.site_name}
-                </button>
-              ))}
+              <span className="text-xs font-extrabold text-slate-400 uppercase mr-1">Server:</span>
+              <button
+                type="button"
+                onClick={() => setSelectedSiteId(ALL_PORTALS)}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition ${
+                  isAllPortals
+                    ? 'bg-slate-900 text-white shadow-sm'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                ★ All Portals (LPG → NFI)
+              </button>
+              {sites.map((site) => {
+                const lpg = isLpgSite(site.id);
+                const active = selectedSiteId === site.id;
+                return (
+                  <button
+                    key={site.id}
+                    type="button"
+                    onClick={() => setSelectedSiteId(site.id)}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                      active
+                        ? lpg
+                          ? 'bg-indigo-600 text-white shadow-sm'
+                          : 'bg-emerald-600 text-white shadow-sm'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {site.site_name}
+                  </button>
+                );
+              })}
 
-              {selectedSiteId && (
-                <div className="flex flex-wrap items-center gap-1.5 ml-1 text-[11px]">
-                  <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                    Active ({periodLabel}): {portalMasterCounts.active}
-                  </span>
-                  <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-semibold border border-slate-200">
-                    Inactive: {portalMasterCounts.inactive}
-                  </span>
-                  {portalMasterCounts.unscanned > 0 && (
-                    <Link
-                      href="/automation/dp-manifests"
-                      className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
-                    >
-                      Unscanned: {portalMasterCounts.unscanned} → Smart Sync
-                    </Link>
-                  )}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-1.5 ml-1 text-[11px]">
+                <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-bold">
+                  Active ({periodLabel}): {portalMasterCounts.active}
+                </span>
+                <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-semibold border border-slate-200">
+                  Inactive: {portalMasterCounts.inactive}
+                </span>
+              </div>
             </div>
 
-            {selectedSiteId && (
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-slate-400">
-                  Catalog:{' '}
-                  <strong className="text-slate-700">
-                    {formatDhakaTime(
-                      sites.find((s) => s.id === selectedSiteId)?.last_catalog_synced_at || null
-                    )}
-                  </strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setManageReportsOpen(true)}
-                  className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200"
-                >
-                  ⚙ Manage Reports ({hiddenReportsCount} Hidden)
-                </button>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setManageReportsOpen(true)}
+                className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200"
+              >
+                ⚙ Manage Reports ({hiddenReportsCount} Hidden)
+              </button>
+            </div>
           </div>
 
-          {/* Row 2: Active Validity Period, Dates & Fetch Action Controls */}
+          {/* Row 2: Active Validity Period, Dates & Fetch Button */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-            {/* Active Highlight Mode */}
             <div className="lg:col-span-3 space-y-1">
               <label className="block text-[11px] font-bold text-emerald-800 uppercase">
                 Active Status Mode
@@ -1269,7 +1583,6 @@ export default function DpLiveDashboardPage() {
               </div>
             </div>
 
-            {/* Report Date / Begin Date */}
             <div className={needsDateRange ? 'lg:col-span-2' : 'lg:col-span-3'}>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 {needsDateRange ? 'Begin Date' : 'Report Date'}
@@ -1285,7 +1598,6 @@ export default function DpLiveDashboardPage() {
               />
             </div>
 
-            {/* End Date (when Date Range report selected) */}
             {needsDateRange && (
               <div className="lg:col-span-2">
                 <label className="block text-[11px] font-bold text-slate-600 mb-1">
@@ -1300,7 +1612,6 @@ export default function DpLiveDashboardPage() {
               </div>
             )}
 
-            {/* Fetch Execution Buttons */}
             <div
               className={`${
                 needsDateRange ? 'lg:col-span-5' : 'lg:col-span-6'
@@ -1309,12 +1620,12 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={handleFetchSelected}
-                disabled={submittingJob || Boolean(activeJobId) || totalSelectedCount === 0}
-                className="flex-1 sm:flex-none min-w-[200px] py-2 px-4 rounded-xl bg-indigo-600 text-white text-xs font-extrabold hover:bg-indigo-700 disabled:opacity-45 shadow-sm"
+                disabled={submittingJob || activeJobIds.length > 0 || totalSelectedCount === 0}
+                className="flex-1 sm:flex-none min-w-[210px] py-2 px-4 rounded-xl bg-indigo-600 text-white text-xs font-extrabold hover:bg-indigo-700 disabled:opacity-45 shadow-sm"
               >
-                {activeJobId
-                  ? 'Fetching in Progress...'
-                  : `Fetch Live Status (${totalSelectedCount})`}
+                {activeJobIds.length > 0
+                  ? 'Fetching Live Scores...'
+                  : `⚡ Fetch / Update Live Score (${totalSelectedCount})`}
               </button>
               {totalSelectedCount > 0 && (
                 <>
@@ -1337,9 +1648,9 @@ export default function DpLiveDashboardPage() {
             </div>
           </div>
 
-          {/* Row 3: Multi-PC Target Selector + Execution Toggles */}
+          {/* Row 3: Target PC + Execution Toggles */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-slate-100 text-xs">
-            <div className="flex flex-wrap items-center gap-4">
+            <div className="flex flex-wrap items-center gap-3.5">
               <div className="flex items-center gap-1.5">
                 <span className="font-bold text-slate-600">Target PC:</span>
                 <select
@@ -1356,14 +1667,36 @@ export default function DpLiveDashboardPage() {
                 </select>
               </div>
 
-              <label className="flex items-center gap-1.5 cursor-pointer font-medium text-slate-700">
+              <label
+                className="flex items-center gap-1.5 cursor-pointer font-bold text-indigo-800"
+                title="Automatically pulls Delivered/Pending/Litigation/Verified summary from each server's configured Details Beneficiary Report"
+              >
+                <input
+                  type="checkbox"
+                  checked={includeStatusHint}
+                  onChange={(e) => setIncludeStatusHint(e.target.checked)}
+                />
+                Include Status Hints &amp; Verified Alert
+              </label>
+
+              <label className="flex items-center gap-1.5 cursor-pointer text-slate-700">
                 <input
                   type="checkbox"
                   checked={downloadPdf}
                   onChange={(e) => setDownloadPdf(e.target.checked)}
                 />
-                Save PDF to PC (Date Folder)
+                Save PDF to PC
               </label>
+
+              <label className="flex items-center gap-1.5 cursor-pointer text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={downloadExcel}
+                  onChange={(e) => setDownloadExcel(e.target.checked)}
+                />
+                Save Full Excel to PC
+              </label>
+
               <label className="flex items-center gap-1.5 cursor-pointer text-slate-600">
                 <input
                   type="checkbox"
@@ -1372,6 +1705,7 @@ export default function DpLiveDashboardPage() {
                 />
                 Show Browser
               </label>
+
               <label className="flex items-center gap-1.5 cursor-pointer text-slate-600">
                 <input
                   type="checkbox"
@@ -1383,20 +1717,574 @@ export default function DpLiveDashboardPage() {
             </div>
             {totalSelectedCount > 0 && !needsAnyDate && (
               <span className="text-[11px] text-slate-400">
-                Selected report(s) do not require a portal date parameter.
+                Selected report(s) do not require a date filter.
               </span>
             )}
           </div>
         </div>
 
-        {/* SECTION 2: FULL-WIDTH REPORT & MANIFEST SELECTOR */}
+        {/* ================================================================= */}
+        {/* SECTION 2: LIVE SPORTS SCOREBOARD OUTPUT (MOVED PROMINENTLY)      */}
+        {/* ================================================================= */}
+        <div ref={resultsSectionRef} className="space-y-4">
+          {/* Live Worker Console (Shown while running or after completion) */}
+          {allConsoleLogs.length > 0 && (
+            <div className="bg-slate-900 text-slate-100 rounded-2xl p-4 text-xs font-mono shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span className="font-bold text-emerald-400">
+                  Live Worker Console ({activeJobIds.length > 0 ? 'Running LPG → NFI' : 'Completed'}
+                  {claimedWorkerNames ? ` • PC: ${claimedWorkerNames}` : ''})
+                </span>
+                {activeJobIds.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveJobs([])}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    Clear Log
+                  </button>
+                )}
+              </div>
+              <div className="max-h-44 overflow-y-auto space-y-1">
+                {allConsoleLogs.map((l, i) => (
+                  <div key={i} className="[overflow-wrap:anywhere]">
+                    <span className="text-slate-400">[{l.time}]</span>{' '}
+                    <span className="text-indigo-300">[{l.siteName}]</span> {l.message}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Scoreboard Control Strip */}
+          <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-md">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-emerald-400 mr-1">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                Live Scoreboard
+              </span>
+              <button
+                type="button"
+                onClick={() => setResultsTab('live')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                  resultsTab === 'live'
+                    ? 'bg-white text-slate-900'
+                    : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                }`}
+              >
+                Today&apos;s Live Board ({unsavedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setResultsTab('saved')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                  resultsTab === 'saved'
+                    ? 'bg-emerald-500 text-white'
+                    : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                }`}
+              >
+                ★ Saved Archives ({savedCount})
+              </button>
+
+              {verifiedWarningCardsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setVerifiedOnlyFilter((v) => !v)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border transition ${
+                    verifiedOnlyFilter
+                      ? 'bg-amber-400 text-slate-950 border-amber-300'
+                      : 'bg-amber-500/20 text-amber-200 border-amber-400/50 hover:bg-amber-500/30'
+                  }`}
+                >
+                  ⚠ {verifiedWarningCardsCount} Verified Alert
+                  {verifiedWarningCardsCount > 1 ? 's' : ''}
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => fetchDashboardData()}
+                className="text-xs px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold border border-white/15"
+              >
+                ↻ Sync View
+              </button>
+              {resultsTab === 'live' && unsavedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openProtectedDelete({
+                      title: `Clear All Unsaved Live Scores (${
+                        isAllPortals ? 'All Portals' : siteNameById(selectedSiteId)
+                      })`,
+                      description:
+                        'All unsaved live scorecards will be removed. Saved Archives remain safe.',
+                      confirmLabel: 'Clear All Unsaved',
+                      requireTypedDelete: true,
+                      previewLines: visibleResults.map(
+                        (r) => `${r.report_name} -> ${r.manifest_name} (${r.begin_date})`
+                      ),
+                      action: 'clear_unsaved_results',
+                      payload: { site_id: selectedSiteId },
+                    })
+                  }
+                  className="text-xs px-3 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-semibold"
+                >
+                  Clear All Unsaved
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* SPORTS SCOREBOARD CARDS */}
+          {visibleResults.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-1.5 shadow-sm">
+              <p className="text-sm font-bold text-slate-700">
+                {resultsTab === 'live'
+                  ? 'No live scorecards fetched yet'
+                  : 'No permanently saved reports yet'}
+              </p>
+              <p className="text-xs text-slate-500">
+                Select active manifests below and click &ldquo;Fetch / Update Live Score&rdquo; — live scoreboards and Verified status hints will appear right here.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {visibleResults.map((resItem) => {
+                const isLpg = isLpgSite(resItem.site_id);
+                const dpLabel =
+                  dpNameById(resItem.distribution_point_id) ||
+                  (resItem.camp_id ? campNameById(resItem.camp_id) : 'Portal Summary');
+                const isBeneficiaryOnly = resItem.report_name.toLowerCase().includes('beneficiary');
+                const benStatus = getResolvedBeneficiaryStatus(resItem);
+                const hasVerifiedWarning = Boolean(benStatus && benStatus.verified > 0);
+                const scoreboard = extractScoreboardMetrics(resItem.headers || [], resItem.rows || []);
+                const hasTableRows =
+                  !isBeneficiaryOnly &&
+                  Array.isArray(resItem.headers) &&
+                  resItem.headers.length > 0 &&
+                  Array.isArray(resItem.rows) &&
+                  resItem.rows.length > 0;
+                const isWideCard = scoreboard.metrics.length > 3 || Boolean(expandedTableById[resItem.id]);
+                const isTableOpen = Boolean(expandedTableById[resItem.id]);
+                const rowSearch = (resultSearchById[resItem.id] || '').trim().toLowerCase();
+                const filteredRows = rowSearch
+                  ? (resItem.rows || []).filter((row) =>
+                      row.some((cell) => String(cell).toLowerCase().includes(rowSearch))
+                    )
+                  : resItem.rows || [];
+
+                const deliveredPct =
+                  benStatus && benStatus.total > 0
+                    ? Math.min(100, Math.round((benStatus.delivered / benStatus.total) * 100))
+                    : 0;
+
+                const validFromText =
+                  benStatus?.begin_date_raw || benStatus?.begin_date || resItem.valid_from || '';
+                const validToText =
+                  benStatus?.end_date_raw || benStatus?.end_date || resItem.valid_to || '';
+
+                return (
+                  <div
+                    key={resItem.id}
+                    className={`${
+                      isWideCard ? 'lg:col-span-2' : ''
+                    } bg-white rounded-2xl overflow-hidden shadow-md border-2 transition ${
+                      hasVerifiedWarning
+                        ? 'border-amber-400 ring-2 ring-amber-200/70'
+                        : isLpg
+                        ? 'border-indigo-200'
+                        : 'border-emerald-200'
+                    }`}
+                  >
+                    {/* HIGHLIGHTED DP TOP BANNER (Sports Match Header Style) */}
+                    <div
+                      className={`px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2 ${
+                        isLpg
+                          ? 'bg-gradient-to-r from-slate-900 via-indigo-950 to-indigo-800'
+                          : 'bg-gradient-to-r from-slate-900 via-emerald-950 to-emerald-800'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span
+                          className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full tracking-wider ${
+                            isLpg ? 'bg-indigo-500 text-white' : 'bg-emerald-500 text-white'
+                          }`}
+                        >
+                          {siteNameById(resItem.site_id)}
+                        </span>
+                        <span className="text-sm font-black tracking-tight text-white truncate">
+                          {dpLabel}
+                        </span>
+                        {resItem.camp_id && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/15 text-slate-100">
+                            {campNameById(resItem.camp_id)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-black/30 text-emerald-300">
+                          {resItem.begin_date}
+                          {resItem.end_date && resItem.end_date !== resItem.begin_date
+                            ? ` → ${resItem.end_date}`
+                            : ''}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={activeJobIds.length > 0}
+                          onClick={() => handleRefreshSingleCard(resItem)}
+                          title="Re-fetch and replace this scorecard with latest portal data"
+                          className="text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white border border-white/20 disabled:opacity-40"
+                        >
+                          {refreshingCardId === resItem.id ? 'Updating...' : '↻ Refresh'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSaveResult(resItem)}
+                          className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                            resItem.is_saved
+                              ? 'bg-emerald-400 text-slate-950 border-emerald-300'
+                              : 'bg-white/10 text-white border-white/20 hover:bg-white/20'
+                          }`}
+                        >
+                          {resItem.is_saved ? '★ Saved' : 'Save'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openProtectedDelete({
+                              title: 'Delete Fetched Scorecard',
+                              description: `Permanently delete "${resItem.manifest_name}" (${resItem.begin_date}).`,
+                              confirmLabel: 'Delete',
+                              requireTypedDelete: false,
+                              previewLines: [
+                                `${resItem.report_name} -> ${resItem.manifest_name} (${resItem.begin_date})`,
+                              ],
+                              action: 'delete_single_result',
+                              payload: { result_id: resItem.id },
+                            })
+                          }
+                          className="text-[11px] font-bold px-2 py-1 rounded-lg bg-rose-500/80 hover:bg-rose-600 text-white"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* MANIFEST INFO & SPORTY SCOREBOARD BODY */}
+                    <div className="p-4 space-y-3.5">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                              {resItem.report_name}
+                            </span>
+                            {resItem.manifest_type && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
+                                {resItem.manifest_type}
+                              </span>
+                            )}
+                            {(validFromText || validToText) && (
+                              <span className="text-[10px] font-semibold text-slate-500">
+                                Validity: <strong>{validFromText || '?'}</strong> →{' '}
+                                <strong>{validToText || '?'}</strong>
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="text-base font-extrabold text-slate-900 leading-snug [overflow-wrap:anywhere]">
+                            {resItem.manifest_name}
+                          </h3>
+                          <p className="text-[10px] text-slate-400">
+                            Updated: {formatDhakaTime(resItem.updated_at || resItem.created_at)}
+                          </p>
+                        </div>
+
+                        {/* BIG HERO SCORE BADGE (For Daily / Summary Reports) */}
+                        {!isBeneficiaryOnly && scoreboard.primaryScore !== null && (
+                          <div className="shrink-0 bg-slate-900 text-white rounded-xl px-4 py-2 text-right shadow-sm border border-slate-700">
+                            <span className="block text-[9px] font-extrabold uppercase tracking-wider text-emerald-400">
+                              {resItem.begin_date} • {scoreboard.primaryLabel}
+                            </span>
+                            <span className="text-3xl font-black tabular-nums leading-none">
+                              {scoreboard.primaryScore.toLocaleString()}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* MULTI-COLUMN INTERACTIVE SCORE TILES (e.g., Pressure Cooker 4.5L / 5L / 6L) */}
+                      {!isBeneficiaryOnly && scoreboard.metrics.length > 1 && (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2">
+                          {scoreboard.metrics.map((metric, mi) => (
+                            <div
+                              key={mi}
+                              className={`p-2.5 rounded-xl border text-center ${
+                                metric.isTotal
+                                  ? 'bg-slate-900 text-white border-slate-800'
+                                  : 'bg-slate-50 text-slate-900 border-slate-200'
+                              }`}
+                            >
+                              <span
+                                className={`block text-[10px] font-bold uppercase truncate ${
+                                  metric.isTotal ? 'text-emerald-300' : 'text-slate-500'
+                                }`}
+                                title={metric.label}
+                              >
+                                {metric.label}
+                              </span>
+                              <span className="text-xl font-black tabular-nums block mt-0.5">
+                                {metric.value.toLocaleString()}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* VERIFIED BENEFICIARY CRITICAL WARNING BANNER */}
+                      {hasVerifiedWarning && benStatus && (
+                        <div className="p-3 rounded-xl bg-amber-50 border-2 border-amber-400 text-amber-950 flex flex-wrap items-center justify-between gap-2 animate-pulse">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="text-lg leading-none">⚠️</span>
+                            <div>
+                              <p className="font-extrabold text-amber-950">
+                                ACTION REQUIRED: {benStatus.verified.toLocaleString()} Verified
+                                Beneficiar{benStatus.verified > 1 ? 'ies' : 'y'} Remaining!
+                              </p>
+                              <p className="text-[11px] text-amber-900">
+                                Verified beneficiaries are not yet delivered. Deliver them before finalizing today&apos;s report.
+                              </p>
+                            </div>
+                          </div>
+                          <span className="text-xs font-black px-3 py-1 rounded-full bg-amber-500 text-white">
+                            VERIFIED: {benStatus.verified}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* BENEFICIARY STATUS SCOREBOARD / HINT STRIP */}
+                      {benStatus && (
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="font-extrabold uppercase tracking-wide text-slate-700">
+                              Manifest Progress Scoreboard ({deliveredPct}%)
+                            </span>
+                            {benStatus.source_report && (
+                              <span className="text-[10px] text-slate-400">
+                                Source: {benStatus.source_report}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Sporty Progress Bar */}
+                          <div className="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden flex">
+                            <div
+                              className="bg-emerald-500 h-full transition-all"
+                              style={{ width: `${deliveredPct}%` }}
+                              title={`Delivered: ${benStatus.delivered}`}
+                            />
+                            {benStatus.verified > 0 && benStatus.total > 0 && (
+                              <div
+                                className="bg-amber-400 h-full"
+                                style={{
+                                  width: `${Math.max(
+                                    2,
+                                    Math.round((benStatus.verified / benStatus.total) * 100)
+                                  )}%`,
+                                }}
+                                title={`Verified (Not Delivered): ${benStatus.verified}`}
+                              />
+                            )}
+                            {benStatus.litigation > 0 && benStatus.total > 0 && (
+                              <div
+                                className="bg-rose-500 h-full"
+                                style={{
+                                  width: `${Math.max(
+                                    1,
+                                    Math.round((benStatus.litigation / benStatus.total) * 100)
+                                  )}%`,
+                                }}
+                                title={`Litigation: ${benStatus.litigation}`}
+                              />
+                            )}
+                          </div>
+
+                          {/* 5 Status Counters */}
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                            <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200">
+                              <span className="block text-[9px] font-extrabold uppercase text-emerald-700">
+                                Delivered
+                              </span>
+                              <span className="text-base font-black text-emerald-950 tabular-nums">
+                                {benStatus.delivered.toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="p-2 rounded-lg bg-indigo-50 border border-indigo-200">
+                              <span className="block text-[9px] font-extrabold uppercase text-indigo-700">
+                                Pending Delivery
+                              </span>
+                              <span className="text-base font-black text-indigo-950 tabular-nums">
+                                {benStatus.pending_delivery.toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="p-2 rounded-lg bg-rose-50 border border-rose-200">
+                              <span className="block text-[9px] font-extrabold uppercase text-rose-700">
+                                Litigation
+                              </span>
+                              <span className="text-base font-black text-rose-950 tabular-nums">
+                                {benStatus.litigation.toLocaleString()}
+                              </span>
+                            </div>
+                            <div
+                              className={`p-2 rounded-lg border ${
+                                benStatus.verified > 0
+                                  ? 'bg-amber-100 border-amber-400 ring-1 ring-amber-400'
+                                  : 'bg-white border-slate-200'
+                              }`}
+                            >
+                              <span
+                                className={`block text-[9px] font-extrabold uppercase ${
+                                  benStatus.verified > 0 ? 'text-amber-900' : 'text-slate-500'
+                                }`}
+                              >
+                                {benStatus.verified > 0 ? '⚠ Verified' : 'Verified'}
+                              </span>
+                              <span
+                                className={`text-base font-black tabular-nums ${
+                                  benStatus.verified > 0 ? 'text-amber-950' : 'text-slate-400'
+                                }`}
+                              >
+                                {benStatus.verified.toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="p-2 rounded-lg bg-slate-900 text-white border border-slate-800">
+                              <span className="block text-[9px] font-extrabold uppercase text-slate-300">
+                                Total
+                              </span>
+                              <span className="text-base font-black tabular-nums">
+                                {benStatus.total.toLocaleString()}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Downloaded File Paths (PDF / Full Excel in PC Directory) */}
+                      {(resItem.pdf_saved_path || resItem.excel_saved_path) && (
+                        <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[10px] font-mono text-slate-600 space-y-0.5">
+                          {resItem.pdf_saved_path && (
+                            <div className="[overflow-wrap:anywhere]">
+                              PDF Saved: {resItem.pdf_saved_path}
+                            </div>
+                          )}
+                          {resItem.excel_saved_path && (
+                            <div className="[overflow-wrap:anywhere]">
+                              Full Excel Saved: {resItem.excel_saved_path}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Expandable Raw Table Toggle (For Daily / Multi-Column Reports) */}
+                      {hasTableRows && (
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedTableById((prev) => ({
+                                ...prev,
+                                [resItem.id]: !prev[resItem.id],
+                              }))
+                            }
+                            className="text-[11px] font-bold text-indigo-700 hover:underline flex items-center gap-1"
+                          >
+                            {isTableOpen
+                              ? '▲ Hide Detailed Report Table'
+                              : `▼ View Detailed Report Table (${resItem.rows.length} rows, ${resItem.headers.length} cols)`}
+                          </button>
+
+                          {isTableOpen && (
+                            <div className="mt-2.5 border border-slate-200 rounded-xl overflow-hidden">
+                              {resItem.rows.length > 6 && (
+                                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                                  <span className="text-[11px] text-slate-500">
+                                    Showing {Math.min(filteredRows.length, 200)} of{' '}
+                                    {filteredRows.length} rows
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={resultSearchById[resItem.id] || ''}
+                                    onChange={(e) =>
+                                      setResultSearchById((prev) => ({
+                                        ...prev,
+                                        [resItem.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Filter rows..."
+                                    className="text-xs px-2.5 py-1 border border-slate-300 rounded-lg w-48 bg-white"
+                                  />
+                                </div>
+                              )}
+                              <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                                <table className="w-full text-xs text-left border-collapse">
+                                  <thead className="bg-slate-100 text-slate-700 sticky top-0">
+                                    <tr>
+                                      {resItem.headers.map((h, hi) => (
+                                        <th
+                                          key={hi}
+                                          className="px-3 py-2 border-b border-slate-200 font-bold whitespace-nowrap"
+                                        >
+                                          {h}
+                                        </th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {filteredRows.slice(0, 200).map((row, ri) => (
+                                      <tr
+                                        key={ri}
+                                        className={
+                                          isTotalSummaryRow(row)
+                                            ? 'bg-indigo-50/80 font-extrabold text-slate-900'
+                                            : 'hover:bg-slate-50'
+                                        }
+                                      >
+                                        {row.map((cell, ci) => (
+                                          <td
+                                            key={ci}
+                                            className="px-3 py-1.5 whitespace-nowrap text-slate-800"
+                                          >
+                                            {cell}
+                                          </td>
+                                        ))}
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* ================================================================= */}
+        {/* SECTION 3: REPORT & MANIFEST SELECTOR (ALL PORTALS LPG -> NFI)    */}
+        {/* ================================================================= */}
         {loading ? (
           <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
-            Loading DP Live Dashboard...
+            Loading DP Live Catalog...
           </div>
         ) : (
           <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-            {/* Sub-header: Tabs + Select All Active + View Mode Switcher */}
+            {/* Selector Header */}
             <div className="px-4 py-3 bg-slate-100/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 <button
@@ -1459,7 +2347,7 @@ export default function DpLiveDashboardPage() {
                   >
                     {allVisibleActiveSelected
                       ? `✓ Unselect All Active (${visibleActiveManifestList.length})`
-                      : `Select All Active Manifests (${visibleActiveManifestList.length})`}
+                      : `Select All Active (${visibleActiveManifestList.length})`}
                   </button>
 
                   <div className="inline-flex rounded-lg bg-white p-0.5 border border-slate-300 text-xs">
@@ -1490,12 +2378,11 @@ export default function DpLiveDashboardPage() {
               )}
             </div>
 
-            {/* PRESETS TAB */}
             {selectorMode === 'presets' ? (
               <div className="divide-y divide-slate-100">
                 {portalPresets.length === 0 ? (
                   <div className="p-8 text-center text-xs text-slate-500">
-                    No saved presets for this portal yet. Select reports or manifests and click &ldquo;★ Save Preset&rdquo;.
+                    No saved presets yet. Select reports or manifests and click &ldquo;★ Save Preset&rdquo;.
                   </div>
                 ) : (
                   portalPresets.map((preset) => (
@@ -1517,11 +2404,6 @@ export default function DpLiveDashboardPage() {
                               {item.is_summary ? `[Summary] ${item.report_name}` : item.manifest_name}
                             </span>
                           ))}
-                          {(preset.items || []).length > 8 && (
-                            <span className="text-[11px] text-slate-400">
-                              +{(preset.items || []).length - 8} more
-                            </span>
-                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -1558,7 +2440,7 @@ export default function DpLiveDashboardPage() {
               </div>
             ) : (
               <>
-                {/* CLEAN SINGLE-ROW COMPACT FILTER TOOLBAR */}
+                {/* Compact Filter Toolbar */}
                 <div className="p-3.5 bg-slate-50/70 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center text-xs">
                   <input
                     type="text"
@@ -1650,13 +2532,8 @@ export default function DpLiveDashboardPage() {
                 {browseLayout === 'by_report' ? (
                   <div className="divide-y divide-slate-100">
                     {regularReportEntries.length === 0 && summaryReportEntries.length === 0 ? (
-                      <div className="p-10 text-center text-xs text-slate-500 space-y-1.5">
-                        <p className="font-bold text-slate-700 text-sm">
-                          No active reports match {periodLabel} and your current filters.
-                        </p>
-                        <p>
-                          Switch to &ldquo;Whole Month&rdquo;, adjust Report Date, toggle &ldquo;Show Inactive&rdquo;, or check Manage Reports for hidden items.
-                        </p>
+                      <div className="p-10 text-center text-xs text-slate-500">
+                        No active reports match {periodLabel} and your current filters.
                       </div>
                     ) : (
                       <>
@@ -1666,6 +2543,7 @@ export default function DpLiveDashboardPage() {
                             const selectedCountInRep = repMans.filter(
                               (m) => selectedManifestIds[m.id]
                             ).length;
+                            const lpg = isLpgSite(report.site_id);
 
                             return (
                               <div
@@ -1687,7 +2565,6 @@ export default function DpLiveDashboardPage() {
                                     <button
                                       type="button"
                                       onClick={() => handleToggleFavoriteReport(report)}
-                                      title="Toggle Favorite Report"
                                       className={`text-sm leading-none mt-0.5 shrink-0 ${
                                         report.is_favorite
                                           ? 'text-amber-500'
@@ -1704,10 +2581,17 @@ export default function DpLiveDashboardPage() {
                                           [report.id]: !prev[report.id],
                                         }))
                                       }
-                                      className="text-left min-w-0 flex-1 flex flex-wrap items-center gap-x-2.5 gap-y-1"
+                                      className="text-left min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1"
                                     >
                                       <span className="text-[11px] text-slate-400 shrink-0">
                                         {isOpen ? '▼' : '▶'}
+                                      </span>
+                                      <span
+                                        className={`text-[9px] font-extrabold uppercase px-2 py-0.5 rounded text-white ${
+                                          lpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                        }`}
+                                      >
+                                        {siteNameById(report.site_id)}
                                       </span>
                                       <span className="text-sm font-bold text-slate-900">
                                         {report.report_name}
@@ -1726,9 +2610,6 @@ export default function DpLiveDashboardPage() {
                                             +{inactiveHiddenCount} inactive hidden
                                           </span>
                                         )}
-                                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
-                                          Date: {report.date_mode}
-                                        </span>
                                         {selectedCountInRep > 0 && (
                                           <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-bold">
                                             {selectedCountInRep} checked
@@ -1741,20 +2622,7 @@ export default function DpLiveDashboardPage() {
                                   <div className="flex items-center gap-1.5 shrink-0">
                                     <button
                                       type="button"
-                                      onClick={() => handleToggleReadMode(report)}
-                                      title="Switch between fast HTML read and Excel export read"
-                                      className={`text-[10px] font-bold px-2 py-1 rounded uppercase border ${
-                                        report.read_mode === 'excel'
-                                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                          : 'bg-slate-50 text-slate-600 border-slate-200'
-                                      }`}
-                                    >
-                                      {report.read_mode}
-                                    </button>
-                                    <button
-                                      type="button"
                                       onClick={() => handleToggleHideReport(report)}
-                                      title="Hide this report globally"
                                       className="text-[10px] font-semibold px-2 py-1 rounded bg-slate-100 text-slate-600 hover:bg-slate-200"
                                     >
                                       Hide
@@ -1765,7 +2633,7 @@ export default function DpLiveDashboardPage() {
                                         openProtectedDelete({
                                           title: `Delete Report: ${report.report_name}`,
                                           description:
-                                            'Deletes this report and its linked manifests from catalog. Master Password required.',
+                                            'Deletes this report and its linked manifests from catalog.',
                                           confirmLabel: 'Delete Report',
                                           requireTypedDelete: false,
                                           previewLines: repMans.map(
@@ -1843,6 +2711,11 @@ export default function DpLiveDashboardPage() {
                                                 className="mt-0.5 shrink-0 w-4 h-4"
                                               />
                                               <div className="min-w-0 flex-1 space-y-1">
+                                                {dpLabel && (
+                                                  <div className="text-[11px] font-extrabold text-indigo-800">
+                                                    {dpLabel}
+                                                  </div>
+                                                )}
                                                 <div className="flex flex-wrap items-center gap-1.5">
                                                   {isActive && (
                                                     <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
@@ -1854,14 +2727,9 @@ export default function DpLiveDashboardPage() {
                                                       INACTIVE
                                                     </span>
                                                   )}
-                                                  {m.effective_active === null && (
-                                                    <span className="text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200">
-                                                      Unscanned
-                                                    </span>
-                                                  )}
-                                                  {m.manifest_type && (
-                                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
-                                                      {m.manifest_type}
+                                                  {(m.verified_count || 0) > 0 && (
+                                                    <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-500 text-white">
+                                                      ⚠ {m.verified_count} Verified
                                                     </span>
                                                   )}
                                                   <span
@@ -1876,11 +2744,6 @@ export default function DpLiveDashboardPage() {
                                                 </div>
 
                                                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-slate-500">
-                                                  {dpLabel && (
-                                                    <span className="font-bold text-indigo-800">
-                                                      {dpLabel}
-                                                    </span>
-                                                  )}
                                                   <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-semibold">
                                                     {campNameById(m.camp_id)}
                                                   </span>
@@ -1914,7 +2777,6 @@ export default function DpLiveDashboardPage() {
                                                     ? 'text-amber-500'
                                                     : 'text-slate-300 hover:text-amber-400'
                                                 }`}
-                                                title="Toggle Favorite Manifest"
                                               >
                                                 ★
                                               </button>
@@ -1923,11 +2785,11 @@ export default function DpLiveDashboardPage() {
                                                 onClick={() =>
                                                   openProtectedDelete({
                                                     title: 'Delete Single Manifest',
-                                                    description: `Remove "${m.manifest_name}" from "${report.report_name}". Master Password required.`,
+                                                    description: `Remove "${m.manifest_name}" from "${report.report_name}".`,
                                                     confirmLabel: 'Delete Manifest',
                                                     requireTypedDelete: false,
                                                     previewLines: [
-                                                      `${report.report_name} -> ${m.manifest_name} [${campNameById(m.camp_id)}]`,
+                                                      `${report.report_name} -> ${m.manifest_name}`,
                                                     ],
                                                     action: 'delete_single_manifest',
                                                     payload: { manifest_id: m.id },
@@ -1949,25 +2811,19 @@ export default function DpLiveDashboardPage() {
                           }
                         )}
 
-                        {/* DIRECT SUMMARY REPORTS SECTION — BOTTOM BY DEFAULT */}
                         {summaryReportEntries.length > 0 && (
                           <div className="bg-purple-50/35 p-4 space-y-2.5 border-t-2 border-purple-200">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
-                                <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-purple-600 text-white">
-                                  Direct Summary Reports ({summaryReportEntries.length})
-                                </span>
-                                <span className="text-xs text-purple-900 font-medium">
-                                  No manifest dropdown required — check directly and fetch by date / range
-                                </span>
-                              </div>
+                              <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-purple-600 text-white">
+                                Direct Summary Reports ({summaryReportEntries.length})
+                              </span>
                             </div>
-
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                               {summaryReportEntries.map(({ report }) => {
                                 const isSummaryChecked = Boolean(
                                   selectedSummaryReportIds[report.id]
                                 );
+                                const lpg = isLpgSite(report.site_id);
                                 return (
                                   <div
                                     key={report.id}
@@ -1985,45 +2841,29 @@ export default function DpLiveDashboardPage() {
                                         className="mt-0.5 shrink-0 w-4 h-4 accent-purple-600"
                                       />
                                       <div className="min-w-0 flex-1">
-                                        <span className="text-xs font-bold text-slate-900 break-words block">
+                                        <span
+                                          className={`inline-block text-[9px] font-extrabold uppercase px-1.5 py-0.2 rounded text-white mr-1.5 ${
+                                            lpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                          }`}
+                                        >
+                                          {siteNameById(report.site_id)}
+                                        </span>
+                                        <span className="text-xs font-bold text-slate-900 break-words">
                                           {report.report_name}
                                         </span>
-                                        <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px]">
-                                          <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200 font-semibold">
-                                            Date: {report.date_mode}
-                                          </span>
-                                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 uppercase font-semibold">
-                                            {report.read_mode}
-                                          </span>
-                                          {(report.usage_count || 0) > 0 && (
-                                            <span className="text-slate-400">
-                                              Used {report.usage_count}x
-                                            </span>
-                                          )}
-                                        </div>
                                       </div>
                                     </label>
-
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleToggleFavoriteReport(report)}
-                                        className={`text-sm leading-none ${
-                                          report.is_favorite
-                                            ? 'text-amber-500'
-                                            : 'text-slate-300 hover:text-amber-400'
-                                        }`}
-                                      >
-                                        ★
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleToggleHideReport(report)}
-                                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 hover:bg-slate-200"
-                                      >
-                                        Hide
-                                      </button>
-                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleFavoriteReport(report)}
+                                      className={`text-sm leading-none ${
+                                        report.is_favorite
+                                          ? 'text-amber-500'
+                                          : 'text-slate-300 hover:text-amber-400'
+                                      }`}
+                                    >
+                                      ★
+                                    </button>
                                   </div>
                                 );
                               })}
@@ -2034,162 +2874,117 @@ export default function DpLiveDashboardPage() {
                     )}
                   </div>
                 ) : (
-                  /* VIEW MODE B: BY DISTRIBUTION POINT */
+                  /* VIEW MODE B: BY DISTRIBUTION POINT (DP HIGHLIGHTED HEADERS) */
                   <div className="divide-y divide-slate-200">
-                    {dpGroupedSections.length === 0 && summaryReportEntries.length === 0 ? (
+                    {dpGroupedSections.length === 0 ? (
                       <div className="p-10 text-center text-xs text-slate-500">
                         No DP manifests match {periodLabel} and your current filters.
                       </div>
                     ) : (
-                      <>
-                        {dpGroupedSections.map((sec) => {
-                          const isCollapsed = Boolean(collapsedDpGroups[sec.dpKey]);
-                          const activeInSec = sec.entries.filter(
-                            (e) => e.manifest.effective_active === true
-                          ).length;
+                      dpGroupedSections.map((sec) => {
+                        const isCollapsed = Boolean(collapsedDpGroups[sec.dpKey]);
+                        const activeInSec = sec.entries.filter(
+                          (e) => e.manifest.effective_active === true
+                        ).length;
 
-                          return (
-                            <div key={sec.dpKey}>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setCollapsedDpGroups((prev) => ({
-                                    ...prev,
-                                    [sec.dpKey]: !prev[sec.dpKey],
-                                  }))
-                                }
-                                className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-left ${
-                                  sec.isUnassigned
-                                    ? 'bg-rose-50 text-rose-900'
-                                    : 'bg-slate-100/70 text-slate-900 hover:bg-slate-100'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[11px] font-bold text-slate-500">
-                                    {isCollapsed ? '▶' : '▼'}
-                                  </span>
-                                  <span className="text-sm font-extrabold">{sec.dpName}</span>
-                                </div>
-                                <div className="flex items-center gap-1.5 text-[11px]">
-                                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                                    {activeInSec} Active
-                                  </span>
-                                  <span className="px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700 font-semibold">
-                                    {sec.entries.length} Total
-                                  </span>
-                                </div>
-                              </button>
+                        return (
+                          <div key={sec.dpKey}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsedDpGroups((prev) => ({
+                                  ...prev,
+                                  [sec.dpKey]: !prev[sec.dpKey],
+                                }))
+                              }
+                              className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-left ${
+                                sec.isUnassigned
+                                  ? 'bg-rose-50 text-rose-900'
+                                  : 'bg-slate-900 text-white hover:bg-slate-800'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="text-[11px] font-bold opacity-70">
+                                  {isCollapsed ? '▶' : '▼'}
+                                </span>
+                                <span className="text-sm font-extrabold">{sec.dpName}</span>
+                              </div>
+                              <div className="flex items-center gap-1.5 text-[11px]">
+                                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 font-bold">
+                                  {activeInSec} Active
+                                </span>
+                                <span className="px-2.5 py-0.5 rounded-full bg-white/15 text-slate-100 font-semibold">
+                                  {sec.entries.length} Total
+                                </span>
+                              </div>
+                            </button>
 
-                              {!isCollapsed && (
-                                <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2 bg-white">
-                                  {sec.entries.map(({ report, manifest: m }) => {
-                                    const isActive = m.effective_active === true;
-                                    const isInactive = m.effective_active === false;
-                                    const isChecked = Boolean(selectedManifestIds[m.id]);
+                            {!isCollapsed && (
+                              <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2 bg-white">
+                                {sec.entries.map(({ report, manifest: m }) => {
+                                  const isActive = m.effective_active === true;
+                                  const isChecked = Boolean(selectedManifestIds[m.id]);
+                                  const lpg = isLpgSite(report.site_id);
 
-                                    return (
-                                      <label
-                                        key={m.id}
-                                        className={`flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl border text-xs cursor-pointer transition ${
-                                          isChecked
-                                            ? 'bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-300'
-                                            : isActive
-                                            ? 'bg-emerald-50/35 border-emerald-200 border-l-4 border-l-emerald-500 hover:bg-emerald-50/60'
-                                            : isInactive
-                                            ? 'bg-slate-50 border-slate-200 opacity-70'
-                                            : 'bg-white border-slate-200 hover:bg-slate-50'
-                                        }`}
-                                      >
-                                        <div className="flex items-start gap-2 min-w-0 flex-1">
-                                          <input
-                                            type="checkbox"
-                                            checked={isChecked}
-                                            onChange={() => toggleManifestSelection(m.id)}
-                                            className="mt-0.5 shrink-0 w-4 h-4"
-                                          />
-                                          <div className="min-w-0 flex-1 space-y-0.5">
-                                            <div className="flex flex-wrap items-center gap-1.5">
-                                              {isActive && (
-                                                <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
-                                                  ACTIVE
-                                                </span>
-                                              )}
-                                              {isInactive && (
-                                                <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-slate-400 text-white">
-                                                  INACTIVE
-                                                </span>
-                                              )}
-                                              <span className="font-bold text-slate-900 [overflow-wrap:anywhere]">
-                                                {m.manifest_name}
+                                  return (
+                                    <label
+                                      key={m.id}
+                                      className={`flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl border text-xs cursor-pointer transition ${
+                                        isChecked
+                                          ? 'bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-300'
+                                          : isActive
+                                          ? 'bg-emerald-50/35 border-emerald-200 border-l-4 border-l-emerald-500 hover:bg-emerald-50/60'
+                                          : 'bg-slate-50 border-slate-200 opacity-75'
+                                      }`}
+                                    >
+                                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={() => toggleManifestSelection(m.id)}
+                                          className="mt-0.5 shrink-0 w-4 h-4"
+                                        />
+                                        <div className="min-w-0 flex-1 space-y-0.5">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span
+                                              className={`text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded text-white ${
+                                                lpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                              }`}
+                                            >
+                                              {siteNameById(report.site_id)}
+                                            </span>
+                                            {isActive && (
+                                              <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                                                ACTIVE
                                               </span>
-                                            </div>
-                                            <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-2.5">
-                                              <span className="text-indigo-700 font-semibold">
-                                                Report: {report.report_name}
+                                            )}
+                                            <span className="font-bold text-slate-900 [overflow-wrap:anywhere]">
+                                              {m.manifest_name}
+                                            </span>
+                                          </div>
+                                          <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-2.5">
+                                            <span className="text-indigo-700 font-semibold">
+                                              Report: {report.report_name}
+                                            </span>
+                                            {(m.valid_from || m.valid_to) && (
+                                              <span>
+                                                {m.valid_from || '?'} → {m.valid_to || '?'}
                                               </span>
-                                              {(m.valid_from || m.valid_to) && (
-                                                <span>
-                                                  {m.valid_from || '?'} → {m.valid_to || '?'}
-                                                </span>
-                                              )}
-                                            </div>
+                                            )}
                                           </div>
                                         </div>
-                                        <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold shrink-0">
-                                          {campNameById(m.camp_id)}
-                                        </span>
-                                      </label>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-
-                        {summaryReportEntries.length > 0 && (
-                          <div className="p-4 bg-purple-50/35 space-y-2.5 border-t-2 border-purple-200">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-purple-600 text-white">
-                                Direct Summary Reports ({summaryReportEntries.length})
-                              </span>
-                              <span className="text-[11px] text-purple-800">
-                                Portal-wide / No Manifest Dropdown
-                              </span>
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                              {summaryReportEntries.map(({ report }) => {
-                                const isChecked = Boolean(selectedSummaryReportIds[report.id]);
-                                return (
-                                  <label
-                                    key={report.id}
-                                    className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border cursor-pointer text-xs ${
-                                      isChecked
-                                        ? 'bg-purple-100 border-purple-400'
-                                        : 'bg-white border-purple-200 hover:bg-purple-50'
-                                    }`}
-                                  >
-                                    <div className="flex items-center gap-2 min-w-0">
-                                      <input
-                                        type="checkbox"
-                                        checked={isChecked}
-                                        onChange={() => toggleSummaryReportSelection(report.id)}
-                                        className="accent-purple-600 w-4 h-4"
-                                      />
-                                      <span className="font-bold text-slate-900 [overflow-wrap:anywhere]">
-                                        {report.report_name}
+                                      </div>
+                                      <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold shrink-0">
+                                        {campNameById(m.camp_id)}
                                       </span>
-                                    </div>
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 font-semibold shrink-0">
-                                      Date: {report.date_mode}
-                                    </span>
-                                  </label>
-                                );
-                              })}
-                            </div>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </>
+                        );
+                      })
                     )}
                   </div>
                 )}
@@ -2197,298 +2992,95 @@ export default function DpLiveDashboardPage() {
             )}
           </div>
         )}
+      </div>
 
-        {/* SECTION 3 (BOTTOM FULL-WIDTH): LIVE WORKER CONSOLE + EXTRACTED REPORT RESULTS */}
-        <div ref={resultsSectionRef} className="space-y-4 pt-2">
-          {(activeJobLogs.length > 0 || activeJobStatus) && (
-            <div className="bg-slate-900 text-slate-100 rounded-2xl p-4 text-xs font-mono shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                <span className="font-bold text-emerald-400">
-                  Live Worker Console (Status: {activeJobStatus}
-                  {activeJobClaimedBy ? ` • PC: ${activeJobClaimedBy}` : ''})
-                </span>
-                {!activeJobId && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveJobLogs([]);
-                      setActiveJobStatus('');
-                      setActiveJobClaimedBy(null);
-                    }}
-                    className="text-slate-400 hover:text-white"
-                  >
-                    Clear Log
-                  </button>
-                )}
+      {/* ================================================================= */}
+      {/* DYNAMIC STATUS SOURCE SETTINGS MODAL (LPG vs NFI Beneficiary Src) */}
+      {/* ================================================================= */}
+      {statusSettingsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          onClick={() => !savingStatusSources && setStatusSettingsOpen(false)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold">
+                  Dynamic Beneficiary Status Source Settings
+                </h3>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  Choose which Details Beneficiary Report provides the short status summary (Delivered, Pending, Litigation, Verified) on each portal server.
+                </p>
               </div>
-              <div className="max-h-48 overflow-y-auto space-y-1">
-                {activeJobLogs.map((l, i) => (
-                  <div key={i} className="[overflow-wrap:anywhere]">
-                    <span className="text-slate-400">[{l.time}]</span> {l.message}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Full-Width Results Header Bar */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-extrabold uppercase text-slate-400 mr-1">
-                Live Output:
-              </span>
               <button
                 type="button"
-                onClick={() => setResultsTab('live')}
-                className={`px-4 py-1.5 rounded-lg text-xs font-bold ${
-                  resultsTab === 'live'
-                    ? 'bg-slate-900 text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
+                disabled={savingStatusSources}
+                onClick={() => setStatusSettingsOpen(false)}
+                className="text-slate-300 hover:text-white font-bold px-2 py-1"
               >
-                Live Results ({unsavedCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setResultsTab('saved')}
-                className={`px-4 py-1.5 rounded-lg text-xs font-bold ${
-                  resultsTab === 'saved'
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                ★ Saved Reports ({savedCount})
+                ✕
               </button>
             </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => fetchDashboardData()}
-                className="text-xs px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold"
-              >
-                Refresh Results
-              </button>
-              {resultsTab === 'live' && unsavedCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    openProtectedDelete({
-                      title: `Clear All Unsaved Live Results (${siteNameById(selectedSiteId)})`,
-                      description:
-                        'All unsaved temporary live results for this portal will be deleted. Saved Reports remain safe.',
-                      confirmLabel: 'Clear All Unsaved',
-                      requireTypedDelete: true,
-                      previewLines: visibleResults.map(
-                        (r) => `${r.report_name} -> ${r.manifest_name} (${r.begin_date})`
-                      ),
-                      action: 'clear_unsaved_results',
-                      payload: { site_id: selectedSiteId },
-                    })
-                  }
-                  className="text-xs px-3 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-semibold"
-                >
-                  Clear All Unsaved
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Full-Width Extracted Report Cards */}
-          {visibleResults.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
-              <p className="text-sm font-bold text-slate-700">
-                {resultsTab === 'live'
-                  ? 'No live results fetched yet'
-                  : 'No permanently saved reports yet'}
-              </p>
-              <p className="text-xs text-slate-500">
-                {resultsTab === 'live'
-                  ? 'Select active manifests or summary reports above and click "Fetch Live Status" — results will appear here in full width.'
-                  : 'Click "Save" on any live result card to keep it permanently here.'}
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {visibleResults.map((resItem) => {
-                const summaryEntries = Object.entries(resItem.status_summary || {});
-                const rowSearch = (resultSearchById[resItem.id] || '').trim().toLowerCase();
-                const filteredRows = rowSearch
-                  ? (resItem.rows || []).filter((row) =>
-                      row.some((cell) => String(cell).toLowerCase().includes(rowSearch))
-                    )
-                  : resItem.rows || [];
-
+            <form onSubmit={handleSaveStatusSources} className="p-5 space-y-4 text-xs">
+              {sites.map((site) => {
+                const siteReports = reports.filter((r) => r.site_id === site.id);
                 return (
                   <div
-                    key={resItem.id}
-                    className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm"
+                    key={site.id}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5"
                   >
-                    <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-1 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-white">
-                            {siteNameById(resItem.site_id)}
-                          </span>
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-100 text-indigo-800">
-                            {resItem.camp_id ? campNameById(resItem.camp_id) : 'Summary / All'}
-                          </span>
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-200 text-slate-700">
-                            {resItem.begin_date}
-                            {resItem.end_date && resItem.end_date !== resItem.begin_date
-                              ? ` → ${resItem.end_date}`
-                              : ''}
-                          </span>
-                          <span className="text-[11px] text-slate-400">
-                            • Fetched: {formatDhakaTime(resItem.created_at)} • Rows:{' '}
-                            {resItem.total_rows ?? resItem.rows?.length ?? 0}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-baseline gap-2">
-                          <h3 className="text-sm font-bold text-slate-900">
-                            {resItem.report_name}
-                          </h3>
-                          <span className="text-xs text-indigo-700 font-semibold [overflow-wrap:anywhere]">
-                            — {resItem.manifest_name}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleSaveResult(resItem)}
-                          className={`text-xs font-semibold px-3 py-1.5 rounded-lg border ${
-                            resItem.is_saved
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                          }`}
-                        >
-                          {resItem.is_saved ? '★ Saved' : 'Save'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openProtectedDelete({
-                              title: 'Delete Fetched Result',
-                              description: `Permanently delete this fetched result for "${resItem.manifest_name}". Master Password required.`,
-                              confirmLabel: 'Delete Result',
-                              requireTypedDelete: false,
-                              previewLines: [
-                                `${resItem.report_name} -> ${resItem.manifest_name} (${resItem.begin_date})`,
-                              ],
-                              action: 'delete_single_result',
-                              payload: { result_id: resItem.id },
-                            })
-                          }
-                          className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-
-                    {summaryEntries.length > 0 && (
-                      <div className="px-4 py-2.5 bg-emerald-50/50 border-b border-emerald-100 flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-bold text-emerald-900">Status Summary:</span>
-                        {summaryEntries.map(([statusKey, count]) => (
-                          <span
-                            key={statusKey}
-                            className="px-2.5 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-900 font-semibold"
-                          >
-                            {statusKey}: <strong>{count}</strong>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    {(resItem.pdf_saved_path || resItem.excel_saved_path) && (
-                      <div className="px-4 py-2 bg-slate-50/70 border-b border-slate-100 text-[11px] font-mono text-slate-600 flex flex-wrap gap-x-6 gap-y-1">
-                        {resItem.pdf_saved_path && (
-                          <div className="[overflow-wrap:anywhere]">
-                            PDF Saved: {resItem.pdf_saved_path}
-                          </div>
-                        )}
-                        {resItem.excel_saved_path && (
-                          <div className="[overflow-wrap:anywhere]">
-                            Excel Saved: {resItem.excel_saved_path}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {(resItem.rows || []).length > 8 && (
-                      <div className="px-4 py-2 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] text-slate-500">
-                          Showing {Math.min(filteredRows.length, 200)} of {filteredRows.length} rows
-                        </span>
-                        <input
-                          type="text"
-                          value={resultSearchById[resItem.id] || ''}
-                          onChange={(e) =>
-                            setResultSearchById((prev) => ({
-                              ...prev,
-                              [resItem.id]: e.target.value,
-                            }))
-                          }
-                          placeholder="Search beneficiary / ID / status..."
-                          className="text-xs px-2.5 py-1 border border-slate-300 rounded-lg w-full sm:w-64"
-                        />
-                      </div>
-                    )}
-
-                    <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
-                      {resItem.headers && resItem.headers.length > 0 ? (
-                        <table className="w-full text-xs text-left border-collapse">
-                          <thead className="bg-slate-100 text-slate-700 sticky top-0">
-                            <tr>
-                              {resItem.headers.map((h, hi) => (
-                                <th
-                                  key={hi}
-                                  className="px-3.5 py-2 border-b border-slate-200 font-bold whitespace-nowrap"
-                                >
-                                  {h}
-                                </th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {filteredRows.slice(0, 200).map((row, ri) => (
-                              <tr
-                                key={ri}
-                                className={
-                                  String(row[0] || '').toLowerCase() === 'total'
-                                    ? 'bg-indigo-50/70 font-bold text-slate-900'
-                                    : 'hover:bg-slate-50'
-                                }
-                              >
-                                {row.map((cell, ci) => (
-                                  <td
-                                    key={ci}
-                                    className="px-3.5 py-2 whitespace-nowrap text-slate-800"
-                                  >
-                                    {cell}
-                                  </td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      ) : (
-                        <div className="p-4 text-xs text-slate-500">
-                          No summary rows were returned for this date/manifest.
-                        </div>
-                      )}
-                    </div>
+                    <label className="block font-extrabold text-slate-900">
+                      {site.site_name} Server — Status Source Report
+                    </label>
+                    <select
+                      value={statusSourceDrafts[site.id] || ''}
+                      onChange={(e) =>
+                        setStatusSourceDrafts((prev) => ({
+                          ...prev,
+                          [site.id]: e.target.value,
+                        }))
+                      }
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                    >
+                      <option value="">
+                        Auto-Detect (Recommended: Details Beneficiary Report 2025 / Details Beneficiary Reports)
+                      </option>
+                      {siteReports.map((rep) => (
+                        <option key={rep.id} value={rep.report_name}>
+                          {rep.report_name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 );
               })}
-            </div>
-          )}
-        </div>
-      </div>
 
-      {/* GLOBAL REPORT VISIBILITY & SEQUENCE MANAGER MODAL */}
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={savingStatusSources}
+                  onClick={() => setStatusSettingsOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingStatusSources}
+                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold disabled:opacity-50"
+                >
+                  {savingStatusSources ? 'Saving...' : 'Save Status Sources'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* GLOBAL REPORT MANAGER MODAL */}
       {manageReportsOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
@@ -2501,10 +3093,11 @@ export default function DpLiveDashboardPage() {
             <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-bold">
-                  Manage Report List — {siteNameById(selectedSiteId)} (Global)
+                  Manage Report List —{' '}
+                  {isAllPortals ? 'All Portals' : siteNameById(selectedSiteId)}
                 </h3>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Hide unused reports or drag / move rows up &amp; down. Saved globally to database for all devices.
+                  Hide unused reports or move rows up &amp; down globally.
                 </p>
               </div>
               <button
@@ -2518,7 +3111,7 @@ export default function DpLiveDashboardPage() {
 
             <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
               <span className="text-slate-600">
-                Total: <strong>{allPortalReports.length}</strong> • Visible:{' '}
+                Total: <strong>{allScopedReports.length}</strong> • Visible:{' '}
                 <strong className="text-emerald-700">{visiblePortalReports.length}</strong> •
                 Hidden: <strong className="text-amber-700">{hiddenReportsCount}</strong>
               </span>
@@ -2534,84 +3127,67 @@ export default function DpLiveDashboardPage() {
             </div>
 
             <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
-              {allPortalReports.map((rep, idx) => {
-                const isSum = isDirectSummaryReport(rep);
-                return (
-                  <div
-                    key={rep.id}
-                    draggable
-                    onDragStart={() => setDragReportId(rep.id)}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={() => handleReportDrop(rep.id)}
-                    className={`px-5 py-3 flex items-center justify-between gap-3 text-xs cursor-move ${
-                      rep.is_hidden ? 'bg-slate-50 opacity-65' : 'bg-white hover:bg-slate-50/70'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                      <span className="text-slate-400 font-bold select-none">☰ #{idx + 1}</span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`font-bold ${
-                              rep.is_hidden ? 'line-through text-slate-500' : 'text-slate-900'
-                            }`}
-                          >
-                            {rep.report_name}
-                          </span>
-                          {isSum && (
-                            <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-purple-100 text-purple-800">
-                              Summary
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-[10px] text-slate-400">
-                          {manifestCountByReportId.get(rep.id) || 0} manifests • Date:{' '}
-                          {rep.date_mode}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleMoveReportStep(rep.id, -1)}
-                        disabled={idx === 0}
-                        className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-30 font-bold"
-                        title="Move Up"
-                      >
-                        ↑
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleMoveReportStep(rep.id, 1)}
-                        disabled={idx === allPortalReports.length - 1}
-                        className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-30 font-bold"
-                        title="Move Down"
-                      >
-                        ↓
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleToggleHideReport(rep)}
-                        className={`px-3 py-1 rounded-lg font-bold border ${
-                          rep.is_hidden
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                            : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+              {allScopedReports.map((rep, idx) => (
+                <div
+                  key={rep.id}
+                  draggable
+                  onDragStart={() => setDragReportId(rep.id)}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={() => handleReportDrop(rep.id)}
+                  className={`px-5 py-3 flex items-center justify-between gap-3 text-xs cursor-move ${
+                    rep.is_hidden ? 'bg-slate-50 opacity-65' : 'bg-white hover:bg-slate-50/70'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <span className="text-slate-400 font-bold select-none">☰ #{idx + 1}</span>
+                    <div className="min-w-0 flex-1">
+                      <span
+                        className={`font-bold ${
+                          rep.is_hidden ? 'line-through text-slate-500' : 'text-slate-900'
                         }`}
                       >
-                        {rep.is_hidden ? 'Show' : 'Hide'}
-                      </button>
+                        [{siteNameById(rep.site_id)}] {rep.report_name}
+                      </span>
                     </div>
                   </div>
-                );
-              })}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleMoveReportStep(rep.id, -1)}
+                      disabled={idx === 0}
+                      className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-30 font-bold"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleMoveReportStep(rep.id, 1)}
+                      disabled={idx === allScopedReports.length - 1}
+                      className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-30 font-bold"
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleHideReport(rep)}
+                      className={`px-3 py-1 rounded-lg font-bold border ${
+                        rep.is_hidden
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                          : 'bg-slate-100 text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      {rep.is_hidden ? 'Show' : 'Hide'}
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
 
             <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
               <button
                 type="button"
                 onClick={() => setManageReportsOpen(false)}
-                className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-bold hover:bg-slate-800"
+                className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-bold"
               >
                 Done
               </button>
@@ -2648,7 +3224,7 @@ export default function DpLiveDashboardPage() {
                 type="text"
                 value={presetNameInput}
                 onChange={(e) => setPresetNameInput(e.target.value)}
-                placeholder="e.g., Daily All Camps LPG Summary"
+                placeholder="e.g., Daily All Camps LPG & NFI"
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                 required
                 autoFocus
@@ -2673,7 +3249,7 @@ export default function DpLiveDashboardPage() {
         </div>
       )}
 
-      {/* MASTER PASSWORD PROTECTED INTERACTIVE DELETE MODAL */}
+      {/* MASTER PASSWORD PROTECTED DELETE MODAL */}
       {deleteModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
@@ -2697,7 +3273,7 @@ export default function DpLiveDashboardPage() {
                 type="button"
                 onClick={closeDeleteModal}
                 disabled={deleteSubmitting}
-                className="text-rose-700 hover:text-rose-950 font-bold text-sm px-2 py-1 rounded hover:bg-rose-100"
+                className="text-rose-700 font-bold text-sm px-2 py-1"
               >
                 ✕
               </button>
@@ -2705,20 +3281,15 @@ export default function DpLiveDashboardPage() {
 
             {deleteModalStep === 1 ? (
               <form onSubmit={handleVerifyDeletePassword} className="p-5 space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Enter Master Password to Access Delete Action
-                  </label>
-                  <input
-                    type="password"
-                    value={deleteModalPass}
-                    onChange={(e) => setDeleteModalPass(e.target.value)}
-                    placeholder="Enter master password..."
-                    autoFocus
-                    required
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500"
-                  />
-                </div>
+                <input
+                  type="password"
+                  value={deleteModalPass}
+                  onChange={(e) => setDeleteModalPass(e.target.value)}
+                  placeholder="Enter master password..."
+                  autoFocus
+                  required
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
                 {deleteModalError && (
                   <p className="text-xs text-rose-600 font-semibold">{deleteModalError}</p>
                 )}
@@ -2733,7 +3304,7 @@ export default function DpLiveDashboardPage() {
                   <button
                     type="submit"
                     disabled={deleteSubmitting}
-                    className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50"
+                    className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold disabled:opacity-50"
                   >
                     {deleteSubmitting ? 'Verifying...' : 'Verify & Continue ->'}
                   </button>
@@ -2743,31 +3314,22 @@ export default function DpLiveDashboardPage() {
               <>
                 <div className="p-5 overflow-y-auto space-y-3 flex-1">
                   {deleteModal.previewLines.length > 0 && (
-                    <div className="space-y-1.5">
-                      <span className="text-xs font-bold text-slate-700">
-                        Item(s) to be deleted ({deleteModal.previewLines.length}):
-                      </span>
-                      <div className="border border-slate-200 rounded-xl bg-slate-50 max-h-48 overflow-y-auto divide-y divide-slate-100">
-                        {deleteModal.previewLines.map((line, i) => (
-                          <div
-                            key={i}
-                            className="px-3 py-1.5 text-xs text-slate-700 [overflow-wrap:anywhere]"
-                          >
-                            {line}
-                          </div>
-                        ))}
-                      </div>
+                    <div className="border border-slate-200 rounded-xl bg-slate-50 max-h-48 overflow-y-auto divide-y divide-slate-100">
+                      {deleteModal.previewLines.map((line, i) => (
+                        <div
+                          key={i}
+                          className="px-3 py-1.5 text-xs text-slate-700 [overflow-wrap:anywhere]"
+                        >
+                          {line}
+                        </div>
+                      ))}
                     </div>
                   )}
 
                   {deleteModal.requireTypedDelete && (
                     <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 space-y-2">
                       <label className="block text-xs font-semibold text-rose-900">
-                        Type{' '}
-                        <code className="px-1.5 py-0.5 rounded bg-white border border-rose-300">
-                          DELETE
-                        </code>{' '}
-                        below to confirm bulk deletion:
+                        Type <code className="px-1.5 py-0.5 rounded bg-white">DELETE</code> below:
                       </label>
                       <input
                         type="text"
