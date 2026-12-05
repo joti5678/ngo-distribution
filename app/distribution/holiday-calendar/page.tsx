@@ -11,7 +11,10 @@ import {
   ChevronRight,
   Download,
   FileSpreadsheet,
+  FileText,
   Filter,
+  LayoutGrid,
+  List,
   Lock,
   PlusCircle,
   Settings,
@@ -23,17 +26,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import { createClient } from '@supabase/supabase-js';
 import * as XLSX from 'xlsx';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
 import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 interface DpItem {
   id: string;
@@ -77,22 +76,16 @@ function getTodayGmt6(): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-function parseAssignedDpIds(rawIds: any): string[] {
-  let dpIds: string[] = [];
-  if (typeof rawIds === 'string') {
-    try {
-      const parsed = JSON.parse(rawIds);
-      if (Array.isArray(parsed)) dpIds = parsed;
-      else if (parsed) dpIds = [String(parsed)];
-    } catch {
-      dpIds = rawIds.includes(',') ? rawIds.split(',') : [rawIds];
-    }
-  } else if (Array.isArray(rawIds)) {
-    dpIds = rawIds;
-  } else if (rawIds && typeof rawIds === 'object') {
-    dpIds = Object.values(rawIds);
-  }
-  return Array.from(new Set(dpIds.map((id) => String(id).trim()).filter(Boolean)));
+function getGmt6NowDisplay(): string {
+  const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const yyyy = nowGmt6.getUTCFullYear();
+  const mm = String(nowGmt6.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(nowGmt6.getUTCDate()).padStart(2, '0');
+  const hh24 = nowGmt6.getUTCHours();
+  const min = String(nowGmt6.getUTCMinutes()).padStart(2, '0');
+  const ampm = hh24 >= 12 ? 'PM' : 'AM';
+  const hh12 = String(hh24 % 12 || 12).padStart(2, '0');
+  return `${dd}/${mm}/${yyyy}, ${hh12}:${min} ${ampm}`;
 }
 
 function formatDateString(y: number, m1To12: number, d: number): string {
@@ -133,6 +126,12 @@ function getDayName(isoDate: string): string {
   });
 }
 
+function getDayOfWeekUtc(isoDate: string): number {
+  const [y, m, d] = String(isoDate || '').split('-').map(Number);
+  if (!y || !m || !d) return 0;
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+
 function getMonthTitle(y: number, m1To12: number): string {
   const dt = new Date(Date.UTC(y, m1To12 - 1, 1));
   return dt.toLocaleDateString('en-US', {
@@ -153,7 +152,6 @@ function getMonthShort(y: number, m1To12: number): string {
 function normalizeExcelDate(rawVal: any): string {
   if (rawVal === undefined || rawVal === null || rawVal === '') return '';
   if (typeof rawVal === 'number' && rawVal > 20000) {
-    // Convert Excel serial date number safely to YYYY-MM-DD
     const utcMs = Math.round((rawVal - 25569) * 86400 * 1000);
     const dt = new Date(utcMs);
     if (!isNaN(dt.getTime())) {
@@ -175,14 +173,108 @@ function normalizeExcelDate(rawVal: any): string {
   return str;
 }
 
+// প্রতিদিনের জন্য আলাদা স্পোর্টি কালার প্যাটার্ন (Day Cards View)
+function getSportyDayCardStyle(params: {
+  dayOfWeek: number;
+  isToday: boolean;
+  isPublicHoliday: boolean;
+  isWeekend: boolean;
+  isWorkingOverride: boolean;
+  isOverachieved: boolean;
+}): { cardCls: string; badgeCls: string } {
+  const {
+    dayOfWeek,
+    isToday,
+    isPublicHoliday,
+    isWeekend,
+    isWorkingOverride,
+    isOverachieved,
+  } = params;
+
+  let cardCls = '';
+  let badgeCls = '';
+
+  if (isPublicHoliday) {
+    cardCls =
+      'bg-gradient-to-br from-rose-50 via-pink-50/70 to-red-50/80 border-rose-300 border-t-4 border-t-rose-500';
+    badgeCls = 'bg-gradient-to-br from-rose-600 to-pink-600 text-white shadow-sm';
+  } else if (isWeekend) {
+    cardCls =
+      'bg-gradient-to-br from-amber-50 via-orange-50/50 to-yellow-50/80 border-amber-300 border-t-4 border-t-amber-500';
+    badgeCls = 'bg-gradient-to-br from-amber-500 to-orange-500 text-white shadow-sm';
+  } else if (isOverachieved) {
+    cardCls =
+      'bg-gradient-to-br from-emerald-50 via-teal-50/70 to-cyan-50/80 border-emerald-300 border-t-4 border-t-emerald-500';
+    badgeCls = 'bg-gradient-to-br from-emerald-600 to-teal-600 text-white shadow-sm';
+  } else if (isWorkingOverride) {
+    cardCls =
+      'bg-gradient-to-br from-teal-50 via-emerald-50/60 to-white border-teal-300 border-t-4 border-t-teal-500';
+    badgeCls = 'bg-gradient-to-br from-teal-600 to-emerald-600 text-white shadow-sm';
+  } else {
+    // রবি থেকে শনি — প্রতিটি কর্মদিবসের জন্য আলাদা স্পোর্টি কালার প্যাটার্ন
+    const weekdayThemes: Record<number, { cardCls: string; badgeCls: string }> = {
+      0: {
+        // Sunday
+        cardCls:
+          'bg-gradient-to-br from-sky-50/90 via-white to-blue-50/80 border-sky-200 border-t-4 border-t-sky-500',
+        badgeCls: 'bg-gradient-to-br from-sky-600 to-blue-600 text-white shadow-sm',
+      },
+      1: {
+        // Monday
+        cardCls:
+          'bg-gradient-to-br from-indigo-50/90 via-white to-slate-50/80 border-indigo-200 border-t-4 border-t-indigo-500',
+        badgeCls: 'bg-gradient-to-br from-indigo-600 to-blue-700 text-white shadow-sm',
+      },
+      2: {
+        // Tuesday
+        cardCls:
+          'bg-gradient-to-br from-emerald-50/85 via-white to-teal-50/75 border-emerald-200 border-t-4 border-t-emerald-500',
+        badgeCls: 'bg-gradient-to-br from-emerald-600 to-teal-600 text-white shadow-sm',
+      },
+      3: {
+        // Wednesday
+        cardCls:
+          'bg-gradient-to-br from-cyan-50/90 via-white to-sky-50/75 border-cyan-200 border-t-4 border-t-cyan-500',
+        badgeCls: 'bg-gradient-to-br from-cyan-600 to-sky-700 text-white shadow-sm',
+      },
+      4: {
+        // Thursday
+        cardCls:
+          'bg-gradient-to-br from-violet-50/90 via-white to-fuchsia-50/75 border-violet-200 border-t-4 border-t-violet-500',
+        badgeCls: 'bg-gradient-to-br from-violet-600 to-purple-700 text-white shadow-sm',
+      },
+      5: {
+        // Friday (if marked working)
+        cardCls:
+          'bg-gradient-to-br from-orange-50/85 via-white to-amber-50/75 border-orange-200 border-t-4 border-t-orange-500',
+        badgeCls: 'bg-gradient-to-br from-orange-500 to-amber-600 text-white shadow-sm',
+      },
+      6: {
+        // Saturday (if marked working)
+        cardCls:
+          'bg-gradient-to-br from-blue-50/85 via-white to-indigo-50/75 border-blue-200 border-t-4 border-t-blue-500',
+        badgeCls: 'bg-gradient-to-br from-blue-600 to-indigo-700 text-white shadow-sm',
+      },
+    };
+    const picked = weekdayThemes[dayOfWeek] || weekdayThemes[0];
+    cardCls = picked.cardCls;
+    badgeCls = picked.badgeCls;
+  }
+
+  if (isToday) {
+    cardCls += ' ring-2 ring-indigo-600 shadow-md';
+    badgeCls = 'bg-gradient-to-br from-indigo-600 via-blue-600 to-cyan-500 text-white shadow-md';
+  }
+
+  return { cardCls, badgeCls };
+}
+
 export default function HolidayCalendarAdvanced() {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const settingsSectionRef = useRef<HTMLDivElement>(null);
 
-  // User Scope (Assigned DP Restriction)
-  const [scopeReady, setScopeReady] = useState(false);
-  const [dpScopeParam, setDpScopeParam] = useState<string>('NONE-NO-ACCESS');
+  // সার্ভার-ভেরিফাইড ইউজার স্কোপ
   const [noDpAssigned, setNoDpAssigned] = useState(false);
 
   // GMT+6 Calendar State
@@ -190,12 +282,17 @@ export default function HolidayCalendarAdvanced() {
   const [viewYear, setViewYear] = useState<number>(0);
   const [viewMonth, setViewMonth] = useState<number>(0); // 1 - 12
 
+  // Responsive View Mode ('grid' | 'cards') + Cards Quick Filter
+  const [viewMode, setViewMode] = useState<'grid' | 'cards'>('grid');
+  const [cardFilter, setCardFilter] = useState<'all' | 'targets' | 'achieved' | 'holidays'>('all');
+
   // Data States
   const [fetching, setFetching] = useState(true);
   const [mutating, setMutating] = useState(false);
   const [exportingExcel, setExportingExcel] = useState(false);
   const [holidays, setHolidays] = useState<HolidayRecord[]>([]);
   const [dailyStats, setDailyStats] = useState<Record<string, Record<string, DayBucket>>>({});
+  const [monthlyBacklogs, setMonthlyBacklogs] = useState<Record<string, number>>({ ALL: 0 });
   const [systemDps, setSystemDps] = useState<DpItem[]>([]);
   const [selectedDp, setSelectedDp] = useState<string>('ALL');
 
@@ -226,86 +323,44 @@ export default function HolidayCalendarAdvanced() {
     setTimeout(() => setNotice(null), 5500);
   };
 
-  // 1. Initialize GMT+6 date + resolve user assigned_dp_ids
+  // ১. GMT+6 আজকের তারিখ সেট
   useEffect(() => {
     const today = getTodayGmt6();
     const [y, m] = today.split('-').map(Number);
     setTodayGmt6(today);
     setViewYear(y);
     setViewMonth(m);
-
-    const resolveScope = async () => {
-      try {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        const sessionStr =
-          typeof window !== 'undefined' ? localStorage.getItem('user_session') : null;
-        const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-        let profile: any = null;
-        if (user) {
-          const { data } = await supabase
-            .from('profiles')
-            .select('role, assigned_dp_ids')
-            .eq('id', user.id)
-            .maybeSingle();
-          profile = data;
-        }
-
-        const roleStr = String(profile?.role || sessionUser?.role || '').toUpperCase();
-        const isSuperAdmin =
-          roleStr === 'SUPER ADMIN' || roleStr === 'ADMIN' || roleStr.includes('WEB ADMIN');
-
-        if (isSuperAdmin) {
-          setDpScopeParam('');
-          setNoDpAssigned(false);
-        } else {
-          const cleanIds = parseAssignedDpIds(
-            profile?.assigned_dp_ids ?? sessionUser?.assigned_dp_ids ?? []
-          );
-          if (cleanIds.length > 0) {
-            setDpScopeParam(cleanIds.join(','));
-            setNoDpAssigned(false);
-          } else {
-            setDpScopeParam('NONE-NO-ACCESS');
-            setNoDpAssigned(true);
-          }
-        }
-      } catch (err) {
-        console.error('Error resolving DP scope:', err);
-        setDpScopeParam('NONE-NO-ACCESS');
-        setNoDpAssigned(true);
-      } finally {
-        setScopeReady(true);
-      }
-    };
-
-    resolveScope();
   }, []);
 
-  // 2. Fetch Calendar Data via Secure Server API
+  // ২. সিকিউর সার্ভার API থেকে ক্যালেন্ডার ও ব্যাকলগ ডেটা লোড
   const fetchCalendarData = useCallback(async () => {
-    if (!scopeReady || !viewYear || !viewMonth) return;
+    if (!viewYear || !viewMonth) return;
     setFetching(true);
     try {
       const params = new URLSearchParams({
         year: String(viewYear),
         month: String(viewMonth),
       });
-      if (dpScopeParam) params.set('dpIds', dpScopeParam);
 
       const res = await fetch(`/api/dp/holiday-calendar?${params.toString()}`, {
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load calendar data');
 
       if (data.today_gmt6) setTodayGmt6(data.today_gmt6);
+      setNoDpAssigned(Boolean(data.no_dp_assigned || data.auth_user?.no_dp_assigned));
+
       const allowedDps: DpItem[] = data.distribution_points || [];
       setSystemDps(allowedDps);
       setHolidays(data.holidays || []);
       setDailyStats(data.daily_stats || {});
+      setMonthlyBacklogs(data.monthly_backlogs || { ALL: 0 });
 
       setSelectedDp((prev) => {
         if (allowedDps.length === 0) return 'ALL';
@@ -319,7 +374,7 @@ export default function HolidayCalendarAdvanced() {
     } finally {
       setFetching(false);
     }
-  }, [scopeReady, dpScopeParam, viewYear, viewMonth]);
+  }, [viewYear, viewMonth]);
 
   useEffect(() => {
     fetchCalendarData();
@@ -385,13 +440,13 @@ export default function HolidayCalendarAdvanced() {
     }
   };
 
-  // Monthly Statistics (Working Days, Weekends, Holidays, Monthly LPG Target vs Achieved)
+  // Monthly Statistics (Daily Targets + Monthly Backlog = Grand Monthly Target)
   const monthSummary = useMemo(() => {
     let workingDays = 0;
     let weekends = 0;
     let publicHolidays = 0;
     let maxTarget = 0;
-    let totalMonthlyTarget = 0;
+    let totalDailyTarget = 0;
     let totalMonthlyAchieved = 0;
 
     if (!viewYear || !viewMonth) {
@@ -400,8 +455,12 @@ export default function HolidayCalendarAdvanced() {
         weekends,
         publicHolidays,
         maxTarget,
-        totalMonthlyTarget,
+        totalDailyTarget,
+        monthlyBacklog: 0,
+        grandMonthlyTarget: 0,
         totalMonthlyAchieved,
+        monthlyRemaining: 0,
+        monthlyOverachieved: 0,
         monthlyPct: 0,
       };
     }
@@ -419,13 +478,17 @@ export default function HolidayCalendarAdvanced() {
 
       const b = dailyStats[ds]?.[selectedDp] || EMPTY_BUCKET;
       if (b.target > maxTarget) maxTarget = b.target;
-      totalMonthlyTarget += b.target;
+      totalDailyTarget += b.target;
       totalMonthlyAchieved += b.lpg_achieved_hh || b.lpg_achieved_qty;
     }
 
+    const monthlyBacklog = Math.max(0, Number(monthlyBacklogs[selectedDp] || 0));
+    const grandMonthlyTarget = totalDailyTarget + monthlyBacklog;
+    const monthlyRemaining = Math.max(0, grandMonthlyTarget - totalMonthlyAchieved);
+    const monthlyOverachieved = Math.max(0, totalMonthlyAchieved - grandMonthlyTarget);
     const monthlyPct =
-      totalMonthlyTarget > 0
-        ? Math.min(100, Math.round((totalMonthlyAchieved / totalMonthlyTarget) * 1000) / 10)
+      grandMonthlyTarget > 0
+        ? Math.round((totalMonthlyAchieved / grandMonthlyTarget) * 1000) / 10
         : 0;
 
     return {
@@ -433,11 +496,15 @@ export default function HolidayCalendarAdvanced() {
       weekends,
       publicHolidays,
       maxTarget,
-      totalMonthlyTarget,
+      totalDailyTarget,
+      monthlyBacklog,
+      grandMonthlyTarget,
       totalMonthlyAchieved,
+      monthlyRemaining,
+      monthlyOverachieved,
       monthlyPct,
     };
-  }, [viewYear, viewMonth, daysInMonth, holidayByDate, dailyStats, selectedDp]);
+  }, [viewYear, viewMonth, daysInMonth, holidayByDate, dailyStats, monthlyBacklogs, selectedDp]);
 
   const currentMonthHolidays = useMemo(() => {
     if (!viewYear || !viewMonth) return [];
@@ -453,6 +520,10 @@ export default function HolidayCalendarAdvanced() {
       cache: 'no-store',
       body: JSON.stringify({ action, payload, masterPassword: passwordToUse }),
     });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Action failed');
     return data;
@@ -553,7 +624,7 @@ export default function HolidayCalendarAdvanced() {
     ]);
   };
 
-  // Styled Excel Export for Current Month's DP Calendar (Target vs Achievement)
+  // Styled Excel Export (Includes Monthly Backlog Row before Grand Total + LPG Refill Distributed + Overachieved)
   const exportMonthCalendarExcel = async () => {
     if (!viewYear || !viewMonth) return;
     setExportingExcel(true);
@@ -565,23 +636,35 @@ export default function HolidayCalendarAdvanced() {
           : systemDps.find((d) => d.id === selectedDp)?.name || 'Selected DP';
 
       const cols: StyledExcelColumn[] = [
-        { key: 'date', header: 'Date', width: 14, align: 'center' },
+        { key: 'date', header: 'Date', width: 15, align: 'center' },
         { key: 'day', header: 'Day', width: 13, align: 'center' },
         { key: 'status', header: 'Day Status', width: 24, align: 'left' },
         { key: 'shift', header: 'Shift Info', width: 22, align: 'center' },
         { key: 'target', header: 'LPG Target', width: 14, align: 'right', numFmt: '#,##0' },
-        { key: 'achieved', header: 'LPG Achieved', width: 14, align: 'right', numFmt: '#,##0' },
+        {
+          key: 'achieved',
+          header: 'LPG Refill Distributed',
+          width: 20,
+          align: 'right',
+          numFmt: '#,##0',
+        },
         { key: 'remaining', header: 'Remaining', width: 14, align: 'right', numFmt: '#,##0' },
+        {
+          key: 'overachieved',
+          header: 'Overachieved (+)',
+          width: 17,
+          align: 'right',
+          numFmt: '+#,##0;-#,##0;0',
+        },
         {
           key: 'pct',
           header: 'Achievement %',
-          width: 15,
+          width: 16,
           align: 'right',
           numFmt: '0.0%',
           isProgressBar: true,
           progressColor: 'FF059669',
         },
-        { key: 'nfi_qty', header: 'NFI Dist. Qty', width: 14, align: 'right', numFmt: '#,##0' },
       ];
 
       const firstDataRow = 5;
@@ -618,16 +701,39 @@ export default function HolidayCalendarAdvanced() {
           shift: shiftText,
           target: b.target,
           achieved,
-          remaining: { formula: `MAX(0,E${rNum}-F${rNum})`, result: Math.max(0, b.target - achieved) },
-          pct: {
-            formula: `IF(E${rNum}>0,MIN(1,F${rNum}/E${rNum}),0)`,
-            result: b.target > 0 ? Math.min(1, achieved / b.target) : 0,
+          remaining: {
+            formula: `MAX(0,E${rNum}-F${rNum})`,
+            result: Math.max(0, b.target - achieved),
           },
-          nfi_qty: b.nfi_achieved_qty,
+          overachieved: {
+            formula: `MAX(0,F${rNum}-E${rNum})`,
+            result: Math.max(0, achieved - b.target),
+          },
+          pct: {
+            formula: `IF(E${rNum}>0,F${rNum}/E${rNum},0)`,
+            result: b.target > 0 ? achieved / b.target : 0,
+          },
         });
       }
 
-      const lastRow = firstDataRow + excelRows.length - 1;
+      // Grand Total-এর ঠিক আগে Monthly Backlog রো যুক্ত
+      const backlogRowNum = firstDataRow + excelRows.length;
+      excelRows.push({
+        date: 'MONTHLY BACKLOG',
+        day: 'Pending HHs',
+        status: 'Carried-over Monthly Backlog',
+        shift: '-',
+        target: monthSummary.monthlyBacklog,
+        achieved: 0,
+        remaining: {
+          formula: `MAX(0,E${backlogRowNum}-F${backlogRowNum})`,
+          result: monthSummary.monthlyBacklog,
+        },
+        overachieved: 0,
+        pct: 0,
+      });
+
+      const lastRow = firstDataRow + excelRows.length - 1; // includes Backlog row
       const totRow = lastRow + 1;
 
       await exportStyledExcelWorkbook(
@@ -635,20 +741,20 @@ export default function HolidayCalendarAdvanced() {
         [
           {
             sheetName: monthLabel.slice(0, 31),
-            title: `DP Calendar — LPG Target & Achievement (${monthLabel})`,
-            subtitle: `Location: ${dpLabel}  |  Working Days: ${monthSummary.workingDays}  |  Weekends: ${monthSummary.weekends}  |  Holidays: ${monthSummary.publicHolidays}`,
+            title: `DP Calendar — LPG Refill Target & Distribution (${monthLabel})`,
+            subtitle: `Location: ${dpLabel}  |  Daily Target: ${monthSummary.totalDailyTarget.toLocaleString()} + Backlog: ${monthSummary.monthlyBacklog.toLocaleString()} = ${monthSummary.grandMonthlyTarget.toLocaleString()}  |  Working Days: ${monthSummary.workingDays}  |  Weekends: ${monthSummary.weekends}  |  Holidays: ${monthSummary.publicHolidays}`,
             columns: cols,
             rows: excelRows,
             totalsRow: {
-              date: 'TOTAL',
-              day: `${daysInMonth} Days`,
-              status: '',
+              date: 'GRAND TOTAL',
+              day: `${daysInMonth} Days + Backlog`,
+              status: 'Daily Targets + Monthly Backlog',
               shift: '',
               target: { formula: `SUM(E${firstDataRow}:E${lastRow})` },
               achieved: { formula: `SUM(F${firstDataRow}:F${lastRow})` },
               remaining: { formula: `MAX(0,E${totRow}-F${totRow})` },
-              pct: { formula: `IF(E${totRow}>0,MIN(1,F${totRow}/E${totRow}),0)` },
-              nfi_qty: { formula: `SUM(I${firstDataRow}:I${lastRow})` },
+              overachieved: { formula: `MAX(0,F${totRow}-E${totRow})` },
+              pct: { formula: `IF(E${totRow}>0,F${totRow}/E${totRow},0)` },
             },
           },
         ]
@@ -658,7 +764,180 @@ export default function HolidayCalendarAdvanced() {
     }
   };
 
-  // Excel Upload Handler (Reads locally, verifies & saves on Server API)
+  // PDF Export (Daily Table + Daily Subtotal + Monthly Backlog + Grand Total)
+  const exportMonthCalendarPDF = () => {
+    if (!viewYear || !viewMonth) return;
+    const monthLabel = getMonthTitle(viewYear, viewMonth);
+    const dpLabel =
+      selectedDp === 'ALL'
+        ? `All Locations (${systemDps.length} DPs)`
+        : systemDps.find((d) => d.id === selectedDp)?.name || 'Selected DP';
+
+    const doc = new jsPDF('landscape');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(14);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`DP Calendar — LPG Refill Target & Distribution (${monthLabel})`, 14, 15);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(71, 85, 105);
+    doc.text(
+      `Location: ${dpLabel}  |  Target: ${monthSummary.totalDailyTarget.toLocaleString()} + Backlog: ${monthSummary.monthlyBacklog.toLocaleString()} = ${monthSummary.grandMonthlyTarget.toLocaleString()}  |  LPG Refill Distributed: ${monthSummary.totalMonthlyAchieved.toLocaleString()} (${monthSummary.monthlyPct}%)`,
+      14,
+      21
+    );
+    doc.setFontSize(8);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Working Days: ${monthSummary.workingDays}  |  Weekends: ${monthSummary.weekends}  |  Public Holidays: ${monthSummary.publicHolidays}  |  Generated (GMT+6): ${getGmt6NowDisplay()}`,
+      14,
+      26
+    );
+
+    const bodyRows: any[] = [];
+    for (let d = 1; d <= daysInMonth; d++) {
+      const ds = formatDateString(viewYear, viewMonth, d);
+      const hRec = holidayByDate.get(ds);
+      const incoming = shiftedIncomingByDate.get(ds) || [];
+      const b = dailyStats[ds]?.[selectedDp] || EMPTY_BUCKET;
+      const achieved = b.lpg_achieved_hh || b.lpg_achieved_qty;
+      const remaining = Math.max(0, b.target - achieved);
+      const over = Math.max(0, achieved - b.target);
+      const pctNum =
+        b.target > 0
+          ? Math.round((achieved / b.target) * 1000) / 10
+          : achieved > 0
+          ? 100
+          : 0;
+
+      let statusText = 'Working Day';
+      if (hRec) {
+        statusText = hRec.description.includes('[Working Day]')
+          ? `${hRec.description.replace(' [Working Day]', '')} (Working)`
+          : hRec.description;
+      }
+
+      let shiftText = '-';
+      if (hRec?.shift_to_date && hRec.shift_to_date !== ds) {
+        shiftText = `Shifted -> ${formatShortDate(hRec.shift_to_date)}`;
+      } else if (incoming.length > 0) {
+        shiftText = `From ${incoming.map((x) => formatShortDate(x.holiday_date)).join(', ')}`;
+      }
+
+      const balanceText =
+        over > 0 ? `Overachieved +${over.toLocaleString()}` : remaining.toLocaleString();
+
+      bodyRows.push([
+        formatShortDate(ds),
+        getDayName(ds),
+        statusText,
+        shiftText,
+        b.target.toLocaleString(),
+        achieved.toLocaleString(),
+        balanceText,
+        b.target > 0 || achieved > 0 ? `${pctNum}%` : '-',
+      ]);
+    }
+
+    // Daily Subtotal, Monthly Backlog & Grand Total Rows
+    const dailyOver = Math.max(0, monthSummary.totalMonthlyAchieved - monthSummary.totalDailyTarget);
+    const dailyRem = Math.max(0, monthSummary.totalDailyTarget - monthSummary.totalMonthlyAchieved);
+    const dailyPct =
+      monthSummary.totalDailyTarget > 0
+        ? Math.round((monthSummary.totalMonthlyAchieved / monthSummary.totalDailyTarget) * 1000) /
+          10
+        : 0;
+
+    const dailySubtotalIdx = bodyRows.length;
+    bodyRows.push([
+      'DAILY SUBTOTAL',
+      `${daysInMonth} Days`,
+      `Working: ${monthSummary.workingDays} | Off: ${monthSummary.weekends + monthSummary.publicHolidays}`,
+      '-',
+      monthSummary.totalDailyTarget.toLocaleString(),
+      monthSummary.totalMonthlyAchieved.toLocaleString(),
+      dailyOver > 0 ? `Overachieved +${dailyOver.toLocaleString()}` : dailyRem.toLocaleString(),
+      `${dailyPct}%`,
+    ]);
+
+    const backlogIdx = bodyRows.length;
+    bodyRows.push([
+      'MONTHLY BACKLOG',
+      'Pending HHs',
+      'Carried-over Monthly Backlog',
+      '-',
+      monthSummary.monthlyBacklog.toLocaleString(),
+      '0',
+      monthSummary.monthlyBacklog.toLocaleString(),
+      '-',
+    ]);
+
+    const grandTotalIdx = bodyRows.length;
+    bodyRows.push([
+      'GRAND TOTAL',
+      'Daily + Backlog',
+      `${monthSummary.totalDailyTarget.toLocaleString()} + ${monthSummary.monthlyBacklog.toLocaleString()}`,
+      '-',
+      monthSummary.grandMonthlyTarget.toLocaleString(),
+      monthSummary.totalMonthlyAchieved.toLocaleString(),
+      monthSummary.monthlyOverachieved > 0
+        ? `Overachieved +${monthSummary.monthlyOverachieved.toLocaleString()}`
+        : monthSummary.monthlyRemaining.toLocaleString(),
+      `${monthSummary.monthlyPct}%`,
+    ]);
+
+    autoTable(doc, {
+      head: [
+        [
+          'Date',
+          'Day',
+          'Day Status',
+          'Shift Info',
+          'LPG Target',
+          'LPG Refill Distributed',
+          'Remaining / Overachieved',
+          'Ach. %',
+        ],
+      ],
+      body: bodyRows,
+      startY: 31,
+      theme: 'grid',
+      styles: { fontSize: 7.5, cellPadding: 2.2, textColor: [15, 23, 42] },
+      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: {
+        4: { halign: 'right', fontStyle: 'bold' },
+        5: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105] },
+        6: { halign: 'right', fontStyle: 'bold' },
+        7: { halign: 'right', fontStyle: 'bold' },
+      },
+      didParseCell: (data) => {
+        if (data.section !== 'body') return;
+        const rowIdx = data.row.index;
+        const cellText = String(data.cell.raw || '');
+        if (data.column.index === 6 && cellText.startsWith('Overachieved')) {
+          data.cell.styles.textColor = [5, 150, 105];
+          data.cell.styles.fontStyle = 'bold';
+        }
+        if (rowIdx === dailySubtotalIdx) {
+          data.cell.styles.fillColor = [241, 245, 249];
+          data.cell.styles.fontStyle = 'bold';
+        } else if (rowIdx === backlogIdx) {
+          data.cell.styles.fillColor = [254, 243, 199];
+          data.cell.styles.textColor = [146, 64, 14];
+          data.cell.styles.fontStyle = 'bold';
+        } else if (rowIdx === grandTotalIdx) {
+          data.cell.styles.fillColor = [30, 27, 75];
+          data.cell.styles.textColor = [255, 255, 255];
+          data.cell.styles.fontStyle = 'bold';
+        }
+      },
+    });
+
+    doc.save(`DP_Calendar_${monthLabel.replace(/\s+/g, '_')}.pdf`);
+  };
+
+  // Excel Upload Handler
   const handleExcelUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -670,7 +949,6 @@ export default function HolidayCalendarAdvanced() {
         const rawSheet = wb.Sheets[wb.SheetNames[0]];
         const matrix = XLSX.utils.sheet_to_json(rawSheet, { header: 1 }) as any[][];
 
-        // Locate header row (works for both plain Excel and our Styled Excel template)
         const headerIdx = matrix.findIndex(
           (row) =>
             Array.isArray(row) &&
@@ -713,60 +991,108 @@ export default function HolidayCalendarAdvanced() {
     reader.readAsBinaryString(file);
   };
 
-  // Build Detailed Info Object for Any Hovered / Pinned Date
-  const getDayDetails = (dateStr: string) => {
-    const bucket = dailyStats[dateStr]?.[selectedDp] || EMPTY_BUCKET;
-    const holidayInfo = holidayByDate.get(dateStr) || null;
-    const incomingShifts = shiftedIncomingByDate.get(dateStr) || [];
-    const achieved = bucket.lpg_achieved_hh || bucket.lpg_achieved_qty;
-    const remaining = Math.max(0, bucket.target - achieved);
-    const pct =
-      bucket.target > 0
-        ? Math.min(100, Math.round((achieved / bucket.target) * 1000) / 10)
-        : achieved > 0
-        ? 100
-        : 0;
-    const isPastOrToday = Boolean(todayGmt6 && dateStr <= todayGmt6);
+  // Build Detailed Info Object for Any Date (Includes Overachieved Calculation)
+  const getDayDetails = useCallback(
+    (dateStr: string) => {
+      const bucket = dailyStats[dateStr]?.[selectedDp] || EMPTY_BUCKET;
+      const holidayInfo = holidayByDate.get(dateStr) || null;
+      const incomingShifts = shiftedIncomingByDate.get(dateStr) || [];
+      const achieved = bucket.lpg_achieved_hh || bucket.lpg_achieved_qty;
+      const remaining = Math.max(0, bucket.target - achieved);
+      const overachieved = Math.max(0, achieved - bucket.target);
+      const isOverachieved = achieved > bucket.target && achieved > 0;
+      const pct =
+        bucket.target > 0
+          ? Math.round((achieved / bucket.target) * 1000) / 10
+          : achieved > 0
+          ? 100
+          : 0;
+      const barPct = Math.min(100, pct);
+      const isPastOrToday = Boolean(todayGmt6 && dateStr <= todayGmt6);
 
-    const dpBreakdown =
-      selectedDp === 'ALL'
-        ? systemDps
-            .map((dp) => {
-              const b = dailyStats[dateStr]?.[dp.id] || EMPTY_BUCKET;
-              const dpAch = b.lpg_achieved_hh || b.lpg_achieved_qty;
-              return {
-                id: dp.id,
-                name: dp.name,
-                code: dp.code,
-                target: b.target,
-                achieved: dpAch,
-                nfiQty: b.nfi_achieved_qty,
-              };
-            })
-            .filter((x) => x.target > 0 || x.achieved > 0 || x.nfiQty > 0)
-        : [];
+      const dpBreakdown =
+        selectedDp === 'ALL'
+          ? systemDps
+              .map((dp) => {
+                const b = dailyStats[dateStr]?.[dp.id] || EMPTY_BUCKET;
+                const dpAch = b.lpg_achieved_hh || b.lpg_achieved_qty;
+                return {
+                  id: dp.id,
+                  name: dp.name,
+                  code: dp.code,
+                  target: b.target,
+                  achieved: dpAch,
+                  overachieved: Math.max(0, dpAch - b.target),
+                };
+              })
+              .filter((x) => x.target > 0 || x.achieved > 0)
+          : [];
 
-    return {
-      dateStr,
-      prettyDate: formatFullPrettyDate(dateStr),
-      bucket,
-      holidayInfo,
-      incomingShifts,
-      achieved,
-      remaining,
-      pct,
-      isPastOrToday,
-      dpBreakdown,
-    };
-  };
+      const isWorkingOverride = Boolean(holidayInfo?.description.includes('[Working Day]'));
+      const isWeekend = Boolean(
+        holidayInfo && !isWorkingOverride && holidayInfo.description.toLowerCase().includes('weekend')
+      );
+      const isPublicHoliday = Boolean(holidayInfo && !isWorkingOverride && !isWeekend);
 
-  const getHeatmapColor = (val: number, max: number) => {
-    if (val === 0) return 'bg-slate-100 text-slate-500 border-slate-200';
-    if (max <= 0) return 'bg-emerald-100 text-emerald-800 border-emerald-200';
+      const displayHolidayDesc = holidayInfo
+        ? holidayInfo.description
+            .replace(/Weekly Weekend/gi, 'Weekend')
+            .replace(' [Working Day]', '')
+        : '';
+
+      return {
+        dateStr,
+        dayOfWeek: getDayOfWeekUtc(dateStr),
+        prettyDate: formatFullPrettyDate(dateStr),
+        shortDate: formatShortDate(dateStr),
+        dayName: getDayName(dateStr),
+        bucket,
+        holidayInfo,
+        incomingShifts,
+        achieved,
+        remaining,
+        overachieved,
+        isOverachieved,
+        pct,
+        barPct,
+        isPastOrToday,
+        isWorkingOverride,
+        isWeekend,
+        isPublicHoliday,
+        displayHolidayDesc,
+        dpBreakdown,
+      };
+    },
+    [dailyStats, selectedDp, holidayByDate, shiftedIncomingByDate, todayGmt6, systemDps]
+  );
+
+  // Precomputed full month day items
+  const monthDaysList = useMemo(() => {
+    if (!viewYear || !viewMonth) return [];
+    const list = [];
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dateStr = formatDateString(viewYear, viewMonth, d);
+      list.push({ dayNum: d, ...getDayDetails(dateStr) });
+    }
+    return list;
+  }, [viewYear, viewMonth, daysInMonth, getDayDetails]);
+
+  const filteredDayCards = useMemo(() => {
+    return monthDaysList.filter((item) => {
+      if (cardFilter === 'targets') return item.bucket.target > 0;
+      if (cardFilter === 'achieved') return item.achieved > 0;
+      if (cardFilter === 'holidays') return item.isWeekend || item.isPublicHoliday;
+      return true;
+    });
+  }, [monthDaysList, cardFilter]);
+
+  const getHeatmapPill = (val: number, max: number) => {
+    if (val <= 0) return 'bg-slate-100 text-slate-400 border-slate-200';
+    if (max <= 0) return 'bg-emerald-50 text-emerald-800 border-emerald-200';
     const ratio = val / max;
-    if (ratio > 0.65) return 'bg-rose-100 text-rose-800 border-rose-200';
-    if (ratio > 0.3) return 'bg-sky-100 text-sky-800 border-sky-200';
-    return 'bg-emerald-100 text-emerald-800 border-emerald-200';
+    if (ratio > 0.65) return 'bg-rose-50 text-rose-700 border-rose-200';
+    if (ratio > 0.3) return 'bg-sky-50 text-sky-800 border-sky-200';
+    return 'bg-emerald-50 text-emerald-800 border-emerald-200';
   };
 
   const handleQuickPrefillAction = (mode: 'holiday' | 'shift', dateStr: string) => {
@@ -791,7 +1117,7 @@ export default function HolidayCalendarAdvanced() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800 pb-12">
-      {/* Master Password Modal (Verified strictly on Server API) */}
+      {/* Master Password Modal */}
       {passModalOpen && (
         <div
           className="fixed inset-0 flex items-center justify-center z-50 bg-slate-900/65 backdrop-blur-sm px-4"
@@ -852,10 +1178,10 @@ export default function HolidayCalendarAdvanced() {
         </div>
       )}
 
-      {/* Pinned Day Full Inspector Modal (On Click) */}
+      {/* Pinned Day Full Inspector Modal (On Click / Tap) */}
       {pinnedDetails && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-3 sm:p-4"
           onClick={() => setPinnedDate(null)}
         >
           <div
@@ -880,26 +1206,30 @@ export default function HolidayCalendarAdvanced() {
               </button>
             </div>
 
-            <div className="p-5 overflow-y-auto space-y-4 text-xs">
-              {/* Holiday / Shift Status Badges */}
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-4 text-xs">
               <div className="flex flex-wrap gap-1.5">
                 {pinnedDetails.holidayInfo ? (
                   <span
                     className={`px-2.5 py-1 rounded-full font-extrabold border ${
-                      pinnedDetails.holidayInfo.description.includes('[Working Day]')
+                      pinnedDetails.isWorkingOverride
                         ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                        : pinnedDetails.holidayInfo.description.toLowerCase().includes('weekend')
+                        : pinnedDetails.isWeekend
                         ? 'bg-amber-50 text-amber-800 border-amber-300'
                         : 'bg-rose-50 text-rose-800 border-rose-300'
                     }`}
                   >
-                    {pinnedDetails.holidayInfo.description
-                      .replace(/Weekly Weekend/gi, 'Weekend')
-                      .replace(' [Working Day]', ' (Marked Working Day)')}
+                    {pinnedDetails.displayHolidayDesc}
+                    {pinnedDetails.isWorkingOverride ? ' (Marked Working Day)' : ''}
                   </span>
                 ) : (
                   <span className="px-2.5 py-1 rounded-full font-extrabold bg-emerald-50 text-emerald-800 border border-emerald-200">
                     ✓ Regular Working Day
+                  </span>
+                )}
+
+                {pinnedDetails.isOverachieved && (
+                  <span className="px-2.5 py-1 rounded-full font-black bg-emerald-600 text-white shadow-2xs">
+                    ★ Overachieved +{pinnedDetails.overachieved.toLocaleString()}
                   </span>
                 )}
 
@@ -920,11 +1250,10 @@ export default function HolidayCalendarAdvanced() {
                 )}
               </div>
 
-              {/* LPG Target vs Achievement Scoreboard */}
               <div className="p-4 rounded-2xl bg-gradient-to-br from-indigo-50 via-white to-emerald-50 border-2 border-indigo-100 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-black uppercase tracking-wide text-indigo-950">
-                    ⛽ LPG Refill Performance
+                    LPG Refill Performance
                   </span>
                   <span className="text-sm font-black text-emerald-700 tabular-nums">
                     {pinnedDetails.pct}% Achieved
@@ -934,7 +1263,7 @@ export default function HolidayCalendarAdvanced() {
                 <div className="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-emerald-500 transition-all"
-                    style={{ width: `${pinnedDetails.pct}%` }}
+                    style={{ width: `${pinnedDetails.barPct}%` }}
                   />
                 </div>
 
@@ -965,31 +1294,41 @@ export default function HolidayCalendarAdvanced() {
                     </span>
                   </div>
 
-                  <div className="p-2.5 rounded-xl bg-white border border-violet-200">
-                    <span className="block text-[9px] font-extrabold uppercase text-violet-700">
-                      Remaining
-                    </span>
-                    <span className="text-base font-black text-violet-900 tabular-nums">
-                      {pinnedDetails.remaining.toLocaleString()}
-                    </span>
-                  </div>
+                  {pinnedDetails.isOverachieved ? (
+                    <div className="p-2.5 rounded-xl bg-emerald-50 border-2 border-emerald-400">
+                      <span className="block text-[9px] font-black uppercase text-emerald-700">
+                        Overachieved
+                      </span>
+                      <span className="text-base font-black text-emerald-700 tabular-nums">
+                        +{pinnedDetails.overachieved.toLocaleString()}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="p-2.5 rounded-xl bg-white border border-violet-200">
+                      <span className="block text-[9px] font-extrabold uppercase text-violet-700">
+                        Remaining
+                      </span>
+                      <span className="text-base font-black text-violet-900 tabular-nums">
+                        {pinnedDetails.remaining.toLocaleString()}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
-              {/* NFI Activity & Report Count */}
-              {(pinnedDetails.bucket.nfi_achieved_qty > 0 ||
+              {(pinnedDetails.bucket.lpg_achieved_qty > 0 ||
                 pinnedDetails.bucket.report_count > 0) && (
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="text-[10px] font-extrabold uppercase text-slate-500 block">
-                      Other Activity (NFI &amp; Submissions)
+                      LPG Refill Distribution &amp; Submissions
                     </span>
                     <span className="font-bold text-slate-800">
-                      NFI Distributed:{' '}
+                      LPG Refill Distributed:{' '}
                       <strong className="text-emerald-700">
-                        {pinnedDetails.bucket.nfi_achieved_qty.toLocaleString()} Qty
+                        {pinnedDetails.bucket.lpg_achieved_qty.toLocaleString()} Qty
                       </strong>{' '}
-                      ({pinnedDetails.bucket.nfi_achieved_hh.toLocaleString()} HH)
+                      ({pinnedDetails.bucket.lpg_achieved_hh.toLocaleString()} HH)
                     </span>
                   </div>
                   <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 font-black text-indigo-700">
@@ -998,7 +1337,6 @@ export default function HolidayCalendarAdvanced() {
                 </div>
               )}
 
-              {/* DP-Wise Breakdown (When viewing ALL DPs) */}
               {selectedDp === 'ALL' && pinnedDetails.dpBreakdown.length > 0 && (
                 <div className="border border-slate-200 rounded-xl overflow-hidden">
                   <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 text-[10px] font-black uppercase text-slate-600">
@@ -1008,7 +1346,7 @@ export default function HolidayCalendarAdvanced() {
                     {pinnedDetails.dpBreakdown.map((dpRow) => {
                       const dpPct =
                         dpRow.target > 0
-                          ? Math.min(100, Math.round((dpRow.achieved / dpRow.target) * 100))
+                          ? Math.round((dpRow.achieved / dpRow.target) * 100)
                           : dpRow.achieved > 0
                           ? 100
                           : 0;
@@ -1018,14 +1356,19 @@ export default function HolidayCalendarAdvanced() {
                           className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-slate-50"
                         >
                           <span className="font-bold text-slate-800 truncate">{dpRow.name}</span>
-                          <div className="flex items-center gap-3 shrink-0 tabular-nums">
-                            <span className="text-slate-600 font-semibold">
-                              🎯 {dpRow.target.toLocaleString()}
+                          <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                            <span className="text-slate-600 font-bold">
+                              {dpRow.target.toLocaleString()}
                             </span>
                             <span className="text-emerald-700 font-black">
                               ✓ {dpRow.achieved.toLocaleString()}
                             </span>
-                            <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 w-11 text-center">
+                            {dpRow.overachieved > 0 && (
+                              <span className="text-[9.5px] font-black px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                +{dpRow.overachieved.toLocaleString()}
+                              </span>
+                            )}
+                            <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 w-12 text-center">
                               {dpPct}%
                             </span>
                           </div>
@@ -1036,19 +1379,18 @@ export default function HolidayCalendarAdvanced() {
                 </div>
               )}
 
-              {/* Quick Admin Prefill Actions */}
-              <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
+              <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => handleQuickPrefillAction('holiday', pinnedDetails.dateStr)}
-                  className="flex-1 py-2 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-extrabold text-xs transition"
+                  className="flex-1 py-2.5 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-extrabold text-xs transition"
                 >
-                  + Set Holiday on {formatShortDate(pinnedDetails.dateStr)}
+                  + Set Holiday on {pinnedDetails.shortDate}
                 </button>
                 <button
                   type="button"
                   onClick={() => handleQuickPrefillAction('shift', pinnedDetails.dateStr)}
-                  className="flex-1 py-2 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-extrabold text-xs transition"
+                  className="flex-1 py-2.5 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-extrabold text-xs transition"
                 >
                   ⇄ Shift Targets From Here
                 </button>
@@ -1059,7 +1401,7 @@ export default function HolidayCalendarAdvanced() {
       )}
 
       {/* Main Content Wrapper */}
-      <div className="p-3 md:p-6 pt-20 md:pt-24 md:pr-20 max-w-[1440px] mx-auto space-y-6">
+      <div className="px-2.5 sm:px-4 md:px-6 pt-4 md:pt-6 max-w-[1520px] mx-auto space-y-5">
         {/* Toast Notification Banner */}
         {notice && (
           <div
@@ -1083,46 +1425,35 @@ export default function HolidayCalendarAdvanced() {
           </div>
         )}
 
-        {/* Header & DP Filter */}
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
-          <div className="flex items-center gap-3">
+        {/* Header, DP Filter & Excel + PDF Export Buttons */}
+        <div className="flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3.5">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => router.back()}
-              className="p-2.5 bg-white rounded-full shadow-xs hover:bg-slate-100 border border-slate-200 text-slate-700 transition"
+              className="p-2.5 bg-white rounded-full shadow-xs hover:bg-slate-100 border border-slate-200 text-slate-700 transition shrink-0"
               title="Go Back"
             >
               <ArrowLeft size={18} />
             </button>
-            <div>
-              <h1 className="text-xl md:text-2xl font-black text-slate-900 tracking-tight">
+            <div className="min-w-0">
+              <h1 className="text-xl md:text-2xl font-black text-slate-900 tracking-tight truncate">
                 DP Calendar
               </h1>
-              <p className="text-xs text-slate-500 font-semibold">
-                Hover any date to preview LPG Target vs Achievement • Click a date for full
-                breakdown
+              <p className="text-[11px] sm:text-xs text-slate-500 font-semibold">
+                Tap any day card for full breakdown • Switch Grid or Day Cards anytime
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
-            <button
-              type="button"
-              onClick={exportMonthCalendarExcel}
-              disabled={exportingExcel || noDpAssigned}
-              className="px-3.5 py-2 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 text-xs font-extrabold flex items-center gap-1.5 transition disabled:opacity-40"
-            >
-              <Download size={15} />
-              <span>{exportingExcel ? 'Exporting...' : 'Export Month Excel'}</span>
-            </button>
-
-            <div className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-xl border-2 border-indigo-200 shadow-xs flex-1 lg:flex-none lg:min-w-[260px]">
-              <Filter size={16} className="text-indigo-600 shrink-0" />
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div className="flex items-center gap-2 bg-white px-3 py-2 rounded-xl border-2 border-indigo-200 shadow-xs flex-1 sm:min-w-[250px]">
+              <Filter size={15} className="text-indigo-600 shrink-0" />
               <select
                 value={selectedDp}
                 onChange={(e) => setSelectedDp(e.target.value)}
                 disabled={systemDps.length === 0}
-                className="bg-transparent text-xs md:text-sm font-extrabold text-slate-900 focus:outline-none py-0.5 cursor-pointer w-full"
+                className="bg-transparent text-xs md:text-sm font-extrabold text-slate-900 focus:outline-none cursor-pointer w-full min-w-0"
               >
                 {systemDps.length === 0 && <option value="ALL">No Assigned DPs</option>}
                 {systemDps.length > 1 && (
@@ -1135,6 +1466,28 @@ export default function HolidayCalendarAdvanced() {
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={exportMonthCalendarExcel}
+                disabled={exportingExcel || noDpAssigned}
+                className="px-3.5 py-2.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 text-xs font-extrabold flex items-center justify-center gap-1.5 transition disabled:opacity-40"
+              >
+                <Download size={15} />
+                <span>{exportingExcel ? 'Exporting...' : 'Export Excel'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={exportMonthCalendarPDF}
+                disabled={noDpAssigned}
+                className="px-3.5 py-2.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 text-xs font-extrabold flex items-center justify-center gap-1.5 transition disabled:opacity-40"
+              >
+                <FileText size={15} />
+                <span>Export PDF</span>
+              </button>
             </div>
           </div>
         </div>
@@ -1152,422 +1505,785 @@ export default function HolidayCalendarAdvanced() {
           </div>
         ) : (
           <>
-            {/* Top Stats (Original 3 Cards + Sporty Monthly LPG Target/Achievement Card) */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 md:gap-5">
-              <div className="bg-white p-4 md:p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between hover:border-emerald-300 transition">
+            {/* Top 4 Sporty KPI Cards (4th Card Includes Monthly Backlog + Grand Total) */}
+            <div className="grid grid-cols-2 lg:grid-cols-12 gap-3 md:gap-4">
+              <div className="lg:col-span-3 bg-white p-3.5 md:p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between hover:border-emerald-300 transition">
                 <div>
-                  <p className="text-[11px] md:text-xs font-bold uppercase tracking-wide text-slate-500">
+                  <p className="text-[10px] md:text-xs font-extrabold uppercase tracking-wide text-slate-500">
                     Working Days ({getMonthShort(viewYear, viewMonth)})
                   </p>
                   <h3 className="text-2xl md:text-3xl font-black text-emerald-600 mt-1 tabular-nums">
                     {monthSummary.workingDays}
                   </h3>
                 </div>
-                <div className="p-2.5 md:p-3 bg-emerald-50 rounded-xl border border-emerald-100">
-                  <Briefcase className="text-emerald-600" size={20} />
+                <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-100 shrink-0">
+                  <Briefcase className="text-emerald-600" size={18} />
                 </div>
               </div>
 
-              <div className="bg-white p-4 md:p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between hover:border-amber-300 transition">
+              <div className="lg:col-span-2 bg-white p-3.5 md:p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between hover:border-amber-300 transition">
                 <div>
-                  <p className="text-[11px] md:text-xs font-bold uppercase tracking-wide text-slate-500">
+                  <p className="text-[10px] md:text-xs font-extrabold uppercase tracking-wide text-slate-500">
                     Weekends ({getMonthShort(viewYear, viewMonth)})
                   </p>
                   <h3 className="text-2xl md:text-3xl font-black text-amber-500 mt-1 tabular-nums">
                     {monthSummary.weekends}
                   </h3>
                 </div>
-                <div className="p-2.5 md:p-3 bg-amber-50 rounded-xl border border-amber-100">
-                  <CalendarIcon className="text-amber-500" size={20} />
+                <div className="p-2.5 bg-amber-50 rounded-xl border border-amber-100 shrink-0">
+                  <CalendarIcon className="text-amber-500" size={18} />
                 </div>
               </div>
 
-              <div className="bg-white p-4 md:p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between hover:border-rose-300 transition">
+              <div className="lg:col-span-2 bg-white p-3.5 md:p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between hover:border-rose-300 transition">
                 <div>
-                  <p className="text-[11px] md:text-xs font-bold uppercase tracking-wide text-slate-500">
-                    Public Holidays ({getMonthShort(viewYear, viewMonth)})
+                  <p className="text-[10px] md:text-xs font-extrabold uppercase tracking-wide text-slate-500">
+                    Holidays ({getMonthShort(viewYear, viewMonth)})
                   </p>
                   <h3 className="text-2xl md:text-3xl font-black text-rose-600 mt-1 tabular-nums">
                     {monthSummary.publicHolidays}
                   </h3>
                 </div>
-                <div className="p-2.5 md:p-3 bg-rose-50 rounded-xl border border-rose-100">
-                  <Settings className="text-rose-600" size={20} />
+                <div className="p-2.5 bg-rose-50 rounded-xl border border-rose-100 shrink-0">
+                  <Settings className="text-rose-600" size={18} />
                 </div>
               </div>
 
-              <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-indigo-900 text-white p-4 md:p-5 rounded-2xl shadow-md border border-indigo-800 flex flex-col justify-between">
+              {/* 4th KPI Card: Achieved / Daily Target + Backlog = Grand Total */}
+              <div className="col-span-2 lg:col-span-5 bg-gradient-to-br from-slate-950 via-indigo-950 to-indigo-900 text-white p-4 md:p-5 rounded-2xl shadow-md border border-indigo-800 flex flex-col justify-between gap-2">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="text-[10px] md:text-[11px] font-extrabold uppercase tracking-wider text-indigo-200">
-                    {getMonthShort(viewYear, viewMonth)} LPG Target vs Ach.
+                  <p className="text-[10px] md:text-xs font-extrabold uppercase tracking-wider text-indigo-200">
+                    {getMonthShort(viewYear, viewMonth)} LPG Refill Target + Backlog
                   </p>
-                  <span className="text-xs font-black px-2 py-0.5 rounded-full bg-emerald-500/25 text-emerald-300 border border-emerald-400/30 tabular-nums">
-                    {monthSummary.monthlyPct}%
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {monthSummary.monthlyOverachieved > 0 && (
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 tabular-nums">
+                        Overachieved +{monthSummary.monthlyOverachieved.toLocaleString()}
+                      </span>
+                    )}
+                    <span className="text-xs font-black px-2.5 py-0.5 rounded-full bg-emerald-500/25 text-emerald-300 border border-emerald-400/35 tabular-nums">
+                      {monthSummary.monthlyPct}%
+                    </span>
+                  </div>
                 </div>
-                <div className="mt-1.5 flex items-baseline justify-between gap-2">
-                  <span className="text-xl md:text-2xl font-black tabular-nums text-emerald-300">
+
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                  <span className="text-2xl md:text-3xl font-black tabular-nums text-emerald-300 leading-none">
                     {monthSummary.totalMonthlyAchieved.toLocaleString()}
                   </span>
-                  <span className="text-xs font-bold text-indigo-200 tabular-nums">
-                    / {monthSummary.totalMonthlyTarget.toLocaleString()}
-                  </span>
+                  <div className="text-[11px] sm:text-xs font-bold text-indigo-100 tabular-nums flex flex-wrap items-center gap-1">
+                    <span className="text-slate-300">/</span>
+                    <span>{monthSummary.totalDailyTarget.toLocaleString()}</span>
+                    <span className="text-amber-300 font-extrabold">
+                      + Backlog {monthSummary.monthlyBacklog.toLocaleString()}
+                    </span>
+                    <span className="text-slate-300">=</span>
+                    <span className="px-2 py-0.5 rounded-md bg-white/15 text-white font-black border border-white/15">
+                      {monthSummary.grandMonthlyTarget.toLocaleString()}
+                    </span>
+                  </div>
                 </div>
-                <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden mt-2">
+
+                <div className="w-full h-2 rounded-full bg-white/15 overflow-hidden">
                   <div
-                    className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 rounded-full transition-all duration-500"
-                    style={{ width: `${monthSummary.monthlyPct}%` }}
+                    className="h-full bg-gradient-to-r from-emerald-400 via-teal-400 to-cyan-400 rounded-full transition-all duration-500"
+                    style={{ width: `${Math.min(100, monthSummary.monthlyPct)}%` }}
                   />
                 </div>
               </div>
             </div>
 
-            {/* 1. Full-Screen Interactive Calendar (overflow-visible so hover tooltips never clip!) */}
-            <div className="bg-white p-3.5 md:p-5 rounded-2xl border border-slate-200 shadow-sm overflow-visible">
-              <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-                <div className="flex flex-wrap items-center gap-3">
+            {/* 1. Interactive Calendar Workspace (Grid View + Sporty Day Cards View) */}
+            <div className="bg-white p-2.5 sm:p-4 md:p-5 rounded-2xl border border-slate-200 shadow-sm overflow-visible space-y-3.5">
+              {/* Calendar Top Controls */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2.5">
                   <h2 className="text-lg md:text-xl font-black text-slate-900">
                     {getMonthTitle(viewYear, viewMonth)}
                   </h2>
                   {fetching && (
-                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 animate-pulse">
+                    <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 animate-pulse">
                       Syncing...
                     </span>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="hidden md:flex items-center gap-2.5 text-[10px] font-bold text-slate-500 mr-2">
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" /> Achieved
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" /> Weekend
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" /> Holiday
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded-sm bg-indigo-600" /> Shifted
-                    </span>
+                <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2">
+                  <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('grid')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-extrabold transition ${
+                        viewMode === 'grid'
+                          ? 'bg-slate-900 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-white'
+                      }`}
+                    >
+                      <LayoutGrid size={13} />
+                      <span>Grid</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('cards')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-extrabold transition ${
+                        viewMode === 'cards'
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-white'
+                      }`}
+                    >
+                      <List size={13} />
+                      <span>Day Cards</span>
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={goToTodayMonth}
-                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs transition"
-                  >
-                    Today
-                  </button>
-                  <button
-                    type="button"
-                    onClick={prevMonth}
-                    className="p-1.5 md:p-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition"
-                    title="Previous Month"
-                  >
-                    <ChevronLeft size={18} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={nextMonth}
-                    className="p-1.5 md:p-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition"
-                    title="Next Month"
-                  >
-                    <ChevronRight size={18} />
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={goToTodayMonth}
+                      className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-extrabold text-xs transition"
+                    >
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      onClick={prevMonth}
+                      className="p-1.5 sm:p-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition"
+                      title="Previous Month"
+                    >
+                      <ChevronLeft size={17} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={nextMonth}
+                      className="p-1.5 sm:p-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition"
+                      title="Next Month"
+                    >
+                      <ChevronRight size={17} />
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-7 gap-1.5 mb-1.5">
-                {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day) => (
-                  <div
-                    key={day}
-                    className={`text-center text-[10px] md:text-xs font-black uppercase py-1.5 rounded-lg ${
-                      day === 'Fri' || day === 'Sat'
-                        ? 'text-rose-500 bg-rose-50/60'
-                        : 'text-slate-500 bg-slate-100/70'
-                    }`}
-                  >
-                    {day}
-                  </div>
-                ))}
+              {/* Compact Legend Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200/80 text-[10px] sm:text-[11px] font-bold text-slate-600">
+                <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-sky-500" /> Target
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-emerald-600" /> Achieved / Overachieved
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" /> Weekend
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" /> Public Holiday
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-indigo-600" /> Shifted
+                  </span>
+                </div>
+                <span className="text-[10px] text-slate-400 font-semibold hidden sm:inline">
+                  Click any day to open full DP breakdown
+                </span>
               </div>
 
-              <div className="grid grid-cols-7 gap-1.5 relative">
-                {Array.from({ length: firstDay }, (_, i) => (
-                  <div
-                    key={`blank-${i}`}
-                    className="p-1 md:p-2 rounded-xl border border-slate-100 bg-slate-50/70 min-h-[76px] md:min-h-[104px]"
-                  />
-                ))}
+              {/* VIEW A: RESPONSIVE ZERO-TRUNCATION CALENDAR GRID */}
+              {viewMode === 'grid' && (
+                <div>
+                  <div className="grid grid-cols-7 gap-1 sm:gap-2 mb-1.5">
+                    {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day) => (
+                      <div
+                        key={day}
+                        className={`text-center text-[10px] sm:text-xs font-black uppercase py-1.5 rounded-lg ${
+                          day === 'Fri' || day === 'Sat'
+                            ? 'text-rose-600 bg-rose-50/70'
+                            : 'text-slate-600 bg-slate-100/80'
+                        }`}
+                      >
+                        {day}
+                      </div>
+                    ))}
+                  </div>
 
-                {Array.from({ length: daysInMonth }, (_, idx) => {
-                  const d = idx + 1;
-                  const cellPosition = firstDay + idx;
-                  const colIdx = cellPosition % 7;
-                  const rowIdx = Math.floor(cellPosition / 7);
-                  const dateStr = formatDateString(viewYear, viewMonth, d);
-                  const isToday = dateStr === todayGmt6;
-                  const isHovered = hoveredDate === dateStr;
+                  <div className="grid grid-cols-7 gap-1 sm:gap-2 relative">
+                    {Array.from({ length: firstDay }, (_, i) => (
+                      <div
+                        key={`blank-${i}`}
+                        className="p-1 sm:p-2 rounded-xl border border-slate-100 bg-slate-50/60 min-h-[74px] sm:min-h-[108px] md:min-h-[120px]"
+                      />
+                    ))}
 
-                  const details = getDayDetails(dateStr);
-                  const { bucket, holidayInfo, incomingShifts, achieved, pct, isPastOrToday } =
-                    details;
-                  const targetVal = bucket.target;
-                  const isShiftedOut = Boolean(
-                    holidayInfo?.shift_to_date && holidayInfo.shift_to_date !== dateStr
-                  );
-                  const isShiftedIn = incomingShifts.length > 0;
+                    {monthDaysList.map((details, idx) => {
+                      const d = details.dayNum;
+                      const cellPosition = firstDay + idx;
+                      const colIdx = cellPosition % 7;
+                      const rowIdx = Math.floor(cellPosition / 7);
+                      const dateStr = details.dateStr;
+                      const isToday = dateStr === todayGmt6;
+                      const isHovered = hoveredDate === dateStr;
 
-                  let borderStyle = 'border-slate-200/90 bg-white';
-                  if (holidayInfo) {
-                    if (holidayInfo.description.includes('[Working Day]')) {
-                      borderStyle = 'border-slate-200 border-l-4 border-l-emerald-500 bg-emerald-50/20';
-                    } else if (holidayInfo.description.toLowerCase().includes('weekend')) {
-                      borderStyle = 'border-amber-200/80 border-l-4 border-l-amber-400 bg-amber-50/35';
-                    } else {
-                      borderStyle = 'border-rose-200/80 border-l-4 border-l-rose-500 bg-rose-50/35';
-                    }
-                  }
+                      const {
+                        bucket,
+                        holidayInfo,
+                        incomingShifts,
+                        achieved,
+                        overachieved,
+                        isOverachieved,
+                        pct,
+                        barPct,
+                        isPastOrToday,
+                        isWorkingOverride,
+                        isWeekend,
+                        isPublicHoliday,
+                        displayHolidayDesc,
+                      } = details;
 
-                  const todayRing = isToday
-                    ? 'ring-2 ring-indigo-600 bg-indigo-50/70 shadow-sm'
-                    : '';
-                  const heatColor = getHeatmapColor(targetVal, monthSummary.maxTarget);
-                  const displayHolidayDesc = holidayInfo
-                    ? holidayInfo.description
-                        .replace(/Weekly Weekend/gi, 'Weekend')
-                        .replace(' [Working Day]', '')
-                    : '';
+                      const targetVal = bucket.target;
+                      const isShiftedOut = Boolean(
+                        holidayInfo?.shift_to_date && holidayInfo.shift_to_date !== dateStr
+                      );
+                      const isShiftedIn = incomingShifts.length > 0;
 
-                  // Smart horizontal & vertical tooltip alignment to avoid clipping
-                  const horizPos =
-                    colIdx <= 1
-                      ? 'left-0'
-                      : colIdx >= 5
-                      ? 'right-0'
-                      : 'left-1/2 -translate-x-1/2';
-                  const vertPos = rowIdx >= 3 ? 'bottom-full mb-2' : 'top-full mt-2';
-
-                  return (
-                    <div
-                      key={dateStr}
-                      onMouseEnter={() => setHoveredDate(dateStr)}
-                      onMouseLeave={() =>
-                        setHoveredDate((cur) => (cur === dateStr ? null : cur))
+                      let cardTone = 'border-slate-200 bg-white hover:border-indigo-400';
+                      if (isOverachieved) {
+                        cardTone =
+                          'border-emerald-300 border-l-[3px] sm:border-l-4 border-l-emerald-600 bg-emerald-50/35 hover:border-emerald-500';
+                      } else if (isWorkingOverride) {
+                        cardTone =
+                          'border-emerald-200 border-l-[3px] sm:border-l-4 border-l-emerald-500 bg-emerald-50/20 hover:border-emerald-400';
+                      } else if (isWeekend) {
+                        cardTone =
+                          'border-amber-200 border-l-[3px] sm:border-l-4 border-l-amber-400 bg-amber-50/40 hover:border-amber-400';
+                      } else if (isPublicHoliday) {
+                        cardTone =
+                          'border-rose-200 border-l-[3px] sm:border-l-4 border-l-rose-500 bg-rose-50/40 hover:border-rose-400';
                       }
-                      onClick={() => setPinnedDate(dateStr)}
-                      className={`p-1.5 md:p-2 flex flex-col justify-between rounded-xl min-h-[78px] md:min-h-[106px] border cursor-pointer transition-all relative hover:shadow-md hover:border-indigo-400 ${borderStyle} ${todayRing} ${
-                        isHovered ? 'z-30' : 'z-0'
-                      }`}
-                    >
-                      {/* Top row: Day number + Shift Icon */}
-                      <div className="flex items-center justify-between w-full gap-1">
-                        <span
-                          className={`text-xs sm:text-sm md:text-base font-black leading-none ${
-                            isToday
-                              ? 'text-white bg-indigo-600 px-2 py-0.5 rounded-full shadow-2xs'
-                              : 'text-slate-800'
+
+                      const todayRing = isToday
+                        ? 'ring-2 ring-indigo-600 bg-indigo-50/70 shadow-sm'
+                        : '';
+                      const heatPill = getHeatmapPill(targetVal, monthSummary.maxTarget);
+
+                      const horizPos =
+                        colIdx <= 1
+                          ? 'left-0'
+                          : colIdx >= 5
+                          ? 'right-0'
+                          : 'left-1/2 -translate-x-1/2';
+                      const vertPos = rowIdx >= 3 ? 'bottom-full mb-2' : 'top-full mt-2';
+
+                      return (
+                        <div
+                          key={dateStr}
+                          onMouseEnter={() => setHoveredDate(dateStr)}
+                          onMouseLeave={() =>
+                            setHoveredDate((cur) => (cur === dateStr ? null : cur))
+                          }
+                          onClick={() => setPinnedDate(dateStr)}
+                          className={`p-1 sm:p-2 md:p-2.5 flex flex-col justify-between rounded-xl sm:rounded-2xl min-h-[76px] sm:min-h-[108px] md:min-h-[120px] border cursor-pointer transition-all relative hover:shadow-md ${cardTone} ${todayRing} ${
+                            isHovered ? 'z-30' : 'z-0'
                           }`}
                         >
-                          {d}
-                        </span>
-
-                        {(isShiftedOut || isShiftedIn) && (
-                          <span
-                            className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${
-                              isShiftedOut
-                                ? 'bg-indigo-100 text-indigo-800'
-                                : 'bg-purple-100 text-purple-800'
-                            }`}
-                            title={
-                              isShiftedOut
-                                ? `Shifted to ${holidayInfo?.shift_to_date}`
-                                : 'Includes shifted target'
-                            }
-                          >
-                            {isShiftedOut ? '⇄' : '↙'}
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Middle: Target & Achievement Pills */}
-                      <div className="space-y-1 my-1 w-full">
-                        <div
-                          className={`text-[8px] md:text-[11px] font-black px-1 md:px-2 py-0.5 rounded-md border text-center truncate tabular-nums ${heatColor}`}
-                        >
-                          🎯 {targetVal.toLocaleString()}
-                        </div>
-
-                        {isPastOrToday && achieved > 0 && (
-                          <div className="text-[8px] md:text-[10px] font-black px-1 md:px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-center truncate tabular-nums">
-                            ✓ {achieved.toLocaleString()}
-                            {targetVal > 0 ? ` (${Math.round(pct)}%)` : ''}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Bottom: Holiday label + Mini Achievement Progress Bar */}
-                      <div className="w-full space-y-1">
-                        {displayHolidayDesc && (
-                          <p className="text-[8px] md:text-[10px] font-extrabold text-slate-800 text-center leading-tight truncate">
-                            {displayHolidayDesc}
-                          </p>
-                        )}
-                        {isPastOrToday && targetVal > 0 && (
-                          <div className="w-full h-1 rounded-full bg-slate-200 overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${
-                                pct >= 100
-                                  ? 'bg-emerald-500'
-                                  : pct >= 50
-                                  ? 'bg-indigo-500'
-                                  : 'bg-amber-500'
-                              }`}
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-
-                      {/* INTERACTIVE HOVER DETAIL POPOVER (Desktop) */}
-                      {isHovered && (
-                        <div
-                          className={`hidden md:block absolute ${vertPos} ${horizPos} w-72 sm:w-80 bg-slate-950 text-white rounded-2xl shadow-2xl border border-slate-700 p-3.5 pointer-events-none z-50 text-left`}
-                        >
-                          <div className="flex items-start justify-between gap-2 pb-2 border-b border-white/10">
-                            <div>
-                              <p className="text-xs font-black text-white">{details.prettyDate}</p>
-                              <p className="text-[10px] font-bold text-slate-400 mt-0.5">
-                                {holidayInfo
-                                  ? holidayInfo.description
-                                      .replace(/Weekly Weekend/gi, 'Weekend')
-                                      .replace(' [Working Day]', ' • Marked Working Day')
-                                  : 'Regular Working Day'}
-                              </p>
-                            </div>
+                          <div className="flex items-center justify-between gap-0.5 w-full">
                             <span
-                              className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                              className={`text-[11px] sm:text-sm md:text-base font-black leading-none ${
                                 isToday
-                                  ? 'bg-indigo-500 text-white'
-                                  : isPastOrToday
-                                  ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
-                                  : 'bg-sky-500/25 text-sky-300 border border-sky-400/40'
+                                  ? 'text-white bg-indigo-600 px-1.5 sm:px-2 py-0.5 rounded-full shadow-2xs'
+                                  : isPublicHoliday
+                                  ? 'text-rose-700'
+                                  : isWeekend
+                                  ? 'text-amber-700'
+                                  : 'text-slate-900'
                               }`}
                             >
-                              {isToday ? 'TODAY' : isPastOrToday ? `${pct}% Done` : 'UPCOMING'}
+                              {d}
                             </span>
+
+                            <div className="flex items-center gap-0.5">
+                              {(isShiftedOut || isShiftedIn) && (
+                                <span
+                                  className={`text-[8px] sm:text-[10px] font-black px-1 py-0.5 rounded ${
+                                    isShiftedOut
+                                      ? 'bg-indigo-100 text-indigo-800'
+                                      : 'bg-purple-100 text-purple-800'
+                                  }`}
+                                  title={
+                                    isShiftedOut
+                                      ? `Shifted to ${holidayInfo?.shift_to_date}`
+                                      : 'Includes shifted target'
+                                  }
+                                >
+                                  {isShiftedOut ? '⇄' : '↙'}
+                                </span>
+                              )}
+
+                              {isPastOrToday && targetVal > 0 && (
+                                <span
+                                  className={`hidden md:inline-block text-[9.5px] font-black px-1.5 py-0.5 rounded-full tabular-nums ${
+                                    isOverachieved
+                                      ? 'bg-emerald-600 text-white'
+                                      : pct >= 100
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : pct > 0
+                                      ? 'bg-indigo-100 text-indigo-800'
+                                      : 'bg-slate-100 text-slate-500'
+                                  }`}
+                                >
+                                  {Math.round(pct)}%
+                                </span>
+                              )}
+                            </div>
                           </div>
 
-                          {/* Shift notices inside hover card */}
-                          {(isShiftedOut || isShiftedIn) && (
-                            <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-indigo-500/20 border border-indigo-400/30 text-[10px] font-bold text-indigo-200 space-y-0.5">
-                              {isShiftedOut && holidayInfo?.shift_to_date && (
-                                <p>
-                                  ⇄ Targets shifted → {formatShortDate(holidayInfo.shift_to_date)}
-                                </p>
-                              )}
-                              {isShiftedIn && (
-                                <p>
-                                  ↙ Includes shifted targets from{' '}
-                                  {incomingShifts
-                                    .map((x) => formatShortDate(x.holiday_date))
-                                    .join(', ')}
-                                </p>
-                              )}
-                            </div>
-                          )}
-
-                          {/* LPG Target vs Achievement Mini Grid */}
-                          <div className="mt-2.5 space-y-2">
-                            <div className="grid grid-cols-3 gap-1.5 text-center">
-                              <div className="p-2 rounded-xl bg-white/5 border border-white/10">
-                                <span className="block text-[9px] font-bold uppercase text-slate-400">
-                                  LPG Target
-                                </span>
-                                <span className="text-sm font-black text-white tabular-nums">
-                                  {targetVal.toLocaleString()}
-                                </span>
-                              </div>
-                              <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-400/30">
-                                <span className="block text-[9px] font-bold uppercase text-emerald-300">
-                                  Achieved
-                                </span>
-                                <span className="text-sm font-black text-emerald-300 tabular-nums">
-                                  {achieved.toLocaleString()}
-                                </span>
-                              </div>
-                              <div className="p-2 rounded-xl bg-violet-500/15 border border-violet-400/30">
-                                <span className="block text-[9px] font-bold uppercase text-violet-300">
-                                  Remaining
-                                </span>
-                                <span className="text-sm font-black text-violet-200 tabular-nums">
-                                  {details.remaining.toLocaleString()}
-                                </span>
-                              </div>
-                            </div>
-
-                            {targetVal > 0 && (
-                              <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                          <div className="my-1 w-full space-y-1">
+                            {targetVal > 0 ? (
+                              <>
                                 <div
-                                  className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 rounded-full"
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                            )}
+                                  className={`px-0.5 sm:px-1.5 py-0.5 sm:py-1 rounded-md sm:rounded-lg border text-center sm:flex sm:items-center sm:justify-between ${heatPill}`}
+                                >
+                                  <span className="hidden lg:inline text-[8.5px] font-extrabold uppercase tracking-wider opacity-75">
+                                    Target
+                                  </span>
+                                  <span className="block text-[9.5px] sm:text-[11px] lg:text-xs font-black tabular-nums tracking-tighter sm:tracking-normal leading-tight whitespace-nowrap">
+                                    {targetVal.toLocaleString()}
+                                  </span>
+                                </div>
 
-                            {bucket.nfi_achieved_qty > 0 && (
-                              <div className="flex items-center justify-between text-[10px] pt-1 text-slate-300">
-                                <span>NFI Distributed:</span>
-                                <span className="font-black text-teal-300">
-                                  {bucket.nfi_achieved_qty.toLocaleString()} Qty (
-                                  {bucket.nfi_achieved_hh.toLocaleString()} HH)
-                                </span>
-                              </div>
-                            )}
-
-                            {/* Top DPs Preview when viewing ALL DPs */}
-                            {selectedDp === 'ALL' && details.dpBreakdown.length > 0 && (
-                              <div className="pt-2 border-t border-white/10 space-y-1">
-                                <span className="block text-[9px] font-extrabold uppercase text-slate-400">
-                                  DP Snapshot ({details.dpBreakdown.length} DPs)
-                                </span>
-                                {details.dpBreakdown.slice(0, 4).map((dpRow) => (
-                                  <div
-                                    key={dpRow.id}
-                                    className="flex items-center justify-between text-[10px] gap-2"
-                                  >
-                                    <span className="text-slate-200 truncate">{dpRow.name}</span>
-                                    <span className="font-mono font-bold shrink-0">
-                                      <span className="text-sky-300">
-                                        {dpRow.target.toLocaleString()}
-                                      </span>
-                                      <span className="text-slate-500 mx-1">/</span>
-                                      <span className="text-emerald-300">
-                                        {dpRow.achieved.toLocaleString()}
-                                      </span>
+                                {isPastOrToday && achieved > 0 && (
+                                  <div className="px-0.5 sm:px-1.5 py-0.5 rounded-md sm:rounded-lg bg-emerald-600 text-white text-center sm:flex sm:items-center sm:justify-between shadow-2xs">
+                                    <span className="hidden lg:inline text-[8.5px] font-extrabold uppercase opacity-90">
+                                      {isOverachieved ? 'Over' : 'Done'}
+                                    </span>
+                                    <span className="block text-[9px] sm:text-[11px] font-black tabular-nums tracking-tighter sm:tracking-normal leading-tight whitespace-nowrap">
+                                      <span className="hidden sm:inline">✓ </span>
+                                      {achieved.toLocaleString()}
+                                      {isOverachieved && (
+                                        <span className="hidden xl:inline text-[9px] text-amber-200 ml-1">
+                                          (+{overachieved.toLocaleString()})
+                                        </span>
+                                      )}
                                     </span>
                                   </div>
-                                ))}
-                                {details.dpBreakdown.length > 4 && (
-                                  <p className="text-[9px] text-indigo-300 font-bold">
-                                    +{details.dpBreakdown.length - 4} more DP(s) — click date to
-                                    view all
-                                  </p>
+                                )}
+                              </>
+                            ) : (
+                              <div className="flex flex-col items-center justify-center py-0.5">
+                                {isWeekend ? (
+                                  <span className="text-[8.5px] sm:text-[10px] font-extrabold px-1 sm:px-2 py-0.5 rounded-md bg-amber-100/90 text-amber-800 border border-amber-200/80 leading-tight text-center">
+                                    <span className="sm:hidden">Wknd</span>
+                                    <span className="hidden sm:inline">Weekend</span>
+                                  </span>
+                                ) : isPublicHoliday ? (
+                                  <span className="text-[8px] sm:text-[10px] font-extrabold px-1 sm:px-1.5 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-200 leading-tight text-center line-clamp-2 break-words w-full">
+                                    {displayHolidayDesc}
+                                  </span>
+                                ) : achieved > 0 ? (
+                                  <div className="px-0.5 sm:px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-center w-full">
+                                    <span className="block text-[9px] sm:text-[11px] font-black tabular-nums whitespace-nowrap">
+                                      ✓ {achieved.toLocaleString()}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className="text-[9px] sm:text-[10px] font-bold text-slate-300">
+                                    —
+                                  </span>
                                 )}
                               </div>
                             )}
                           </div>
 
-                          <p className="text-[9px] text-slate-400 mt-2.5 pt-1.5 border-t border-white/10 text-center">
-                            Click date to open full details &amp; quick actions
-                          </p>
+                          <div className="w-full space-y-1">
+                            {targetVal > 0 && displayHolidayDesc && (
+                              <p className="text-[8px] sm:text-[9.5px] font-extrabold text-slate-700 text-center leading-tight line-clamp-1">
+                                {displayHolidayDesc}
+                              </p>
+                            )}
+                            {isPastOrToday && targetVal > 0 && (
+                              <div className="w-full h-1 sm:h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    pct >= 100
+                                      ? 'bg-emerald-500'
+                                      : pct >= 50
+                                      ? 'bg-indigo-500'
+                                      : pct > 0
+                                      ? 'bg-amber-500'
+                                      : 'bg-slate-300'
+                                  }`}
+                                  style={{ width: `${barPct}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+
+                          {/* INTERACTIVE HOVER DETAIL POPOVER (Desktop) */}
+                          {isHovered && (
+                            <div
+                              className={`hidden md:block absolute ${vertPos} ${horizPos} w-72 sm:w-80 bg-slate-950 text-white rounded-2xl shadow-2xl border border-slate-700 p-3.5 pointer-events-none z-50 text-left`}
+                            >
+                              <div className="flex items-start justify-between gap-2 pb-2 border-b border-white/10">
+                                <div>
+                                  <p className="text-xs font-black text-white">
+                                    {details.prettyDate}
+                                  </p>
+                                  <p className="text-[10px] font-bold text-slate-400 mt-0.5">
+                                    {holidayInfo
+                                      ? `${displayHolidayDesc}${
+                                          isWorkingOverride ? ' • Marked Working Day' : ''
+                                        }`
+                                      : 'Regular Working Day'}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                    isToday
+                                      ? 'bg-indigo-500 text-white'
+                                      : isOverachieved
+                                      ? 'bg-emerald-500 text-white'
+                                      : isPastOrToday
+                                      ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
+                                      : 'bg-sky-500/25 text-sky-300 border border-sky-400/40'
+                                  }`}
+                                >
+                                  {isToday
+                                    ? 'TODAY'
+                                    : isPastOrToday
+                                    ? `${pct}% Done`
+                                    : 'UPCOMING'}
+                                </span>
+                              </div>
+
+                              {(isShiftedOut || isShiftedIn) && (
+                                <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-indigo-500/20 border border-indigo-400/30 text-[10px] font-bold text-indigo-200 space-y-0.5">
+                                  {isShiftedOut && holidayInfo?.shift_to_date && (
+                                    <p>
+                                      ⇄ Targets shifted →{' '}
+                                      {formatShortDate(holidayInfo.shift_to_date)}
+                                    </p>
+                                  )}
+                                  {isShiftedIn && (
+                                    <p>
+                                      ↙ Includes shifted targets from{' '}
+                                      {incomingShifts
+                                        .map((x) => formatShortDate(x.holiday_date))
+                                        .join(', ')}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+
+                              <div className="mt-2.5 space-y-2">
+                                <div className="grid grid-cols-3 gap-1.5 text-center">
+                                  <div className="p-2 rounded-xl bg-white/5 border border-white/10">
+                                    <span className="block text-[9px] font-bold uppercase text-slate-400">
+                                      LPG Target
+                                    </span>
+                                    <span className="text-sm font-black text-white tabular-nums">
+                                      {targetVal.toLocaleString()}
+                                    </span>
+                                  </div>
+                                  <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-400/30">
+                                    <span className="block text-[9px] font-bold uppercase text-emerald-300">
+                                      Achieved
+                                    </span>
+                                    <span className="text-sm font-black text-emerald-300 tabular-nums">
+                                      {achieved.toLocaleString()}
+                                    </span>
+                                  </div>
+                                  {isOverachieved ? (
+                                    <div className="p-2 rounded-xl bg-emerald-500/25 border border-emerald-400/50">
+                                      <span className="block text-[8.5px] font-black uppercase text-emerald-200">
+                                        Overachieved
+                                      </span>
+                                      <span className="text-sm font-black text-emerald-200 tabular-nums">
+                                        +{overachieved.toLocaleString()}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="p-2 rounded-xl bg-violet-500/15 border border-violet-400/30">
+                                      <span className="block text-[9px] font-bold uppercase text-violet-300">
+                                        Remaining
+                                      </span>
+                                      <span className="text-sm font-black text-violet-200 tabular-nums">
+                                        {details.remaining.toLocaleString()}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {targetVal > 0 && (
+                                  <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                                    <div
+                                      className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 rounded-full"
+                                      style={{ width: `${barPct}%` }}
+                                    />
+                                  </div>
+                                )}
+
+                                {bucket.lpg_achieved_qty > 0 && (
+                                  <div className="flex items-center justify-between text-[10px] pt-1 text-slate-300">
+                                    <span>LPG Refill Distributed:</span>
+                                    <span className="font-black text-emerald-300">
+                                      {bucket.lpg_achieved_qty.toLocaleString()} Qty (
+                                      {bucket.lpg_achieved_hh.toLocaleString()} HH)
+                                    </span>
+                                  </div>
+                                )}
+
+                                {selectedDp === 'ALL' && details.dpBreakdown.length > 0 && (
+                                  <div className="pt-2 border-t border-white/10 space-y-1">
+                                    <span className="block text-[9px] font-extrabold uppercase text-slate-400">
+                                      DP Snapshot ({details.dpBreakdown.length} DPs)
+                                    </span>
+                                    {details.dpBreakdown.slice(0, 4).map((dpRow) => (
+                                      <div
+                                        key={dpRow.id}
+                                        className="flex items-center justify-between text-[10px] gap-2"
+                                      >
+                                        <span className="text-slate-200 truncate">
+                                          {dpRow.name}
+                                        </span>
+                                        <span className="font-mono font-bold shrink-0">
+                                          <span className="text-sky-300">
+                                            {dpRow.target.toLocaleString()}
+                                          </span>
+                                          <span className="text-slate-500 mx-1">/</span>
+                                          <span className="text-emerald-300">
+                                            {dpRow.achieved.toLocaleString()}
+                                          </span>
+                                        </span>
+                                      </div>
+                                    ))}
+                                    {details.dpBreakdown.length > 4 && (
+                                      <p className="text-[9px] text-indigo-300 font-bold">
+                                        +{details.dpBreakdown.length - 4} more DP(s) — click date
+                                        to view all
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              <p className="text-[9px] text-slate-400 mt-2.5 pt-1.5 border-t border-white/10 text-center">
+                                Click date to open full details &amp; quick actions
+                              </p>
+                            </div>
+                          )}
                         </div>
-                      )}
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* VIEW B: INTERACTIVE SPORTY DAY CARDS VIEW (Distinct Color Pattern Per Day) */}
+              {viewMode === 'cards' && (
+                <div className="space-y-3.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { id: 'all', label: `All Days (${monthDaysList.length})` },
+                      {
+                        id: 'targets',
+                        label: `With Target (${monthDaysList.filter((x) => x.bucket.target > 0).length})`,
+                      },
+                      {
+                        id: 'achieved',
+                        label: `Achieved (${monthDaysList.filter((x) => x.achieved > 0).length})`,
+                      },
+                      {
+                        id: 'holidays',
+                        label: `Holidays & Weekends (${
+                          monthDaysList.filter((x) => x.isWeekend || x.isPublicHoliday).length
+                        })`,
+                      },
+                    ].map((pill) => (
+                      <button
+                        key={pill.id}
+                        type="button"
+                        onClick={() => setCardFilter(pill.id as any)}
+                        className={`px-3 py-1.5 rounded-full text-xs font-extrabold border transition ${
+                          cardFilter === pill.id
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {pill.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {filteredDayCards.length === 0 ? (
+                    <div className="py-10 text-center text-xs font-bold text-slate-400 border-2 border-dashed border-slate-200 rounded-2xl">
+                      No days match this filter for {getMonthTitle(viewYear, viewMonth)}.
                     </div>
-                  );
-                })}
-              </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                      {filteredDayCards.map((item) => {
+                        const isToday = item.dateStr === todayGmt6;
+                        const isShiftedOut = Boolean(
+                          item.holidayInfo?.shift_to_date &&
+                            item.holidayInfo.shift_to_date !== item.dateStr
+                        );
+                        const isShiftedIn = item.incomingShifts.length > 0;
+
+                        const { cardCls, badgeCls } = getSportyDayCardStyle({
+                          dayOfWeek: item.dayOfWeek,
+                          isToday,
+                          isPublicHoliday: item.isPublicHoliday,
+                          isWeekend: item.isWeekend,
+                          isWorkingOverride: item.isWorkingOverride,
+                          isOverachieved: item.isOverachieved,
+                        });
+
+                        return (
+                          <div
+                            key={item.dateStr}
+                            onClick={() => setPinnedDate(item.dateStr)}
+                            className={`rounded-2xl border p-3.5 shadow-xs hover:shadow-lg hover:-translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between space-y-3 ${cardCls}`}
+                          >
+                            {/* Card Header */}
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-2.5">
+                                <div
+                                  className={`w-11 h-11 rounded-xl flex flex-col items-center justify-center shrink-0 font-black ${badgeCls}`}
+                                >
+                                  <span className="text-base leading-none">{item.dayNum}</span>
+                                  <span className="text-[8.5px] uppercase tracking-wider opacity-90 mt-0.5">
+                                    {item.dayName.slice(0, 3)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <p className="text-xs font-black text-slate-900 leading-tight">
+                                    {item.shortDate} {viewYear}
+                                  </p>
+                                  <p className="text-[10.5px] font-bold text-slate-600 mt-0.5">
+                                    {item.holidayInfo
+                                      ? `${item.displayHolidayDesc}${
+                                          item.isWorkingOverride ? ' (Working)' : ''
+                                        }`
+                                      : 'Working Day'}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-col items-end gap-1 shrink-0">
+                                {isToday && (
+                                  <span className="text-[9px] font-black px-2 py-0.5 rounded-full bg-indigo-600 text-white shadow-2xs">
+                                    TODAY
+                                  </span>
+                                )}
+                                {(item.bucket.target > 0 || item.achieved > 0) && (
+                                  <span
+                                    className={`text-[10px] font-black px-2 py-0.5 rounded-full tabular-nums ${
+                                      item.isOverachieved
+                                        ? 'bg-emerald-600 text-white shadow-2xs'
+                                        : item.pct >= 100
+                                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                        : item.pct > 0
+                                        ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                                        : 'bg-white/90 text-slate-600 border border-slate-200'
+                                    }`}
+                                  >
+                                    {item.pct}%
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Overachieved / Shift Badges */}
+                            {(item.isOverachieved || isShiftedOut || isShiftedIn) && (
+                              <div className="flex flex-wrap gap-1 text-[9.5px] font-extrabold">
+                                {item.isOverachieved && (
+                                  <span className="px-2 py-0.5 rounded-md bg-emerald-600 text-white">
+                                    ★ Overachieved +{item.overachieved.toLocaleString()}
+                                  </span>
+                                )}
+                                {isShiftedOut && item.holidayInfo?.shift_to_date && (
+                                  <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800">
+                                    ⇄ Shifted → {formatShortDate(item.holidayInfo.shift_to_date)}
+                                  </span>
+                                )}
+                                {isShiftedIn && (
+                                  <span className="px-2 py-0.5 rounded-md bg-purple-100 text-purple-800">
+                                    ↙ From{' '}
+                                    {item.incomingShifts
+                                      .map((x) => formatShortDate(x.holiday_date))
+                                      .join(', ')}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {/* 3-Column Full Metrics (Target | Achieved | Remaining / Overachieved) */}
+                            <div className="grid grid-cols-3 gap-1.5 text-center">
+                              <div className="p-2 rounded-xl bg-white/90 border border-sky-200 shadow-2xs">
+                                <span className="block text-[8.5px] font-extrabold uppercase text-sky-700">
+                                  Target
+                                </span>
+                                <span className="text-sm font-black text-slate-900 tabular-nums">
+                                  {item.bucket.target.toLocaleString()}
+                                </span>
+                              </div>
+
+                              <div className="p-2 rounded-xl bg-white/90 border border-emerald-200 shadow-2xs">
+                                <span className="block text-[8.5px] font-extrabold uppercase text-emerald-700">
+                                  Achieved
+                                </span>
+                                <span className="text-sm font-black text-emerald-800 tabular-nums">
+                                  {item.achieved.toLocaleString()}
+                                </span>
+                              </div>
+
+                              {item.isOverachieved ? (
+                                <div className="p-2 rounded-xl bg-emerald-600 text-white border border-emerald-700 shadow-2xs">
+                                  <span className="block text-[8px] font-black uppercase tracking-tight text-emerald-100">
+                                    Overachieved
+                                  </span>
+                                  <span className="text-sm font-black tabular-nums">
+                                    +{item.overachieved.toLocaleString()}
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className="p-2 rounded-xl bg-white/90 border border-violet-200 shadow-2xs">
+                                  <span className="block text-[8.5px] font-extrabold uppercase text-violet-700">
+                                    Remaining
+                                  </span>
+                                  <span className="text-sm font-black text-violet-900 tabular-nums">
+                                    {item.remaining.toLocaleString()}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Progress Bar + LPG Refill Distributed Tag */}
+                            <div className="space-y-1.5">
+                              <div className="w-full h-1.5 rounded-full bg-white/90 border border-slate-200/80 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    item.isOverachieved
+                                      ? 'bg-gradient-to-r from-emerald-500 to-teal-500'
+                                      : 'bg-gradient-to-r from-indigo-500 to-emerald-500'
+                                  }`}
+                                  style={{ width: `${item.barPct}%` }}
+                                />
+                              </div>
+                              {item.bucket.lpg_achieved_qty > 0 && (
+                                <p className="text-[10px] font-extrabold text-emerald-800 flex justify-between">
+                                  <span>LPG Refill Distributed:</span>
+                                  <span className="tabular-nums">
+                                    {item.bucket.lpg_achieved_qty.toLocaleString()} Qty
+                                  </span>
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* 2. Middle Section: Current Month's Holiday List */}

@@ -1,13 +1,17 @@
 import { NextRequest } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { SESSION_IDLE_MS, getVerifiedSessionFromRequest } from '@/lib/authSession';
 
 export interface WarehouseAuthContext {
   authenticated: boolean;
   userId: string | null;
   userEmail: string | null;
   userName: string;
+  roleId: string | null;
+  roleName: string;
   isSuperAdmin: boolean;
   assignedWhIds: string[];
+  assignedDpIds: string[];
 }
 
 export function getTodayGmt6(): string {
@@ -18,10 +22,6 @@ export function getTodayGmt6(): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-/**
- * Combines a GMT+6 date (YYYY-MM-DD) with current GMT+6 wall clock time
- * and returns a valid UTC ISO string so Postgres timestamptz sorts accurately.
- */
 export function buildGmt6SortableIso(dateStr?: string | null): string {
   const cleanDate = String(dateStr || '').split('T')[0].trim() || getTodayGmt6();
   const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
@@ -67,34 +67,55 @@ export function parseUuidArray(rawIds: any): string[] {
   );
 }
 
-/**
- * Resolves user role & assigned_wh_ids strictly on the server from the database.
- * Priority 1: Verified Supabase Bearer JWT token (Authorization header).
- * Priority 2: Validated UUID from x-user-id header (looked up directly in DB profiles).
- */
+const UNAUTHENTICATED: WarehouseAuthContext = {
+  authenticated: false,
+  userId: null,
+  userEmail: null,
+  userName: 'Guest',
+  roleId: null,
+  roleName: 'Guest',
+  isSuperAdmin: false,
+  assignedWhIds: [],
+  assignedDpIds: [],
+};
+
 export async function resolveWarehouseAuth(req: NextRequest): Promise<WarehouseAuthContext> {
   const supabase = getGdtAdminSupabase();
   let userId: string | null = null;
   let userEmail: string | null = null;
+  let sessionId: string | null = null;
   let metaAssignedWh: any = null;
+  let metaAssignedDp: any = null;
   let metaName: string | null = null;
 
-  const authHeader = req.headers.get('authorization') || '';
-  const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
+  // অগ্রাধিকার ১: সার্ভার-সাইন্ড HttpOnly কুকি
+  const signedSession = getVerifiedSessionFromRequest(req);
+  if (signedSession?.uid) {
+    userId = signedSession.uid;
+    userEmail = signedSession.email || null;
+    sessionId = signedSession.sid || null;
+  }
 
-  if (bearerToken) {
-    const { data, error } = await supabase.auth.getUser(bearerToken);
-    if (!error && data?.user) {
-      userId = data.user.id;
-      userEmail = data.user.email || null;
-      metaAssignedWh = data.user.user_metadata?.assigned_wh_ids ?? null;
-      metaName = data.user.user_metadata?.full_name || data.user.user_metadata?.name || null;
+  // অগ্রাধিকার ২: Supabase Auth Bearer JWT (যদি থাকে)
+  if (!userId) {
+    const authHeader = req.headers.get('authorization') || '';
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+
+    if (bearerToken) {
+      const { data, error } = await supabase.auth.getUser(bearerToken);
+      if (!error && data?.user) {
+        userId = data.user.id;
+        userEmail = data.user.email || null;
+        metaAssignedWh = data.user.user_metadata?.assigned_wh_ids ?? null;
+        metaAssignedDp = data.user.user_metadata?.assigned_dp_ids ?? null;
+        metaName = data.user.user_metadata?.full_name || data.user.user_metadata?.name || null;
+      }
     }
   }
 
-  // Fallback for legacy custom session without active JWT: still verifies strictly against DB
+  // অগ্রাধিকার ৩: পুরনো ট্রানজিশনাল হেডার
   if (!userId) {
     const fallbackId = (req.headers.get('x-user-id') || '').trim();
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -103,68 +124,74 @@ export async function resolveWarehouseAuth(req: NextRequest): Promise<WarehouseA
     }
   }
 
-  if (!userId) {
-    return {
-      authenticated: false,
-      userId: null,
-      userEmail: null,
-      userName: 'Guest',
-      isSuperAdmin: false,
-      assignedWhIds: [],
-    };
-  }
+  if (!userId) return UNAUTHENTICATED;
 
-  let profile: any = null;
-  const { data: pData } = await supabase
-    .from('profiles')
-    .select('*, user_roles(role_name)')
-    .eq('id', userId)
-    .maybeSingle();
-
-  if (pData) {
-    profile = pData;
-  } else {
-    const { data: pSimple } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
+  // সেশন আইডি থাকলে রিভোক/Idle/Absolute মেয়াদ যাচাই
+  if (sessionId) {
+    const { data: sess } = await supabase
+      .from('user_sessions')
+      .select('id, last_active_at, expires_at, revoked_at')
+      .eq('id', sessionId)
       .maybeSingle();
-    profile = pSimple;
-  }
 
-  let fallbackUsersRow: any = null;
-  if (!profile?.assigned_wh_ids) {
-    try {
-      const { data: uRow } = await supabase
-        .from('users')
-        .select('assigned_wh_ids, email, full_name, role')
-        .eq('id', userId)
-        .maybeSingle();
-      fallbackUsersRow = uRow;
-    } catch {
-      // Ignore if public.users table does not exist
+    const nowMs = Date.now();
+    if (!sess || sess.revoked_at) return UNAUTHENTICATED;
+    const expMs = new Date(sess.expires_at).getTime();
+    const lastActMs = new Date(sess.last_active_at).getTime();
+    if (!isNaN(expMs) && expMs <= nowMs) return UNAUTHENTICATED;
+    if (!isNaN(lastActMs) && nowMs - lastActMs > SESSION_IDLE_MS) return UNAUTHENTICATED;
+
+    // ২ মিনিটের বেশি হলে সাইলেন্টলি last_active_at আপডেট
+    if (!isNaN(lastActMs) && nowMs - lastActMs > 2 * 60 * 1000) {
+      supabase
+        .from('user_sessions')
+        .update({ last_active_at: new Date(nowMs).toISOString() })
+        .eq('id', sess.id)
+        .then(() => {});
     }
   }
 
+  const [profileRes, whMapRes, dpMapRes] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('*, user_roles(role_name)')
+      .eq('id', userId)
+      .maybeSingle(),
+    supabase.from('user_warehouses').select('warehouse_id').eq('user_id', userId),
+    supabase.from('user_dps').select('dp_id').eq('user_id', userId),
+  ]);
+
+  const profile: any = profileRes.data || null;
+  if (!profile || (profile.status && profile.status !== 'Active')) {
+    return UNAUTHENTICATED;
+  }
+
   const roleObj = Array.isArray(profile?.user_roles)
-    ? profile?.user_roles[0]
+    ? profile.user_roles[0]
     : profile?.user_roles;
-  const roleName = String(
-    roleObj?.role_name || profile?.role || fallbackUsersRow?.role || ''
-  ).toUpperCase();
+  const rawRoleName = String(roleObj?.role_name || profile?.role || 'User').trim();
+  const roleUpper = rawRoleName.toUpperCase();
 
   const isSuperAdmin =
-    roleName.includes('SUPER ADMIN') || roleName === 'ADMIN' || roleName.includes('WEB ADMIN');
+    roleUpper.includes('SUPER ADMIN') || roleUpper === 'ADMIN' || roleUpper.includes('WEB ADMIN');
 
-  const assignedWhIds = parseUuidArray(
-    profile?.assigned_wh_ids ?? fallbackUsersRow?.assigned_wh_ids ?? metaAssignedWh ?? []
-  );
+  const relWhIds = (whMapRes.data || []).map((r: any) => r.warehouse_id);
+  const relDpIds = (dpMapRes.data || []).map((r: any) => r.dp_id);
 
-  const resolvedEmail = userEmail || profile?.email || fallbackUsersRow?.email || null;
+  const assignedWhIds = parseUuidArray([
+    ...relWhIds,
+    ...parseUuidArray(profile?.assigned_wh_ids ?? metaAssignedWh ?? []),
+  ]);
+
+  const assignedDpIds = parseUuidArray([
+    ...relDpIds,
+    ...parseUuidArray(profile?.assigned_dp_ids ?? metaAssignedDp ?? []),
+  ]);
+
+  const resolvedEmail = userEmail || profile?.email || null;
   const resolvedName =
     profile?.full_name ||
     profile?.name ||
-    fallbackUsersRow?.full_name ||
     metaName ||
     (resolvedEmail ? resolvedEmail.split('@')[0] : 'User');
 
@@ -173,8 +200,11 @@ export async function resolveWarehouseAuth(req: NextRequest): Promise<WarehouseA
     userId,
     userEmail: resolvedEmail,
     userName: String(resolvedName).trim() || 'User',
+    roleId: profile?.role_id ? String(profile.role_id) : null,
+    roleName: rawRoleName,
     isSuperAdmin,
     assignedWhIds,
+    assignedDpIds,
   };
 }
 
@@ -182,4 +212,10 @@ export function isWarehousePermitted(auth: WarehouseAuthContext, warehouseId: st
   if (!auth.authenticated) return false;
   if (auth.isSuperAdmin) return true;
   return auth.assignedWhIds.includes(String(warehouseId || '').trim());
+}
+
+export function isDpPermitted(auth: WarehouseAuthContext, dpId: string): boolean {
+  if (!auth.authenticated) return false;
+  if (auth.isSuperAdmin) return true;
+  return auth.assignedDpIds.includes(String(dpId || '').trim());
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { isDpPermitted, resolveWarehouseAuth } from '@/lib/warehouseServer';
 
 export const maxDuration = 60;
 
@@ -85,6 +86,14 @@ function computeEffectiveActive(
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
     const { dateStr: todayDhaka } = getGmt6NowParts();
     const targetDate = req.nextUrl.searchParams.get('date') || todayDhaka;
@@ -98,18 +107,42 @@ export async function GET(req: NextRequest) {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    // Optional DP scope filter (used by regular user page to enforce assigned_dp_ids)
-    const dpIdsParam = req.nextUrl.searchParams.get('dpIds') || '';
-    const requestedDpIds = dpIdsParam
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const hasDpScope = requestedDpIds.length > 0;
-    const isNoAccess = requestedDpIds.includes('NONE-NO-ACCESS');
+    // সার্ভার-ভেরিফাইড DP স্কোপ: সাধারণ ইউজার কখনোই URL বদলে অন্য DP দেখতে পারবে না
+    let scopedDpIds: string[] = [];
+    let hasDpScope = false;
+    let isNoAccess = false;
+
+    if (auth.isSuperAdmin) {
+      const dpIdsParam = req.nextUrl.searchParams.get('dpIds') || '';
+      const requestedDpIds = dpIdsParam
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s && s !== 'NONE-NO-ACCESS');
+      if (requestedDpIds.length > 0) {
+        scopedDpIds = requestedDpIds;
+        hasDpScope = true;
+      }
+    } else {
+      scopedDpIds = auth.assignedDpIds;
+      hasDpScope = true;
+      if (scopedDpIds.length === 0) {
+        isNoAccess = true;
+      }
+    }
+
+    const authUserPayload = {
+      id: auth.userId,
+      name: auth.userName,
+      email: auth.userEmail || '',
+      role_name: auth.roleName,
+      is_super_admin: auth.isSuperAdmin,
+      no_dp_assigned: isNoAccess,
+    };
 
     if (isNoAccess) {
       return NextResponse.json(
         {
+          auth_user: authUserPayload,
           today_dhaka: todayDhaka,
           target_date: targetDate,
           sites: [],
@@ -137,21 +170,21 @@ export async function GET(req: NextRequest) {
       .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
       .order('sort_order', { ascending: true })
       .order('name', { ascending: true });
-    if (hasDpScope) dpsQuery = dpsQuery.in('id', requestedDpIds);
+    if (hasDpScope) dpsQuery = dpsQuery.in('id', scopedDpIds);
 
     let manifestsQuery = supabase
       .from('manifests')
       .select('*')
       .order('sort_order', { ascending: true })
       .order('created_at', { ascending: false });
-    if (hasDpScope) manifestsQuery = manifestsQuery.in('distribution_point_id', requestedDpIds);
+    if (hasDpScope) manifestsQuery = manifestsQuery.in('distribution_point_id', scopedDpIds);
 
     let dateDistQuery = supabase
       .from('distributions')
       .select('*')
       .eq('distribution_date', targetDate)
       .order('created_at', { ascending: false });
-    if (hasDpScope) dateDistQuery = dateDistQuery.in('distribution_point_id', requestedDpIds);
+    if (hasDpScope) dateDistQuery = dateDistQuery.in('distribution_point_id', scopedDpIds);
 
     let histDistQuery = supabase
       .from('distributions')
@@ -169,10 +202,10 @@ export async function GET(req: NextRequest) {
       .order('distribution_date', { ascending: false })
       .order('created_at', { ascending: false })
       .limit(historyLimit);
-    if (hasDpScope) histDistQuery = histDistQuery.in('distribution_point_id', requestedDpIds);
+    if (hasDpScope) histDistQuery = histDistQuery.in('distribution_point_id', scopedDpIds);
 
     let histCountQuery = supabase.from('distributions').select('*', { count: 'exact', head: true });
-    if (hasDpScope) histCountQuery = histCountQuery.in('distribution_point_id', requestedDpIds);
+    if (hasDpScope) histCountQuery = histCountQuery.in('distribution_point_id', scopedDpIds);
 
     const [
       { data: sites },
@@ -212,13 +245,19 @@ export async function GET(req: NextRequest) {
         .eq('begin_date', targetDate)
         .order('created_at', { ascending: false })
         .limit(250),
-      supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true }),
-      supabase.from('gdt_worker_status').select('*').eq('id', 1).maybeSingle(),
-      supabase
-        .from('gdt_system_settings')
-        .select('default_target_worker')
-        .eq('id', 1)
-        .maybeSingle(),
+      auth.isSuperAdmin
+        ? supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true })
+        : Promise.resolve({ data: [] }),
+      auth.isSuperAdmin
+        ? supabase.from('gdt_worker_status').select('*').eq('id', 1).maybeSingle()
+        : Promise.resolve({ data: null }),
+      auth.isSuperAdmin
+        ? supabase
+            .from('gdt_system_settings')
+            .select('default_target_worker')
+            .eq('id', 1)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
     ]);
 
     const distIds = (dateDistributions || []).map((d) => d.id);
@@ -232,7 +271,7 @@ export async function GET(req: NextRequest) {
     }
 
     let jobs: any[] = [];
-    if (jobIds.length > 0) {
+    if (auth.isSuperAdmin && jobIds.length > 0) {
       const { data: jobsData } = await supabase
         .from('gdt_jobs')
         .select(
@@ -264,6 +303,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(
       {
+        auth_user: authUserPayload,
         today_dhaka: todayDhaka,
         target_date: targetDate,
         sites: sites || [],
@@ -297,12 +337,27 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const body = await req.json();
     const { action, payload } = body;
     const supabase = getGdtAdminSupabase();
 
-    // 1. Trigger Auto-Fetch Jobs (Admin automation only)
+    // ১. Auto-Fetch Jobs (শুধুমাত্র অ্যাডমিন/সুপার অ্যাডমিন)
     if (action === 'trigger_auto_fetch') {
+      if (!auth.isSuperAdmin) {
+        return NextResponse.json(
+          { error: 'Only Admin / Super Admin accounts can trigger portal auto-fetch jobs.' },
+          { status: 403 }
+        );
+      }
+
       const { date, site_batches, download_pdf, show_browser, target_worker_id } = payload || {};
       if (!date || !Array.isArray(site_batches) || site_batches.length === 0) {
         return NextResponse.json(
@@ -394,10 +449,18 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 2. Check Existing Same-Day Reports (for Double-Confirmation Warning Popup)
+    // ২. Same-Day Duplicate Check (অনুমোদিত DP-তে সীমাবদ্ধ)
     if (action === 'check_same_day_duplicates') {
       const { distribution_date, dp_ids, exclude_distribution_id } = payload || {};
       if (!distribution_date || !Array.isArray(dp_ids) || dp_ids.length === 0) {
+        return NextResponse.json({ ok: true, existing_reports: [] });
+      }
+
+      const permittedDpIds = dp_ids
+        .map((id: any) => String(id || '').trim())
+        .filter((id: string) => id && isDpPermitted(auth, id));
+
+      if (permittedDpIds.length === 0) {
         return NextResponse.json({ ok: true, existing_reports: [] });
       }
 
@@ -414,7 +477,7 @@ export async function POST(req: NextRequest) {
           )
         `
         )
-        .in('distribution_point_id', dp_ids)
+        .in('distribution_point_id', permittedDpIds)
         .eq('distribution_date', distribution_date)
         .order('created_at', { ascending: false });
 
@@ -431,23 +494,39 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 3. Atomic Combined Save / Update via Single PostgreSQL Transaction RPC
+    // ৩. Atomic Combined Save / Update (সার্ভার-ভেরিফাইড DP ও অপারেটর আইডেন্টিটি)
     if (action === 'save_distribution_batch') {
-      const {
-        distribution_date,
-        remarks,
-        operator_id,
-        operator_name,
-        operator_email,
-        client_request_id,
-        groups,
-      } = payload || {};
+      const { distribution_date, remarks, client_request_id, groups } = payload || {};
 
       if (!distribution_date || !Array.isArray(groups) || groups.length === 0) {
         return NextResponse.json(
           { error: 'Date and at least one DP group with items are required.' },
           { status: 400 }
         );
+      }
+
+      for (const g of groups) {
+        const dpId = String(g?.distribution_point_id || '').trim();
+        if (!dpId || !isDpPermitted(auth, dpId)) {
+          return NextResponse.json(
+            { error: 'You are not authorized to submit reports for this Distribution Point.' },
+            { status: 403 }
+          );
+        }
+
+        if (g?.distribution_id) {
+          const { data: existingDist } = await supabase
+            .from('distributions')
+            .select('id, distribution_point_id')
+            .eq('id', g.distribution_id)
+            .maybeSingle();
+          if (!existingDist || !isDpPermitted(auth, existingDist.distribution_point_id)) {
+            return NextResponse.json(
+              { error: 'You are not authorized to update this distribution transaction.' },
+              { status: 403 }
+            );
+          }
+        }
       }
 
       const exactDateTimeStr = getSortableGmt6DateString(distribution_date);
@@ -457,9 +536,9 @@ export async function POST(req: NextRequest) {
         p_payload: {
           distribution_date,
           remarks: remarks || null,
-          operator_id: operator_id || null,
-          operator_name: (operator_name || 'Unknown User').trim(),
-          operator_email: (operator_email || '').trim() || null,
+          operator_id: auth.userId,
+          operator_name: auth.userName,
+          operator_email: auth.userEmail || null,
           exact_datetime: exactDateTimeStr,
           gmt6_display: gmt6DisplayNow,
           client_request_id: (client_request_id || '').trim() || null,
@@ -503,23 +582,31 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4. Atomic Edit Existing Transaction via Single PostgreSQL Transaction RPC
+    // ৪. Atomic Edit Existing Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
     if (action === 'edit_distribution') {
-      const {
-        distribution_id,
-        distribution_date,
-        remarks,
-        operator_id,
-        operator_name,
-        operator_email,
-        client_request_id,
-        items,
-      } = payload || {};
+      const { distribution_id, distribution_date, remarks, client_request_id, items } =
+        payload || {};
 
       if (!distribution_id || !distribution_date || !Array.isArray(items)) {
         return NextResponse.json(
           { error: 'Distribution ID, date, and items are required.' },
           { status: 400 }
+        );
+      }
+
+      const { data: existingDist } = await supabase
+        .from('distributions')
+        .select('id, distribution_point_id')
+        .eq('id', distribution_id)
+        .maybeSingle();
+
+      if (!existingDist) {
+        return NextResponse.json({ error: 'Distribution transaction not found.' }, { status: 404 });
+      }
+      if (!isDpPermitted(auth, existingDist.distribution_point_id)) {
+        return NextResponse.json(
+          { error: 'You are not authorized to edit this distribution transaction.' },
+          { status: 403 }
         );
       }
 
@@ -531,9 +618,9 @@ export async function POST(req: NextRequest) {
           distribution_id,
           distribution_date,
           remarks: remarks || null,
-          operator_id: operator_id || null,
-          operator_name: (operator_name || 'Unknown User').trim(),
-          operator_email: (operator_email || '').trim() || null,
+          operator_id: auth.userId,
+          operator_name: auth.userName,
+          operator_email: auth.userEmail || null,
           exact_datetime: exactDateTimeStr,
           gmt6_display: gmt6EditNow,
           client_request_id: (client_request_id || '').trim() || null,
@@ -560,11 +647,27 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 5. Atomic Delete / Revert Transaction via Single PostgreSQL Transaction RPC
+    // ৫. Atomic Delete / Revert Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
     if (action === 'delete_distribution') {
       const { distribution_id } = payload || {};
       if (!distribution_id) {
         return NextResponse.json({ error: 'Distribution ID is required.' }, { status: 400 });
+      }
+
+      const { data: existingDist } = await supabase
+        .from('distributions')
+        .select('id, distribution_point_id')
+        .eq('id', distribution_id)
+        .maybeSingle();
+
+      if (!existingDist) {
+        return NextResponse.json({ error: 'Distribution transaction not found.' }, { status: 404 });
+      }
+      if (!isDpPermitted(auth, existingDist.distribution_point_id)) {
+        return NextResponse.json(
+          { error: 'You are not authorized to delete this distribution transaction.' },
+          { status: 403 }
+        );
       }
 
       const { data: rpcRes, error: rpcErr } = await supabase.rpc('rpc_delete_distribution', {

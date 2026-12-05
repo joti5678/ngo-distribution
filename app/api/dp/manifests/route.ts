@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase, verifyMasterPassword } from '@/lib/gdtServer';
+import { resolveWarehouseAuth } from '@/lib/warehouseServer';
 
 function getTodayDhakaIso(): string {
   try {
@@ -146,7 +147,6 @@ function matchManifestTypeUniversal(
   return null;
 }
 
-// Auto-route Uncategorized manifests into rule's target category AND auto-attach warehouse products
 async function runProductKeywordAutoAttach(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   options: { ruleId?: string; includeInactive?: boolean } = {}
@@ -237,10 +237,6 @@ async function runProductKeywordAutoAttach(
       const ruleType = String(rule.apply_to_type || '').trim();
       const ruleTypeLower = ruleType.toLowerCase();
 
-      // If rule specifies a category (e.g. "General NFI"):
-      // - Auto-route if manifest is Uncategorized
-      // - Attach if manifest is already in this category
-      // - Skip if manifest already belongs to a different category
       if (ruleType && ruleTypeLower !== 'all') {
         if (currentTypeLower && currentTypeLower !== ruleTypeLower) {
           continue;
@@ -269,7 +265,6 @@ async function runProductKeywordAutoAttach(
       continue;
     }
 
-    // 1. Auto-route Uncategorized manifest into rule's target category
     if (targetCategoryToAssign) {
       const matchedTypeRow = typeByLowerName.get(targetCategoryToAssign.toLowerCase());
       const patch: Record<string, any> = {
@@ -294,7 +289,6 @@ async function runProductKeywordAutoAttach(
       manifestsRouted += 1;
     }
 
-    // 2. Attach matched warehouse products
     if (toAddProductIds.length > 0) {
       let nextSort = maxSortByManifest.get(m.id) || attachedSet.size;
       const rowsToInsert = toAddProductIds.map((pid) => {
@@ -326,6 +320,20 @@ async function runProductKeywordAutoAttach(
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+    if (!auth.isSuperAdmin) {
+      return NextResponse.json(
+        { error: 'Only Admin / Super Admin accounts can access manifest automation controls.' },
+        { status: 403 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
     const jobIdsParam =
       req.nextUrl.searchParams.get('jobIds') || req.nextUrl.searchParams.get('jobId') || '';
@@ -472,6 +480,20 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+    if (!auth.isSuperAdmin) {
+      return NextResponse.json(
+        { error: 'Only Admin / Super Admin accounts can perform manifest automation actions.' },
+        { status: 403 }
+      );
+    }
+
     const body = await req.json();
     const { action, masterPassword, payload } = body;
     const supabase = getGdtAdminSupabase();
@@ -1307,7 +1329,6 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Also apply Manifest-Name Keyword -> Category Auto-Route & Product Auto-Attach Rules
       const kwProdRes = await runProductKeywordAutoAttach(supabase, { includeInactive });
 
       return NextResponse.json({
@@ -1396,7 +1417,7 @@ export async function POST(req: NextRequest) {
       }
 
       if (cleanReview === 'approved') {
-        record.reviewed_by = (reviewed_by || 'Admin').trim();
+        record.reviewed_by = (reviewed_by || auth.userName || 'Admin').trim();
         record.reviewed_at = nowIso;
       }
 
@@ -1493,7 +1514,7 @@ export async function POST(req: NextRequest) {
         .from('manifests')
         .update({
           review_status: 'approved',
-          reviewed_by: (payload?.reviewed_by || 'Admin').trim(),
+          reviewed_by: (payload?.reviewed_by || auth.userName || 'Admin').trim(),
           reviewed_at: new Date().toISOString(),
         })
         .in('id', ids);

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { resolveWarehouseAuth } from '@/lib/warehouseServer';
 
 export const maxDuration = 60;
 
@@ -9,11 +10,24 @@ interface UsageStat {
   total_qty: number;
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+    if (!auth.isSuperAdmin) {
+      return NextResponse.json(
+        { error: 'Only Admin / Super Admin accounts can access manifest alignment.' },
+        { status: 403 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
 
-    // 1. Aggregate submitted distribution usage per manifest_id
     const { data: distItems, error: distErr } = await supabase
       .from('distribution_items')
       .select('manifest_id, distribution_id, quantity');
@@ -47,7 +61,6 @@ export async function GET() {
       };
     }
 
-    // 2. Optional suggestions of portal manifest names seen in gdt_live_results (safe fallback)
     const portal_manifest_suggestions: {
       site_id: string;
       manifest_name: string;
@@ -97,6 +110,20 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+    if (!auth.isSuperAdmin) {
+      return NextResponse.json(
+        { error: 'Only Admin / Super Admin accounts can align or merge manifests.' },
+        { status: 403 }
+      );
+    }
+
     const body = await req.json();
     const {
       mode,
@@ -136,7 +163,10 @@ export async function POST(req: NextRequest) {
         );
       }
     } else {
-      return NextResponse.json({ error: `Unsupported alignment mode: ${cleanMode}` }, { status: 400 });
+      return NextResponse.json(
+        { error: `Unsupported alignment mode: ${cleanMode}` },
+        { status: 400 }
+      );
     }
 
     const supabase = getGdtAdminSupabase();

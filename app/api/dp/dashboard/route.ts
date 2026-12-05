@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { resolveWarehouseAuth } from '@/lib/warehouseServer';
 
 export const maxDuration = 60;
 
@@ -384,7 +385,7 @@ function parseLiveBeneficiaryStatus(row: any): {
 async function fetchAllDistributionsUpTo(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   endDate: string,
-  requestedDpIds: string[]
+  scopedDpIds: string[]
 ) {
   const allRows: any[] = [];
   const pageSize = 1000;
@@ -406,8 +407,8 @@ async function fetchAllDistributionsUpTo(
       .order('distribution_date', { ascending: false })
       .range(offset, offset + pageSize - 1);
 
-    if (requestedDpIds.length > 0) {
-      q = q.in('distribution_point_id', requestedDpIds);
+    if (scopedDpIds.length > 0) {
+      q = q.in('distribution_point_id', scopedDpIds);
     }
 
     const { data, error } = await q;
@@ -423,6 +424,14 @@ async function fetchAllDistributionsUpTo(
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
     const todayDhaka = getTodayGmt6();
     const defaultMonth = getMonthRangeForDate(todayDhaka);
@@ -433,18 +442,43 @@ export async function GET(req: NextRequest) {
     const endDate = rawStart <= rawEnd ? rawEnd : rawStart;
     const includeInactive = req.nextUrl.searchParams.get('includeInactive') === 'true';
 
-    const dpIdsParam = req.nextUrl.searchParams.get('dpIds') || '';
-    const requestedDpIds = dpIdsParam
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const hasDpScope = requestedDpIds.length > 0;
-    const isNoAccess = requestedDpIds.includes('NONE-NO-ACCESS');
+    // সার্ভার-ভেরিফাইড DP স্কোপ: সাধারণ ইউজার URL বদলে অন্য DP দেখতে পারবে না
+    let scopedDpIds: string[] = [];
+    let hasDpScope = false;
+    let isNoAccess = false;
+
+    if (auth.isSuperAdmin) {
+      const dpIdsParam = req.nextUrl.searchParams.get('dpIds') || '';
+      const requested = dpIdsParam
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s && s !== 'NONE-NO-ACCESS');
+      if (requested.length > 0) {
+        scopedDpIds = requested;
+        hasDpScope = true;
+      }
+    } else {
+      scopedDpIds = auth.assignedDpIds;
+      hasDpScope = true;
+      if (scopedDpIds.length === 0) {
+        isNoAccess = true;
+      }
+    }
+
+    const authUserPayload = {
+      id: auth.userId,
+      name: auth.userName,
+      email: auth.userEmail || '',
+      role_name: auth.roleName,
+      is_super_admin: auth.isSuperAdmin,
+      no_dp_assigned: isNoAccess,
+    };
 
     if (isNoAccess) {
       return NextResponse.json(
         {
           ok: true,
+          auth_user: authUserPayload,
           today_dhaka: todayDhaka,
           date_range: { startDate, endDate },
           settings: {
@@ -487,14 +521,14 @@ export async function GET(req: NextRequest) {
       .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
       .order('sort_order', { ascending: true })
       .order('name', { ascending: true });
-    if (hasDpScope) dpsQuery = dpsQuery.in('id', requestedDpIds);
+    if (hasDpScope) dpsQuery = dpsQuery.in('id', scopedDpIds);
 
     let manifestsQuery = supabase
       .from('manifests')
       .select('*')
       .order('sort_order', { ascending: true })
       .order('created_at', { ascending: false });
-    if (hasDpScope) manifestsQuery = manifestsQuery.in('distribution_point_id', requestedDpIds);
+    if (hasDpScope) manifestsQuery = manifestsQuery.in('distribution_point_id', scopedDpIds);
 
     const [
       { data: sites },
@@ -535,10 +569,9 @@ export async function GET(req: NextRequest) {
         .from('lpg_refill_targets')
         .select('target_date, target_month, dp_id, target_quantity, final_target'),
       supabase.from('lpg_monthly_backlogs').select('target_month, dp_id, backlog_quantity'),
-      fetchAllDistributionsUpTo(supabase, endDate, requestedDpIds),
+      fetchAllDistributionsUpTo(supabase, endDate, hasDpScope ? scopedDpIds : []),
     ]);
 
-    // Normalize & sort products strictly by Database Catalog sequence
     const products = (rawProducts || [])
       .map((p: any) => ({
         id: p.id,
@@ -598,7 +631,6 @@ export async function GET(req: NextRequest) {
       itemsByManifest.set(mi.manifest_id, list);
     }
 
-    // Build latest GDT Beneficiary Status map from gdt_live_results
     const latestLiveStatusMap = new Map<
       string,
       {
@@ -625,7 +657,6 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Build Monthly LPG Target per DP for all months intersecting [startDate, endDate]
     const monthsInRange = getMonthsInRange(startDate, endDate);
     const validYmSet = new Set(monthsInRange.map((m) => m.ym));
     const validMonYearSet = new Set(monthsInRange.map((m) => m.monYear.toLowerCase()));
@@ -676,14 +707,12 @@ export async function GET(req: NextRequest) {
         lpgMonthlyByDp[dpId].daily_sum + lpgMonthlyByDp[dpId].backlog_sum;
     }
 
-    // Build Effective Type Rules map
     const effectiveTypeRules: Record<string, CountingRuleConfig> = {};
     for (const mt of manifestTypes || []) {
       const autoDef = buildAutoDefaultRule(mt.name, mt.default_report_category, 1);
       effectiveTypeRules[mt.name] = sanitizeRule(settings.type_rules[mt.name], autoDef);
     }
 
-    // Group distribution_items by manifest_id + build daily_report_entries (with product catalog sort_order)
     const distEntriesByManifest = new Map<string, { distDate: string; rows: any[] }[]>();
     const dailyMatrixAcc = new Map<
       string,
@@ -785,7 +814,6 @@ export async function GET(req: NextRequest) {
 
     const firstMonthStart = `${startDate.slice(0, 7)}-01`;
 
-    // Filter eligible manifests for the selected range
     const scopedManifests = (manifests || []).filter((m) => {
       const activeInRange = isManifestActiveInRange(m, startDate, endDate);
       if (includeInactive) return true;
@@ -794,7 +822,6 @@ export async function GET(req: NextRequest) {
       return dEntries.some((e) => e.distDate >= startDate && e.distDate <= endDate);
     });
 
-    // First pass: evaluate GDT metrics, distribution metrics, and rules for each manifest
     const prelimManifests = scopedManifests.map((m) => {
       const typeName = (m.manifest_type || 'Uncategorized').trim();
       const mappedItems = itemsByManifest.get(m.id) || [];
@@ -900,7 +927,6 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // Second pass: resolve DP-level Monthly LPG targets without double-counting Main + RC manifests
     const lpgDbManifestsByDp = new Map<string, typeof prelimManifests>();
     for (const pm of prelimManifests) {
       if (pm.rule.target_source === 'lpg_monthly_db' && pm.dp_id !== 'UNASSIGNED') {
@@ -952,7 +978,6 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // Finalize manifest rows
     const manifestRows = prelimManifests.map((pm) => {
       let base_target = pm.gdt_target;
       let prior_reduced = 0;
@@ -1186,6 +1211,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         ok: true,
+        auth_user: authUserPayload,
         today_dhaka: todayDhaka,
         date_range: { startDate, endDate, months: monthsInRange.map((m) => m.monYear) },
         settings,
@@ -1213,6 +1239,20 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+    if (!auth.isSuperAdmin) {
+      return NextResponse.json(
+        { error: 'Only Admin / Super Admin accounts can modify global dashboard settings.' },
+        { status: 403 }
+      );
+    }
+
     const body = await req.json();
     const { action, payload } = body || {};
 
@@ -1231,9 +1271,7 @@ export async function POST(req: NextRequest) {
       payload?.manifest_overrides && typeof payload.manifest_overrides === 'object'
         ? payload.manifest_overrides
         : {};
-    const updatedByName = payload?.updated_by_name
-      ? String(payload.updated_by_name).trim()
-      : 'Admin';
+    const updatedByName = auth.userName || 'Admin';
 
     const { error } = await supabase.from('dp_dashboard_settings').upsert(
       {

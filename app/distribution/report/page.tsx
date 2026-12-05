@@ -2,7 +2,6 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { createClient } from '@supabase/supabase-js';
 import InteractiveDateCalendar, { getTodayGmt6 } from '../components/InteractiveDateCalendar';
 import DistributionHistorySection, {
   HistoryDistributionRecord,
@@ -16,11 +15,6 @@ import ReportSubmitModals, {
   PendingSaveGroup,
   StockShortageItem,
 } from '../../automation/dp-daily-report/components/ReportSubmitModals';
-
-const supabaseClient = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 interface PortalItem {
   id: string;
@@ -324,31 +318,9 @@ function extractAutoQuantitiesFromLiveResult(
   return { productQuantities, hasData: true };
 }
 
-function parseAssignedDpIds(rawIds: any): string[] {
-  let dpIds: string[] = [];
-  if (typeof rawIds === 'string') {
-    try {
-      const parsed = JSON.parse(rawIds);
-      if (Array.isArray(parsed)) dpIds = parsed;
-      else if (parsed) dpIds = [String(parsed)];
-    } catch {
-      dpIds = rawIds.includes(',') ? rawIds.split(',') : [rawIds];
-    }
-  } else if (Array.isArray(rawIds)) {
-    dpIds = rawIds;
-  } else if (rawIds && typeof rawIds === 'object') {
-    dpIds = Object.values(rawIds);
-  }
-  return Array.from(new Set(dpIds.map((id) => String(id).trim()).filter(Boolean)));
-}
-
 export default function UserDailyDistributionReportPage() {
-  // User Identity & Assigned DP Scope
-  const [authUserId, setAuthUserId] = useState<string | null>(null);
-  const [authUserName, setAuthUserName] = useState<string>('Unknown User');
-  const [authUserEmail, setAuthUserEmail] = useState<string>('');
-  const [scopeReady, setScopeReady] = useState<boolean>(false);
-  const [dpScopeParam, setDpScopeParam] = useState<string>('NONE-NO-ACCESS');
+  // সার্ভার-ভেরিফাইড ইউজার ইনফো ও DP অ্যাক্সেস
+  const [authUserName, setAuthUserName] = useState<string>('User');
   const [noDpAssigned, setNoDpAssigned] = useState<boolean>(false);
 
   const [loading, setLoading] = useState<boolean>(true);
@@ -364,7 +336,7 @@ export default function UserDailyDistributionReportPage() {
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState<boolean>(false);
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
 
-  // Workspace Selection (GMT+6 date always)
+  // Workspace Selection (GMT+6 তারিখ)
   const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
@@ -400,78 +372,14 @@ export default function UserDailyDistributionReportPage() {
     setTimeout(() => setNotice(null), 6000);
   };
 
-  // Resolve GMT+6 date + User identity + Assigned DP scope
+  // GMT+6 আজকের তারিখ সেট
   useEffect(() => {
     setReportDate((prev) => prev || getTodayGmt6());
-
-    const initUserScope = async () => {
-      try {
-        const {
-          data: { user },
-        } = await supabaseClient.auth.getUser();
-        const sessionStr =
-          typeof window !== 'undefined' ? localStorage.getItem('user_session') : null;
-        const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-        let profile: any = null;
-        if (user) {
-          setAuthUserId(user.id);
-          setAuthUserEmail(user.email || '');
-          const { data } = await supabaseClient
-            .from('profiles')
-            .select('*')
-            .eq('id', user.id)
-            .maybeSingle();
-          profile = data;
-        } else if (sessionUser?.email) {
-          setAuthUserEmail(sessionUser.email);
-        }
-
-        const resolvedName =
-          profile?.full_name ||
-          profile?.name ||
-          sessionUser?.full_name ||
-          sessionUser?.name ||
-          user?.user_metadata?.full_name ||
-          user?.user_metadata?.name ||
-          (user?.email ? user.email.split('@')[0] : sessionUser?.email?.split('@')[0]) ||
-          'Unknown User';
-        setAuthUserName(String(resolvedName).trim());
-
-        const roleStr = String(profile?.role || sessionUser?.role || '').toUpperCase();
-        const isSuperAdmin =
-          roleStr === 'SUPER ADMIN' || roleStr === 'ADMIN' || roleStr.includes('WEB ADMIN');
-
-        if (isSuperAdmin) {
-          setDpScopeParam('');
-          setNoDpAssigned(false);
-        } else {
-          const cleanDpIds = parseAssignedDpIds(
-            profile?.assigned_dp_ids ?? sessionUser?.assigned_dp_ids ?? []
-          );
-          if (cleanDpIds.length > 0) {
-            setDpScopeParam(cleanDpIds.join(','));
-            setNoDpAssigned(false);
-          } else {
-            setDpScopeParam('NONE-NO-ACCESS');
-            setNoDpAssigned(true);
-          }
-        }
-      } catch (err) {
-        console.error('Error resolving assigned DP scope:', err);
-        setDpScopeParam('NONE-NO-ACCESS');
-        setNoDpAssigned(true);
-      } finally {
-        setScopeReady(true);
-      }
-    };
-
-    initUserScope();
   }, []);
 
   const fetchData = async (dateOverride?: string, histLimitOverride?: number) => {
     const targetDate = dateOverride || reportDate;
-    if (!targetDate || !scopeReady) return;
+    if (!targetDate) return;
 
     try {
       const targetHistLimit = histLimitOverride !== undefined ? histLimitOverride : historyLimit;
@@ -479,15 +387,22 @@ export default function UserDailyDistributionReportPage() {
         date: targetDate,
         historyLimit: String(targetHistLimit),
       });
-      if (dpScopeParam) {
-        params.set('dpIds', dpScopeParam);
-      }
 
       const res = await fetch(`/api/dp/daily-report?${params.toString()}`, {
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load daily report data');
+
+      if (data.auth_user) {
+        setAuthUserName(data.auth_user.name || 'User');
+        setNoDpAssigned(Boolean(data.auth_user.no_dp_assigned));
+      }
 
       const allowedDps: DpItem[] = data.distribution_points || [];
       setSites(data.sites || []);
@@ -513,9 +428,9 @@ export default function UserDailyDistributionReportPage() {
   };
 
   useEffect(() => {
-    if (!scopeReady || !reportDate) return;
+    if (!reportDate) return;
     fetchData(reportDate, historyLimit);
-  }, [scopeReady, dpScopeParam, reportDate]);
+  }, [reportDate]);
 
   const callApi = async (action: string, payload?: any) => {
     const res = await fetch('/api/dp/daily-report', {
@@ -524,6 +439,10 @@ export default function UserDailyDistributionReportPage() {
       cache: 'no-store',
       body: JSON.stringify({ action, payload }),
     });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
@@ -553,6 +472,13 @@ export default function UserDailyDistributionReportPage() {
           cache: 'no-store',
           body: JSON.stringify({ action, payload }),
         });
+
+        if (res.status === 401) {
+          window.location.replace('/login');
+          const authErr: any = new Error('Session expired. Please sign in again.');
+          authErr.noRetry = true;
+          throw authErr;
+        }
 
         let data: any = {};
         try {
@@ -624,7 +550,7 @@ export default function UserDailyDistributionReportPage() {
   const computeContextKey = (dpId: string, dt: string, sf: 'ALL' | 'LPG' | 'NFI') =>
     `${dpId}|${dt}|${sf}`;
 
-  // Build fresh draft blocks (silently pre-fills quantities if Admin already fetched portal data)
+  // Build fresh draft blocks
   const buildFreshDraftBlocks = () => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
@@ -1282,9 +1208,6 @@ export default function UserDailyDistributionReportPage() {
         {
           distribution_date: reportDate,
           remarks,
-          operator_id: authUserId,
-          operator_name: authUserName,
-          operator_email: authUserEmail,
           client_request_id: reqId,
           groups: saveGroups.map((g) => ({
             distribution_id: g.distribution_id,
@@ -1362,9 +1285,6 @@ export default function UserDailyDistributionReportPage() {
     try {
       const res = await callApiWithRetry('edit_distribution', {
         ...payload,
-        operator_id: authUserId,
-        operator_name: authUserName,
-        operator_email: authUserEmail,
         client_request_id: generateClientRequestId('edit'),
       });
       await fetchData(reportDate, historyLimit);
@@ -1462,7 +1382,6 @@ export default function UserDailyDistributionReportPage() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800">
-      {/* Custom Keyframes for Animated Multi-Color Gradient Circle Button */}
       <style
         dangerouslySetInnerHTML={{
           __html: `
@@ -1488,8 +1407,8 @@ export default function UserDailyDistributionReportPage() {
         }}
       />
 
-      {/* Clean Header Bar (Extra right padding avoids overlap with floating profile avatar) */}
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 pr-16 md:pr-20 py-3.5 sticky top-0 z-30 shadow-xs">
+      {/* Clean Header Bar */}
+      <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-xs">
         <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -1551,7 +1470,7 @@ export default function UserDailyDistributionReportPage() {
           </div>
         )}
 
-        {/* Top Control Bar: Unified Assigned DP (Also Filters Last Transactions) + Highlighted Calendar + Stream Filter */}
+        {/* Top Control Bar */}
         <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
             <div className="md:col-span-5">
@@ -1660,7 +1579,7 @@ export default function UserDailyDistributionReportPage() {
           </div>
         ) : (
           <>
-            {/* Editing Loaded Report Banner OR High-Visibility SOLID RED Duplicate Report Alert Banner */}
+            {/* Editing Loaded Report Banner OR High-Visibility Duplicate Report Alert Banner */}
             {loadedDist ? (
               <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white rounded-2xl px-5 py-4 shadow-lg border-2 border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-start sm:items-center gap-3">
@@ -1695,7 +1614,6 @@ export default function UserDailyDistributionReportPage() {
                 <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-red-700 via-rose-600 to-red-700 text-white p-4 sm:p-5 shadow-xl border-2 border-red-400">
                   <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                     <div className="flex items-start gap-3.5">
-                      {/* Pulsing Alert Circle */}
                       <div className="relative flex items-center justify-center w-11 h-11 rounded-full bg-white/15 border border-white/30 shrink-0 mt-0.5">
                         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-yellow-300 opacity-30" />
                         <span className="text-xl relative">⚠️</span>
@@ -1727,17 +1645,13 @@ export default function UserDailyDistributionReportPage() {
                       </div>
                     </div>
 
-                    {/* Interactive Multi-Color Spinning Gradient Circle Ring Button */}
                     <div className="shrink-0 flex justify-start lg:justify-end">
                       <button
                         type="button"
                         onClick={() => handleLoadPreviousReport(sameDateReportsForSelectedDp[0])}
                         className="relative inline-flex items-center justify-center p-[3px] rounded-full overflow-hidden group shadow-2xl hover:scale-[1.04] active:scale-[0.98] transition-all cursor-pointer"
                       >
-                        {/* Rotating multi-color gradient ring */}
                         <span className="animate-conic-ring absolute inset-[-120%] opacity-95 group-hover:opacity-100" />
-
-                        {/* Inner dark high-contrast pill with animated gradient circle indicator */}
                         <span className="relative inline-flex items-center gap-2.5 px-5 py-2.5 rounded-full bg-slate-950 group-hover:bg-slate-900 text-white font-black text-xs sm:text-sm tracking-wide transition-colors">
                           <span className="relative flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-yellow-300 opacity-75" />
@@ -1764,7 +1678,6 @@ export default function UserDailyDistributionReportPage() {
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
                 {/* LEFT (8 cols): Active Manifests Input Blocks */}
                 <div className="xl:col-span-8 space-y-4">
-                  {/* Active Manifests Header + Manual Selector + Interactive "+ Create Manifest" Prompt */}
                   <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-sm space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <span className="text-xs sm:text-sm font-extrabold text-slate-900">
@@ -1774,7 +1687,6 @@ export default function UserDailyDistributionReportPage() {
                         </span>
                       </span>
 
-                      {/* Interactive "Not found all Manifest?" + Create Manifest CTA */}
                       <div className="flex flex-wrap items-center gap-2 bg-indigo-50/80 border border-indigo-200 rounded-xl px-2.5 py-1.5">
                         <span className="text-[11px] font-bold text-indigo-900">
                           Not found all manifests?
@@ -1851,7 +1763,6 @@ export default function UserDailyDistributionReportPage() {
                               : 'border-slate-200'
                           }`}
                         >
-                          {/* Manifest Header */}
                           <div
                             className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
                               block.prefilled_from_portal
@@ -1887,7 +1798,6 @@ export default function UserDailyDistributionReportPage() {
                               </h3>
                             </div>
 
-                            {/* Optional Independent Total HH */}
                             <div
                               className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-lg px-3 py-1.5"
                               title="Optional manifest-level Total HH. Does not change product quantities."
@@ -1911,7 +1821,6 @@ export default function UserDailyDistributionReportPage() {
                             </div>
                           </div>
 
-                          {/* Product Lines Table */}
                           <div className="p-3.5 space-y-2">
                             {block.products.length === 0 ? (
                               <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
@@ -2074,7 +1983,7 @@ export default function UserDailyDistributionReportPage() {
                   </div>
                 </div>
 
-                {/* RIGHT (4 cols): STATIC Stock Check Summary + STATIC Load Previous Report */}
+                {/* RIGHT (4 cols): Stock Check Summary + Load Previous Report */}
                 <div className="xl:col-span-4 space-y-4">
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
                     <div className="p-4 bg-slate-900 text-white space-y-1">
@@ -2195,7 +2104,7 @@ export default function UserDailyDistributionReportPage() {
                     </div>
                   </div>
 
-                  {/* STATIC Load Previous Report Card */}
+                  {/* Load Previous Report Card */}
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
                     <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
                       <span className="text-xs font-bold text-slate-800">
@@ -2290,7 +2199,7 @@ export default function UserDailyDistributionReportPage() {
               </div>
             )}
 
-            {/* FULL-WIDTH BOTTOM SECTION: LAST TRANSACTIONS (AUTO-FILTERED BY TOP SELECTED DP) */}
+            {/* FULL-WIDTH BOTTOM SECTION: LAST TRANSACTIONS */}
             <DistributionHistorySection
               historyItems={historyDistributions}
               totalDbCount={totalHistoryCount}

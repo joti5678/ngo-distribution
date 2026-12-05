@@ -2,20 +2,17 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { createClient } from '@supabase/supabase-js';
-import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import {
+  StyledExcelColumn,
+  exportStyledExcelWorkbook,
+} from '@/lib/styledExcel';
 import InteractiveDateCalendar, {
   formatPrettyGmt6Date,
   formatShortPrettyDate,
   getTodayGmt6,
 } from '../components/InteractiveDateCalendar';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 const STATUS_OPTIONS = ['Active', 'Hold', 'Inactive'] as const;
 
@@ -40,24 +37,6 @@ function getGmt6NowDisplay(): string {
   return `${dd}/${mm}/${yyyy}, ${hh12}:${min} ${ampm}`;
 }
 
-function parseAssignedDpIds(rawIds: any): string[] {
-  let dpIds: string[] = [];
-  if (typeof rawIds === 'string') {
-    try {
-      const parsed = JSON.parse(rawIds);
-      if (Array.isArray(parsed)) dpIds = parsed;
-      else if (parsed) dpIds = [String(parsed)];
-    } catch {
-      dpIds = rawIds.includes(',') ? rawIds.split(',') : [rawIds];
-    }
-  } else if (Array.isArray(rawIds)) {
-    dpIds = rawIds;
-  } else if (rawIds && typeof rawIds === 'object') {
-    dpIds = Object.values(rawIds);
-  }
-  return Array.from(new Set(dpIds.map((id) => String(id).trim()).filter(Boolean)));
-}
-
 const sortManifestsBySequence = (list: any[]) => {
   return [...list].sort((a, b) => {
     const seqA = Number(a.sort_order) || 0;
@@ -68,21 +47,6 @@ const sortManifestsBySequence = (list: any[]) => {
       return seqA - seqB;
     }
     return String(b.created_at || '').localeCompare(String(a.created_at || ''));
-  });
-};
-
-const sortBagItemsBySequence = (list: any[]) => {
-  return [...list].sort((a, b) => {
-    const seqA = Number(a.sort_order) || 0;
-    const seqB = Number(b.sort_order) || 0;
-    if (seqA !== seqB) {
-      if (seqA <= 0) return 1;
-      if (seqB <= 0) return -1;
-      return seqA - seqB;
-    }
-    return String(a.products?.name || a.name || '').localeCompare(
-      String(b.products?.name || b.name || '')
-    );
   });
 };
 
@@ -143,7 +107,7 @@ function detectStreamLabel(m: any): 'LPG' | 'NFI' {
 }
 
 export default function UserManifestManagementPage() {
-  const [authUserName, setAuthUserName] = useState<string>('Unknown User');
+  const [authUserName, setAuthUserName] = useState<string>('User');
   const [noDpAssigned, setNoDpAssigned] = useState<boolean>(false);
   const [todayGmt6, setTodayGmt6] = useState<string>('');
 
@@ -153,8 +117,9 @@ export default function UserManifestManagementPage() {
   const [allPackages, setAllPackages] = useState<any[]>([]);
   const [manifestTypes, setManifestTypes] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [exportingExcel, setExportingExcel] = useState<boolean>(false);
 
-  // Unified Single DP Selector (controls BOTH Create Manifest and List Filtering)
+  // Unified Single DP Selector (Create & Filter)
   const [activeDpId, setActiveDpId] = useState<string>('');
 
   // Secondary Filters & Pagination
@@ -166,7 +131,7 @@ export default function UserManifestManagementPage() {
   const [inactivePage, setInactivePage] = useState<number>(1);
   const INACTIVE_PER_PAGE = 5;
 
-  // Create Form States (Status always Active automatically; Target saved to target_total)
+  // Create Form States
   const [manifestCode, setManifestCode] = useState<string>('');
   const [title, setTitle] = useState<string>('');
   const [validFrom, setValidFrom] = useState<string>('');
@@ -177,6 +142,7 @@ export default function UserManifestManagementPage() {
 
   // Builder Modal States
   const [isBuilderOpen, setIsBuilderOpen] = useState<boolean>(false);
+  const [isLoadingBuilder, setIsLoadingBuilder] = useState<boolean>(false);
   const [activeManifest, setActiveManifest] = useState<any>(null);
   const [bagItems, setBagItems] = useState<any[]>([]);
   const [productSearch, setProductSearch] = useState<string>('');
@@ -199,9 +165,10 @@ export default function UserManifestManagementPage() {
 
   // Details Modal
   const [isDetailsOpen, setIsDetailsOpen] = useState<boolean>(false);
+  const [isLoadingDetails, setIsLoadingDetails] = useState<boolean>(false);
   const [detailsItems, setDetailsItems] = useState<any[]>([]);
 
-  // Edit Modal (Includes Target Total HH)
+  // Edit Modal
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
   const [manifestToEdit, setManifestToEdit] = useState<any>(null);
   const [editTitle, setEditTitle] = useState<string>('');
@@ -236,6 +203,66 @@ export default function UserManifestManagementPage() {
     setManifestCode(`MNF-${cleanDate}-${randomStr}`);
   };
 
+  const callApi = async (action: string, payload?: any) => {
+    const res = await fetch('/api/dp/user-manifests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ action, payload }),
+    });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Operation failed');
+    return data;
+  };
+
+  const fetchInitialData = async (silent = false) => {
+    if (!silent) setIsLoading(true);
+    try {
+      const res = await fetch('/api/dp/user-manifests', { cache: 'no-store' });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load manifests.');
+
+      if (data.today_gmt6) setTodayGmt6(data.today_gmt6);
+      if (data.auth_user) {
+        setAuthUserName(data.auth_user.name || 'User');
+        setNoDpAssigned(Boolean(data.auth_user.no_dp_assigned));
+      }
+
+      const types = data.manifest_types || [];
+      setManifestTypes(types);
+      const activeTypes = types.filter((t: any) => t.is_active !== false);
+      if (activeTypes.length > 0) {
+        setManifestType((prev) => prev || activeTypes[0].name);
+      }
+
+      const allowedDps = data.distribution_points || [];
+      setDistributionPoints(allowedDps);
+      setManifests(sortManifestsBySequence(data.manifests || []));
+
+      if (allowedDps.length > 0) {
+        setActiveDpId((prev) => {
+          if (prev === 'ALL' && allowedDps.length > 1) return 'ALL';
+          if (prev && allowedDps.some((d: any) => d.id === prev)) return prev;
+          return allowedDps[0].id;
+        });
+      } else {
+        setActiveDpId('');
+      }
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to load assigned Distribution Points.');
+    } finally {
+      if (!silent) setIsLoading(false);
+    }
+  };
+
   useEffect(() => {
     const today = getTodayGmt6();
     setTodayGmt6(today);
@@ -246,7 +273,7 @@ export default function UserManifestManagementPage() {
       setValidTo(`${yr}-${String(mo).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`);
     }
     generateAutoCode(today);
-    fetchInitialData();
+    fetchInitialData(false);
   }, []);
 
   useEffect(() => {
@@ -254,128 +281,12 @@ export default function UserManifestManagementPage() {
     setInactivePage(1);
   }, [activeDpId, filterMonth, filterType, searchTerm, activePageSize]);
 
-  const loadManifestTypes = async () => {
-    const { data, error } = await supabase
-      .from('manifest_types')
-      .select('*')
-      .order('sort_order', { ascending: true });
-    if (!error && data) {
-      setManifestTypes(data);
-      const activeTypes = data.filter((t) => t.is_active !== false);
-      if (activeTypes.length > 0) {
-        setManifestType((prev) => prev || activeTypes[0].name);
-      }
-    }
-  };
-
-  const loadManifests = async (allowedDpIds: string[]) => {
-    if (allowedDpIds.length === 0 || allowedDpIds.includes('NONE-NO-ACCESS')) {
-      setManifests([]);
-      return;
-    }
-    const { data } = await supabase
-      .from('manifests')
-      .select(
-        `*, distribution_points (id, name, code), manifest_items (id, target_qty, distributed_qty, sort_order, products (name))`
-      )
-      .in('distribution_point_id', allowedDpIds)
-      .order('sort_order', { ascending: true })
-      .order('created_at', { ascending: false });
-
-    if (data) {
-      const normalized = data.map((m) => ({
-        ...m,
-        manifest_items: sortBagItemsBySequence(m.manifest_items || []),
-      }));
-      setManifests(sortManifestsBySequence(normalized));
-    }
-  };
-
-  const fetchInitialData = async () => {
-    setIsLoading(true);
-    await loadManifestTypes();
-
-    try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      const sessionStr =
-        typeof window !== 'undefined' ? localStorage.getItem('user_session') : null;
-      const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-      let profile: any = null;
-      if (user) {
-        const { data } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', user.id)
-          .maybeSingle();
-        profile = data;
-      }
-
-      const resolvedName =
-        profile?.full_name ||
-        profile?.name ||
-        sessionUser?.full_name ||
-        sessionUser?.name ||
-        user?.user_metadata?.full_name ||
-        user?.user_metadata?.name ||
-        (user?.email ? user.email.split('@')[0] : sessionUser?.email?.split('@')[0]) ||
-        'Unknown User';
-      setAuthUserName(String(resolvedName).trim());
-
-      const roleStr = String(profile?.role || sessionUser?.role || '').toUpperCase();
-      const isSuperAdmin =
-        roleStr === 'SUPER ADMIN' || roleStr === 'ADMIN' || roleStr.includes('WEB ADMIN');
-
-      const { data: dpData } = await supabase
-        .from('distribution_points')
-        .select('id, name, code, sort_order')
-        .order('sort_order', { ascending: true })
-        .order('name', { ascending: true });
-
-      const allDps = dpData || [];
-      let allowedDps: any[] = [];
-
-      if (isSuperAdmin) {
-        allowedDps = allDps;
-      } else {
-        const cleanDpIds = parseAssignedDpIds(
-          profile?.assigned_dp_ids ?? sessionUser?.assigned_dp_ids ?? []
-        );
-        allowedDps = allDps.filter((dp) => cleanDpIds.includes(String(dp.id).trim()));
-      }
-
-      setDistributionPoints(allowedDps);
-      setNoDpAssigned(allowedDps.length === 0);
-
-      if (allowedDps.length > 0) {
-        setActiveDpId((prev) => {
-          if (prev === 'ALL' && allowedDps.length > 1) return 'ALL';
-          if (prev && allowedDps.some((d) => d.id === prev)) return prev;
-          return allowedDps[0].id;
-        });
-      } else {
-        setActiveDpId('');
-      }
-
-      const idsToFetch =
-        allowedDps.length > 0 ? allowedDps.map((dp) => dp.id) : ['NONE-NO-ACCESS'];
-      await loadManifests(idsToFetch);
-    } catch (err) {
-      console.error('Error loading user manifests:', err);
-      showNotice('err', 'Failed to load assigned Distribution Points.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
   const selectedDpObj =
     activeDpId && activeDpId !== 'ALL'
       ? distributionPoints.find((d) => d.id === activeDpId) || null
       : null;
 
-  // Filtered Lists (Driven by Unified Top DP Selector)
+  // Filtered Lists
   const filteredData = manifests.filter((m) => {
     const matchDp = !activeDpId || activeDpId === 'ALL' ? true : m.distribution_point_id === activeDpId;
 
@@ -435,7 +346,7 @@ export default function UserManifestManagementPage() {
   );
 
   // =========================================================================
-  // MANIFEST SEQUENCE PERSISTENCE
+  // MANIFEST SEQUENCE PERSISTENCE (SECURE SERVER API)
   // =========================================================================
   const persistManifestSequence = async (orderedList: any[], showPopup = false) => {
     if (orderedList.length === 0) return true;
@@ -453,14 +364,9 @@ export default function UserManifestManagementPage() {
         return sortManifestsBySequence(updated);
       });
 
-      const updateResults = await Promise.all(
-        orderedList.map((m, idx) =>
-          supabase.from('manifests').update({ sort_order: idx + 1 }).eq('id', m.id)
-        )
-      );
-
-      const firstError = updateResults.find((r) => r.error)?.error;
-      if (firstError) throw firstError;
+      await callApi('save_manifest_sequence', {
+        ordered_ids: orderedList.map((m) => m.id),
+      });
 
       if (showPopup) {
         setSuccessPopup({
@@ -474,6 +380,7 @@ export default function UserManifestManagementPage() {
       return true;
     } catch (err: any) {
       showNotice('err', `Failed to save sequence: ${err.message}`);
+      await fetchInitialData(true);
       return false;
     } finally {
       setIsSavingManifestOrder(false);
@@ -566,7 +473,7 @@ export default function UserManifestManagementPage() {
   };
 
   // =========================================================================
-  // CREATE / EDIT / DELETE MANIFEST (Unified Top DP + target_total)
+  // CREATE / EDIT / DELETE MANIFEST (SECURE SERVER API)
   // =========================================================================
   const handleCreateManifest = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -585,22 +492,11 @@ export default function UserManifestManagementPage() {
       return;
     }
 
-    const isDuplicate = manifests.some((m) => (m.title || '').toLowerCase() === rawTitle.toLowerCase());
-    if (isDuplicate) {
-      showNotice('err', `A manifest with title "${rawTitle}" already exists!`);
-      return;
-    }
-
-    const dpManifests = manifests.filter(
-      (m) => m.distribution_point_id === activeDpId && isManifestActiveOnGmt6Date(m, todayGmt6)
-    );
-    const maxOrder = dpManifests.reduce((max, m) => Math.max(max, Number(m.sort_order) || 0), 0);
-    const nextOrder = Math.max(maxOrder, dpManifests.length) + 1;
     const parsedTarget = Math.max(0, parseInt(targetTotal || '0', 10) || 0);
 
     setIsCreating(true);
     try {
-      const payload = {
+      const res = await callApi('create_manifest', {
         manifest_code: manifestCode,
         title: rawTitle,
         valid_from: validFrom,
@@ -608,61 +504,16 @@ export default function UserManifestManagementPage() {
         distribution_point_id: activeDpId,
         manifest_type: manifestType,
         target_total: parsedTarget,
-        portal_site_id: null,
-        portal_manifest_name: null,
-        status: 'Active',
-        is_active: true,
-        status_override: 'auto',
-        review_status: 'approved',
-        report_category: 'manual_only',
-        sort_order: nextOrder,
-      };
+      });
 
-      const { data: created, error } = await supabase
-        .from('manifests')
-        .insert([payload])
-        .select('id, manifest_code, title')
-        .single();
-
-      if (error) throw error;
-
-      // Auto-attach default products configured for this Manifest Type (if available)
-      let autoAttachedCount = 0;
-      const matchedType = manifestTypes.find(
-        (t) => t.name.toLowerCase() === manifestType.toLowerCase()
-      );
-      if (created?.id && matchedType?.id) {
-        try {
-          const { data: defProds } = await supabase
-            .from('manifest_type_default_products')
-            .select('product_id, qty_per_hh, report_column_header, sort_order')
-            .eq('manifest_type_id', matchedType.id)
-            .order('sort_order', { ascending: true });
-
-          if (defProds && defProds.length > 0) {
-            const rowsToInsert = defProds.map((dpRow: any, idx: number) => ({
-              manifest_id: created.id,
-              product_id: dpRow.product_id,
-              qty_per_hh: Number(dpRow.qty_per_hh) || 1,
-              report_column_header: dpRow.report_column_header || null,
-              target_qty: 0,
-              sort_order: idx + 1,
-            }));
-            const { error: defErr } = await supabase.from('manifest_items').insert(rowsToInsert);
-            if (!defErr) autoAttachedCount = rowsToInsert.length;
-          }
-        } catch {
-          // User can still add products via Items Builder
-        }
-      }
-
+      const created = res.manifest;
+      const autoAttachedCount = Number(res.auto_attached_count || 0);
       const dpName = selectedDpObj?.name || 'Distribution Point';
+
       setTitle('');
       setTargetTotal('');
       generateAutoCode(todayGmt6);
-
-      const idsToFetch = distributionPoints.map((d) => d.id);
-      await loadManifests(idsToFetch);
+      await fetchInitialData(true);
 
       setSuccessPopup({
         title: 'Manifest Created Successfully!',
@@ -677,7 +528,7 @@ export default function UserManifestManagementPage() {
         highlight: `${created?.title || rawTitle} (${created?.manifest_code || manifestCode})`,
       });
     } catch (err: any) {
-      showNotice('err', `Error creating manifest: ${err.message}`);
+      showNotice('err', err?.message || 'Error creating manifest.');
     } finally {
       setIsCreating(false);
     }
@@ -717,19 +568,11 @@ export default function UserManifestManagementPage() {
       return;
     }
 
-    const isDuplicate = manifests.some(
-      (m) => m.id !== manifestToEdit.id && (m.title || '').toLowerCase() === rawTitle.toLowerCase()
-    );
-    if (isDuplicate) {
-      showNotice('err', `A manifest with title "${rawTitle}" already exists!`);
-      return;
-    }
-
     setIsSubmittingEdit(true);
     try {
-      const nextStatusOverride = editStatus === 'Active' ? 'auto' : 'force_inactive';
       const parsedEditTarget = Math.max(0, parseInt(editTargetTotal || '0', 10) || 0);
-      const payload = {
+      await callApi('edit_manifest', {
+        id: manifestToEdit.id,
         title: rawTitle,
         valid_from: editValidFrom,
         valid_to: editValidTo,
@@ -737,19 +580,10 @@ export default function UserManifestManagementPage() {
         manifest_type: editManifestType || null,
         target_total: parsedEditTarget,
         status: editStatus,
-        is_active: editStatus === 'Active',
-        status_override: nextStatusOverride,
-      };
-
-      const { error } = await supabase
-        .from('manifests')
-        .update(payload)
-        .eq('id', manifestToEdit.id);
-      if (error) throw error;
+      });
 
       setIsEditModalOpen(false);
-      const idsToFetch = distributionPoints.map((d) => d.id);
-      await loadManifests(idsToFetch);
+      await fetchInitialData(true);
 
       setSuccessPopup({
         title: 'Manifest Updated Successfully!',
@@ -757,7 +591,7 @@ export default function UserManifestManagementPage() {
         highlight: rawTitle,
       });
     } catch (err: any) {
-      showNotice('err', `Error updating manifest: ${err.message}`);
+      showNotice('err', err?.message || 'Error updating manifest.');
     } finally {
       setIsSubmittingEdit(false);
     }
@@ -768,8 +602,7 @@ export default function UserManifestManagementPage() {
     setIsDeleting(true);
     try {
       const deletedTitle = manifestToDelete.title;
-      const { error } = await supabase.from('manifests').delete().eq('id', manifestToDelete.id);
-      if (error) throw error;
+      await callApi('delete_manifest', { id: manifestToDelete.id });
 
       setManifests((prev) => prev.filter((m) => m.id !== manifestToDelete.id));
       setManifestToDelete(null);
@@ -780,76 +613,69 @@ export default function UserManifestManagementPage() {
         highlight: deletedTitle,
       });
     } catch (err: any) {
-      showNotice('err', `Delete failed: ${err.message}`);
+      showNotice('err', err?.message || 'Delete failed.');
     } finally {
       setIsDeleting(false);
     }
   };
 
   // =========================================================================
-  // DETAILS & ITEMS BUILDER
+  // DETAILS & ITEMS BUILDER (SECURE SERVER API)
   // =========================================================================
   const openDetailsView = async (manifest: any) => {
     setActiveManifest(manifest);
+    setDetailsItems([]);
     setIsDetailsOpen(true);
-    const { data } = await supabase
-      .from('manifest_items')
-      .select(
-        `id, target_qty, distributed_qty, product_id, sort_order, products (name, code, unit_type, product_type, is_open_stock)`
-      )
-      .eq('manifest_id', manifest.id);
-    if (data) {
-      setDetailsItems(sortBagItemsBySequence(data));
-    } else {
-      setDetailsItems([]);
+    setIsLoadingDetails(true);
+    try {
+      const res = await fetch(
+        `/api/dp/user-manifests?mode=details&manifestId=${encodeURIComponent(manifest.id)}`,
+        { cache: 'no-store' }
+      );
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load manifest items.');
+      setDetailsItems(data.items || []);
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to load details.');
+    } finally {
+      setIsLoadingDetails(false);
     }
   };
 
   const openManifestBuilder = async (manifest: any) => {
     setActiveManifest(manifest);
     setIsBuilderOpen(true);
+    setIsLoadingBuilder(true);
     setProductSearch('');
-    const [{ data: prodData }, { data: pkgData }] = await Promise.all([
-      supabase
-        .from('products')
-        .select('id, name, code, unit_type, product_type, is_open_stock')
-        .order('name'),
-      supabase
-        .from('product_groups')
-        .select(
-          `id, group_name, group_code, product_group_items( product_id, products(id, name, code, unit_type, product_type, is_open_stock) )`
-        ),
-    ]);
-    if (prodData) setAllProducts(prodData);
-    if (pkgData) setAllPackages(pkgData);
-    await loadBagItems(manifest.id);
-  };
-
-  const loadBagItems = async (manifestId: string) => {
-    const { data } = await supabase
-      .from('manifest_items')
-      .select(
-        `id, target_qty, product_id, sort_order, products (id, name, code, unit_type, product_type, is_open_stock)`
-      )
-      .eq('manifest_id', manifestId);
-    if (data) {
-      const sorted = sortBagItemsBySequence(data);
-      setBagItems(
-        sorted.map((item) => ({
-          db_id: item.id,
-          product_id: item.product_id,
-          target_qty: item.target_qty,
-          sort_order: Number(item.sort_order) || 0,
-          ...item.products,
-        }))
+    setBagItems([]);
+    try {
+      const res = await fetch(
+        `/api/dp/user-manifests?mode=builder&manifestId=${encodeURIComponent(manifest.id)}`,
+        { cache: 'no-store' }
       );
-    } else {
-      setBagItems([]);
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load items builder.');
+
+      setAllProducts(data.products || []);
+      setAllPackages(data.packages || []);
+      setBagItems(data.bag_items || []);
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to open items builder.');
+    } finally {
+      setIsLoadingBuilder(false);
     }
   };
 
   const persistBagSequence = async (orderedBag: any[], silent = false) => {
-    if (orderedBag.length === 0) return;
+    if (!activeManifest || orderedBag.length === 0) return;
     setIsSavingBagOrder(true);
     try {
       const normalizedBag = orderedBag.map((item, idx) => ({
@@ -858,16 +684,11 @@ export default function UserManifestManagementPage() {
       }));
       setBagItems(normalizedBag);
 
-      const updateResults = await Promise.all(
-        normalizedBag
-          .filter((item) => Boolean(item.db_id))
-          .map((item, idx) =>
-            supabase.from('manifest_items').update({ sort_order: idx + 1 }).eq('id', item.db_id)
-          )
-      );
-
-      const firstError = updateResults.find((r) => r.error)?.error;
-      if (firstError) throw firstError;
+      const res = await callApi('save_bag_sequence', {
+        manifest_id: activeManifest.id,
+        ordered_db_ids: normalizedBag.map((i) => i.db_id).filter(Boolean),
+      });
+      if (Array.isArray(res.bag_items)) setBagItems(res.bag_items);
 
       if (!silent) {
         showNotice('ok', 'Product sequence saved! It will reflect in Daily Distribution Report.');
@@ -880,97 +701,70 @@ export default function UserManifestManagementPage() {
   };
 
   const handleAddToBag = async (product: any) => {
+    if (!activeManifest) return;
     if (bagItems.find((item) => item.product_id === product.id)) return;
-    const maxOrder = bagItems.reduce((max, item) => Math.max(max, Number(item.sort_order) || 0), 0);
-    const newOrder = Math.max(maxOrder, bagItems.length) + 1;
-
-    const { data, error } = await supabase
-      .from('manifest_items')
-      .insert([
-        {
-          manifest_id: activeManifest.id,
-          product_id: product.id,
-          target_qty: 0,
-          qty_per_hh: 1,
-          sort_order: newOrder,
-        },
-      ])
-      .select();
-
-    if (!error && data) {
-      setBagItems((prev) => [
-        ...prev,
-        {
-          db_id: data[0].id,
-          product_id: product.id,
-          target_qty: 0,
-          sort_order: newOrder,
-          ...product,
-        },
-      ]);
+    try {
+      const res = await callApi('add_bag_item', {
+        manifest_id: activeManifest.id,
+        product_id: product.id,
+      });
+      if (Array.isArray(res.bag_items)) setBagItems(res.bag_items);
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to add product.');
     }
   };
 
   const handleAddPackageToBag = async (pkg: any) => {
-    let addedCount = 0;
-    const baseMax = bagItems.reduce((max, item) => Math.max(max, Number(item.sort_order) || 0), 0);
-    let nextOrder = Math.max(baseMax, bagItems.length) + 1;
-
-    for (const item of pkg.product_group_items || []) {
-      const product = item.products;
-      if (!product) continue;
-      if (!bagItems.find((b) => b.product_id === product.id)) {
-        const assignedOrder = nextOrder;
-        const { data, error } = await supabase
-          .from('manifest_items')
-          .insert([
-            {
-              manifest_id: activeManifest.id,
-              product_id: product.id,
-              target_qty: 0,
-              qty_per_hh: 1,
-              sort_order: assignedOrder,
-            },
-          ])
-          .select();
-        if (!error && data) {
-          setBagItems((prev) => [
-            ...prev,
-            {
-              db_id: data[0].id,
-              product_id: product.id,
-              target_qty: 0,
-              sort_order: assignedOrder,
-              ...product,
-            },
-          ]);
-          nextOrder++;
-          addedCount++;
-        }
+    if (!activeManifest) return;
+    try {
+      const res = await callApi('add_package_to_bag', {
+        manifest_id: activeManifest.id,
+        group_id: pkg.id,
+      });
+      if (Array.isArray(res.bag_items)) setBagItems(res.bag_items);
+      const addedCount = Number(res.added_count || 0);
+      if (addedCount > 0) {
+        showNotice('ok', `Added ${addedCount} product(s) from "${pkg.group_name}".`);
+      } else {
+        showNotice('err', 'All products in this package are already in the manifest.');
       }
-    }
-    if (addedCount > 0) {
-      showNotice('ok', `Added ${addedCount} product(s) from "${pkg.group_name}".`);
-    } else {
-      showNotice('err', 'All products in this package are already in the manifest.');
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to add package.');
     }
   };
 
   const handleRemoveFromBag = async (db_id: string) => {
-    await supabase.from('manifest_items').delete().eq('id', db_id);
-    const remaining = bagItems.filter((i) => i.db_id !== db_id);
-    setBagItems(remaining);
-    if (remaining.length > 0) {
-      await persistBagSequence(remaining, true);
+    if (!activeManifest) return;
+    try {
+      const res = await callApi('remove_bag_item', {
+        manifest_id: activeManifest.id,
+        db_id,
+      });
+      if (Array.isArray(res.bag_items)) {
+        setBagItems(res.bag_items);
+      } else {
+        setBagItems((prev) => prev.filter((i) => i.db_id !== db_id));
+      }
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to remove item.');
     }
   };
 
   const handleUpdateQty = async (db_id: string, newQty: string) => {
+    if (!activeManifest) return;
     const val = newQty === '' ? 0 : Math.max(0, parseInt(newQty, 10) || 0);
-    await supabase.from('manifest_items').update({ target_qty: val }).eq('id', db_id);
     setBagItems((prev) =>
       prev.map((item) => (item.db_id === db_id ? { ...item, target_qty: val } : item))
     );
+    try {
+      await callApi('update_bag_item_qty', {
+        manifest_id: activeManifest.id,
+        db_id,
+        target_qty: val,
+      });
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to update target quantity.');
+    }
   };
 
   const handleBagSort = async () => {
@@ -1003,77 +797,110 @@ export default function UserManifestManagementPage() {
       await persistBagSequence(bagItems, true);
     }
     setIsBuilderOpen(false);
-    const idsToFetch = distributionPoints.map((dp) => dp.id);
-    await loadManifests(idsToFetch);
+    await fetchInitialData(true);
   };
 
   // =========================================================================
-  // EXCEL & PDF EXPORTS
+  // STYLED EXCEL & PDF EXPORTS
   // =========================================================================
-  const handleExportExcel = () => {
-    const [year, monthNum] = filterMonth ? filterMonth.split('-') : ['', ''];
-    const monthName = filterMonth
-      ? new Date(Date.UTC(parseInt(year, 10), parseInt(monthNum, 10) - 1, 1)).toLocaleString(
-          'en-GB',
-          { month: 'long', timeZone: 'UTC' }
-        )
-      : 'All Time';
-    const displayYear = filterMonth ? year : 'All';
-    const exportData: any[] = [];
+  const handleExportExcel = async () => {
+    if (filteredData.length === 0) return;
+    setExportingExcel(true);
+    try {
+      const [year, monthNum] = filterMonth ? filterMonth.split('-') : ['', ''];
+      const monthName = filterMonth
+        ? new Date(Date.UTC(parseInt(year, 10), parseInt(monthNum, 10) - 1, 1)).toLocaleString(
+            'en-GB',
+            { month: 'long', timeZone: 'UTC' }
+          )
+        : 'All Time';
+      const displayYear = filterMonth ? year : 'All';
+      const dpLabel =
+        !activeDpId || activeDpId === 'ALL'
+          ? 'All Assigned DPs'
+          : selectedDpObj?.name || 'Selected DP';
 
-    filteredData.forEach((m) => {
-      const statusInfo = getManifestDisplayStatus(m, todayGmt6);
-      const manifestTarget = Number(m.target_total) || 0;
-      if (m.manifest_items && m.manifest_items.length > 0) {
-        m.manifest_items.forEach((mi: any) => {
-          const target = mi.target_qty || 0;
-          const achievement = mi.distributed_qty || 0;
-          const remaining = target === 0 ? 'Open' : target - achievement;
-          const percentage =
-            target === 0 ? 'N/A' : ((achievement / target) * 100).toFixed(1) + '%';
-          exportData.push({
-            Month: monthName,
-            Year: displayYear,
-            'Manifest Title': m.title,
-            Type: m.manifest_type || '-',
-            'Target DP': m.distribution_points?.name || 'Unassigned',
-            'Manifest Target (HH)': manifestTarget > 0 ? manifestTarget : '-',
-            Validity: `${formatShortPrettyDate(m.valid_from)} to ${formatShortPrettyDate(
-              m.valid_to
-            )}`,
-            Status: statusInfo.label,
-            'Item Name': mi.products?.name || 'Unknown',
-            'Item Target Qty': target === 0 ? 'Open' : target,
-            Achievement: achievement,
-            Remaining: remaining,
-            'Achievement %': percentage,
+      const cols: StyledExcelColumn[] = [
+        { key: 'sl', header: 'SL', width: 7, align: 'center' },
+        { key: 'period', header: 'Period', width: 15, align: 'center' },
+        { key: 'title', header: 'Manifest Title', width: 36, align: 'left' },
+        { key: 'type', header: 'Type', width: 18, align: 'center' },
+        { key: 'dp', header: 'Target DP', width: 24, align: 'left' },
+        { key: 'm_target', header: 'Manifest Target (HH)', width: 18, align: 'right', numFmt: '#,##0' },
+        { key: 'validity', header: 'Validity', width: 24, align: 'center' },
+        { key: 'status', header: 'Status', width: 12, align: 'center' },
+        { key: 'item_name', header: 'Item Name', width: 28, align: 'left' },
+        { key: 'item_target', header: 'Item Target Qty', width: 16, align: 'right' },
+        { key: 'achieved', header: 'Achievement', width: 15, align: 'right', numFmt: '#,##0' },
+        { key: 'remaining', header: 'Remaining', width: 14, align: 'right' },
+        { key: 'pct', header: 'Achievement %', width: 15, align: 'center' },
+      ];
+
+      const rows: Record<string, any>[] = [];
+      let sl = 1;
+
+      filteredData.forEach((m) => {
+        const statusInfo = getManifestDisplayStatus(m, todayGmt6);
+        const manifestTarget = Number(m.target_total) || 0;
+        const validityStr = `${formatShortPrettyDate(m.valid_from)} → ${formatShortPrettyDate(
+          m.valid_to
+        )}`;
+
+        if (m.manifest_items && m.manifest_items.length > 0) {
+          m.manifest_items.forEach((mi: any) => {
+            const target = Number(mi.target_qty) || 0;
+            const achievement = Number(mi.distributed_qty) || 0;
+            const remaining = target === 0 ? 'Open' : Math.max(0, target - achievement);
+            const percentage =
+              target === 0 ? 'N/A' : `${((achievement / target) * 100).toFixed(1)}%`;
+
+            rows.push({
+              sl: sl++,
+              period: `${monthName} ${displayYear}`,
+              title: m.title,
+              type: m.manifest_type || '-',
+              dp: m.distribution_points?.name || 'Unassigned',
+              m_target: manifestTarget > 0 ? manifestTarget : 0,
+              validity: validityStr,
+              status: statusInfo.label,
+              item_name: mi.products?.name || 'Unknown',
+              item_target: target === 0 ? 'Open' : target,
+              achieved: achievement,
+              remaining,
+              pct: percentage,
+            });
           });
-        });
-      } else {
-        exportData.push({
-          Month: monthName,
-          Year: displayYear,
-          'Manifest Title': m.title,
-          Type: m.manifest_type || '-',
-          'Target DP': m.distribution_points?.name || 'Unassigned',
-          'Manifest Target (HH)': manifestTarget > 0 ? manifestTarget : '-',
-          Validity: `${formatShortPrettyDate(m.valid_from)} to ${formatShortPrettyDate(
-            m.valid_to
-          )}`,
-          Status: statusInfo.label,
-          'Item Name': 'No Items Assigned',
-          'Item Target Qty': '-',
-          Achievement: '-',
-          Remaining: '-',
-          'Achievement %': '-',
-        });
-      }
-    });
+        } else {
+          rows.push({
+            sl: sl++,
+            period: `${monthName} ${displayYear}`,
+            title: m.title,
+            type: m.manifest_type || '-',
+            dp: m.distribution_points?.name || 'Unassigned',
+            m_target: manifestTarget > 0 ? manifestTarget : 0,
+            validity: validityStr,
+            status: statusInfo.label,
+            item_name: 'No Items Assigned',
+            item_target: '-',
+            achieved: 0,
+            remaining: '-',
+            pct: '-',
+          });
+        }
+      });
 
-    const worksheet = XLSX.utils.json_to_sheet(exportData);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Manifest_Items');
-    XLSX.writeFile(workbook, `Manifest_Items_${monthName}_${displayYear}.xlsx`);
+      await exportStyledExcelWorkbook(`Manifest_Items_${monthName}_${displayYear}.xlsx`, [
+        {
+          sheetName: 'Manifest Items',
+          title: `Manifest Target & Items Report — ${dpLabel}`,
+          subtitle: `Period: ${monthName} ${displayYear}  |  Generated (GMT+6): ${getGmt6NowDisplay()}  |  Rows: ${rows.length}`,
+          columns: cols,
+          rows,
+        },
+      ]);
+    } finally {
+      setExportingExcel(false);
+    }
   };
 
   const handleExportPDF = () => {
@@ -1179,7 +1006,7 @@ export default function UserManifestManagementPage() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800">
       {/* Top Header */}
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 pr-16 md:pr-20 py-3.5 sticky top-0 z-30 shadow-xs">
+      <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-xs">
         <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -1259,7 +1086,7 @@ export default function UserManifestManagementPage() {
           </div>
         ) : (
           <>
-            {/* UNIFIED SINGLE DP SELECTOR BAR AT TOP (Drives BOTH Create Manifest & Filtering) */}
+            {/* UNIFIED SINGLE DP SELECTOR BAR */}
             <div className="bg-white border-2 border-indigo-300 rounded-2xl p-4 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-lg shadow-xs shrink-0">
@@ -1306,7 +1133,7 @@ export default function UserManifestManagementPage() {
               </div>
             </div>
 
-            {/* CREATE NEW MANIFEST CARD (Uses Top Selected DP + Manual Target Total beside Valid To) */}
+            {/* CREATE NEW MANIFEST CARD */}
             <div className="bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-4 sm:p-5 rounded-2xl border-2 border-indigo-200 shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-indigo-200/70">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1329,7 +1156,6 @@ export default function UserManifestManagementPage() {
               </div>
 
               <form onSubmit={handleCreateManifest} className="space-y-4">
-                {/* Row 1: Title + Manifest Type */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
                   <div className="md:col-span-8">
                     <label className="block text-[11px] font-black text-indigo-950 uppercase mb-1">
@@ -1353,7 +1179,7 @@ export default function UserManifestManagementPage() {
                       value={manifestType}
                       onChange={(e) => setManifestType(e.target.value)}
                       required
-                      className="w-full px-3 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 shadow-2xs cursor-pointer"
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 shadow-2xs cursor-pointer"
                     >
                       {activeManifestTypes.length === 0 && (
                         <option value="">-- No Active Types --</option>
@@ -1367,7 +1193,6 @@ export default function UserManifestManagementPage() {
                   </div>
                 </div>
 
-                {/* Row 2: Valid From + Valid To + Target (HH) + Create Button */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
                   <div className="md:col-span-6 xl:col-span-4">
                     <InteractiveDateCalendar
@@ -1419,7 +1244,7 @@ export default function UserManifestManagementPage() {
               </form>
             </div>
 
-            {/* SECONDARY FILTER & EXPORT BAR (No Duplicate DP Dropdown!) */}
+            {/* SECONDARY FILTER & EXPORT BAR */}
             <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col lg:flex-row justify-between gap-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full">
                 <div>
@@ -1469,7 +1294,7 @@ export default function UserManifestManagementPage() {
               <div className="flex flex-wrap items-end justify-end gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => fetchInitialData()}
+                  onClick={() => fetchInitialData(false)}
                   className="px-3.5 py-2 bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold rounded-xl hover:bg-slate-200"
                 >
                   ↻ Refresh
@@ -1477,10 +1302,10 @@ export default function UserManifestManagementPage() {
                 <button
                   type="button"
                   onClick={handleExportExcel}
-                  disabled={filteredData.length === 0}
+                  disabled={filteredData.length === 0 || exportingExcel}
                   className="px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold rounded-xl hover:bg-emerald-100 disabled:opacity-40"
                 >
-                  ⬇ Excel
+                  {exportingExcel ? 'Exporting...' : '⬇ Excel'}
                 </button>
                 <button
                   type="button"
@@ -1493,7 +1318,7 @@ export default function UserManifestManagementPage() {
               </div>
             </div>
 
-            {/* SECTION 1: RESPONSIVE ACTIVE & VALID MANIFESTS */}
+            {/* SECTION 1: ACTIVE & VALID MANIFESTS */}
             <div className="bg-white rounded-2xl border-2 border-emerald-200 shadow-sm overflow-hidden">
               <div className="bg-gradient-to-r from-emerald-50 via-emerald-100/70 to-teal-50 px-4 py-3.5 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1742,7 +1567,7 @@ export default function UserManifestManagementPage() {
               )}
             </div>
 
-            {/* SECTION 2: RESPONSIVE EXPIRED, HOLD & INACTIVE MANIFESTS */}
+            {/* SECTION 2: EXPIRED, HOLD & INACTIVE MANIFESTS */}
             <div className="bg-white rounded-2xl border border-slate-300 shadow-sm overflow-hidden">
               <div className="bg-slate-100 px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
                 <h3 className="font-black text-slate-800 text-sm uppercase tracking-wide flex items-center gap-2">
@@ -2006,7 +1831,7 @@ export default function UserManifestManagementPage() {
         </div>
       )}
 
-      {/* EDIT MANIFEST MODAL (With Target Total HH) */}
+      {/* EDIT MANIFEST MODAL */}
       {isEditModalOpen && manifestToEdit && (
         <div
           className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4"
@@ -2230,7 +2055,11 @@ export default function UserManifestManagementPage() {
                 </div>
               </div>
 
-              {detailsItems.length === 0 ? (
+              {isLoadingDetails ? (
+                <div className="text-center py-10 text-slate-500 font-bold text-xs">
+                  Loading manifest items...
+                </div>
+              ) : detailsItems.length === 0 ? (
                 <div className="text-center py-10 text-slate-500 font-bold text-sm">
                   No products assigned to this manifest yet.
                 </div>
@@ -2250,17 +2079,17 @@ export default function UserManifestManagementPage() {
                         <div>
                           <p className="font-black text-slate-900 text-sm">
                             <span className="text-xs text-indigo-600 mr-1.5">#{idx + 1}</span>
-                            {item.products?.name || 'Unknown Product'}
+                            {item.products?.name || item.name || 'Unknown Product'}
                           </p>
                           <span
                             className={`text-[9px] uppercase font-black px-2 py-0.5 rounded mt-1 inline-block border ${
-                              item.products?.product_type === 'LPG'
+                              (item.products?.product_type || item.product_type) === 'LPG'
                                 ? 'bg-orange-100 text-orange-800 border-orange-300'
                                 : 'bg-emerald-100 text-emerald-800 border-emerald-300'
                             }`}
                           >
-                            {item.products?.product_type || 'NFI'} |{' '}
-                            {item.products?.unit_type || 'pcs'}
+                            {item.products?.product_type || item.product_type || 'NFI'} |{' '}
+                            {item.products?.unit_type || item.unit_type || 'pcs'}
                           </span>
                         </div>
                         <div className="text-right">
@@ -2369,7 +2198,11 @@ export default function UserManifestManagementPage() {
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-3 space-y-2">
-                  {activeTab === 'products' ? (
+                  {isLoadingBuilder ? (
+                    <div className="p-8 text-center text-xs font-bold text-slate-400">
+                      Loading catalog &amp; packages...
+                    </div>
+                  ) : activeTab === 'products' ? (
                     filteredProducts.map((product) => {
                       const alreadyAdded = bagItems.some((b) => b.product_id === product.id);
                       return (
@@ -2478,7 +2311,11 @@ export default function UserManifestManagementPage() {
                   className="flex-1 overflow-y-auto p-3 space-y-2.5"
                   onDragOver={(e) => e.preventDefault()}
                 >
-                  {bagItems.length === 0 ? (
+                  {isLoadingBuilder ? (
+                    <div className="h-full flex items-center justify-center text-xs font-bold text-slate-400">
+                      Loading manifest bag...
+                    </div>
+                  ) : bagItems.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-slate-400 text-center p-6">
                       <span className="text-3xl mb-2 opacity-50">📦</span>
                       <p className="text-xs font-bold text-slate-500">

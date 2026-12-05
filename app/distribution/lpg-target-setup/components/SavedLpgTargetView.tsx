@@ -15,21 +15,6 @@ const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
 );
 
-const MONTH_ORDER: Record<string, number> = {
-  Jan: 1,
-  Feb: 2,
-  Mar: 3,
-  Apr: 4,
-  May: 5,
-  Jun: 6,
-  Jul: 7,
-  Aug: 8,
-  Sep: 9,
-  Oct: 10,
-  Nov: 11,
-  Dec: 12,
-};
-
 const DEFAULT_DP_ORDER = [
   'Camp 01 DP',
   'Camp 02 DP',
@@ -42,14 +27,26 @@ const DEFAULT_DP_ORDER = [
   'KTP RC DP',
 ];
 
-function parseMonthSortKey(monthLabel: string): number {
-  const parts = String(monthLabel || '').trim().split(/\s+/);
-  if (parts.length === 2) {
-    const m = MONTH_ORDER[parts[0]] || 0;
-    const y = parseInt(parts[1], 10) || 0;
-    return y * 100 + m;
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`;
+    }
+    if (session?.user?.id) {
+      headers['x-user-id'] = session.user.id;
+    } else if (typeof window !== 'undefined') {
+      const raw = localStorage.getItem('user_session');
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.id) headers['x-user-id'] = String(parsed.id);
+    }
+  } catch {
+    // সার্ভার API-তে অথেনটিকেশন যাচাই হবে
   }
-  return 0;
+  return headers;
 }
 
 function formatPrettyDate(isoDate: string): string {
@@ -103,31 +100,30 @@ export default function SavedLpgTargetView({
   const [loadingMonths, setLoadingMonths] = useState<boolean>(true);
   const [loadingData, setLoadingData] = useState<boolean>(false);
   const [exportingExcel, setExportingExcel] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string>('');
 
   const [rawTargets, setRawTargets] = useState<any[]>([]);
   const [rawBacklogs, setRawBacklogs] = useState<any[]>([]);
 
-  // 1. Load all distinct saved months from database
+  // ১. সার্ভার API থেকে সেভ করা সব মাসের তালিকা লোড
   useEffect(() => {
     const loadMonths = async () => {
       setLoadingMonths(true);
+      setErrorMsg('');
       try {
-        const [tRes, bRes] = await Promise.all([
-          supabase.from('lpg_refill_targets').select('target_month'),
-          supabase.from('lpg_monthly_backlogs').select('target_month'),
-        ]);
-
-        const monthSet = new Set<string>();
-        (tRes.data || []).forEach((r: any) => {
-          if (r.target_month) monthSet.add(String(r.target_month).trim());
+        const headers = await buildAuthHeaders();
+        const res = await fetch('/api/dp/lpg-target-setup', {
+          headers,
+          cache: 'no-store',
         });
-        (bRes.data || []).forEach((r: any) => {
-          if (r.target_month) monthSet.add(String(r.target_month).trim());
-        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load saved target months.');
+        }
 
-        const sorted = Array.from(monthSet).sort(
-          (a, b) => parseMonthSortKey(b) - parseMonthSortKey(a)
-        );
+        const sorted: string[] = Array.isArray(data.available_months)
+          ? data.available_months
+          : [];
         setAvailableMonths(sorted);
 
         if (preferredMonth && sorted.includes(preferredMonth)) {
@@ -137,8 +133,9 @@ export default function SavedLpgTargetView({
         } else {
           setSelectedMonth('');
         }
-      } catch (err) {
+      } catch (err: any) {
         console.error('Error loading LPG target months:', err);
+        setErrorMsg(err?.message || 'Unable to fetch saved LPG target months.');
       } finally {
         setLoadingMonths(false);
       }
@@ -147,7 +144,7 @@ export default function SavedLpgTargetView({
     loadMonths();
   }, [refreshTrigger, preferredMonth]);
 
-  // 2. Load target & backlog rows for the selected month
+  // ২. সিলেক্ট করা মাসের টার্গেট ও ব্যাকলগ সার্ভার API থেকে লোড
   useEffect(() => {
     if (!selectedMonth) {
       setRawTargets([]);
@@ -157,27 +154,30 @@ export default function SavedLpgTargetView({
 
     const loadMonthData = async () => {
       setLoadingData(true);
+      setErrorMsg('');
       try {
-        const [tRes, bRes] = await Promise.all([
-          supabase
-            .from('lpg_refill_targets')
-            .select('target_date, target_month, dp_id, pdf_dp_name, target_quantity, final_target')
-            .eq('target_month', selectedMonth)
-            .order('target_date', { ascending: true }),
-          supabase
-            .from('lpg_monthly_backlogs')
-            .select('target_month, dp_id, pdf_dp_name, backlog_quantity')
-            .eq('target_month', selectedMonth),
-        ]);
+        const headers = await buildAuthHeaders();
+        const res = await fetch(
+          `/api/dp/lpg-target-setup?month=${encodeURIComponent(selectedMonth)}`,
+          {
+            headers,
+            cache: 'no-store',
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load LPG target data for this month.');
+        }
 
-        setRawTargets(tRes.data || []);
-        setRawBacklogs(bRes.data || []);
+        setRawTargets(data.targets || []);
+        setRawBacklogs(data.backlogs || []);
         setDateFilterMode('all');
         setSingleDate('');
         setRangeStart('');
         setRangeEnd('');
-      } catch (err) {
+      } catch (err: any) {
         console.error('Error loading LPG target data:', err);
+        setErrorMsg(err?.message || 'Unable to load monthly LPG targets.');
       } finally {
         setLoadingData(false);
       }
@@ -186,7 +186,7 @@ export default function SavedLpgTargetView({
     loadMonthData();
   }, [selectedMonth, refreshTrigger]);
 
-  // 3. Build structured PDF-style matrix (Columns = DPs, Rows = Dates)
+  // ৩. PDF স্টাইল ম্যাট্রিক্স তৈরি (কলাম = DP, রো = তারিখ)
   const matrix = useMemo(() => {
     const dpSet = new Set<string>();
     rawTargets.forEach((r) => {
@@ -281,7 +281,7 @@ export default function SavedLpgTargetView({
     };
   }, [rawTargets, rawBacklogs, dateFilterMode, singleDate, rangeStart, rangeEnd]);
 
-  // 4. Styled Excel Export
+  // ৪. স্টাইলড Excel এক্সপোর্ট
   const handleExportExcel = async () => {
     if (matrix.rows.length === 0) return;
     setExportingExcel(true);
@@ -317,7 +317,6 @@ export default function SavedLpgTargetView({
         return obj;
       });
 
-      // Append Monthly Backlog row when viewing full month
       if (dateFilterMode === 'all' && matrix.backlogTotal > 0) {
         const bRowNum = firstDataRow + excelRows.length;
         const bObj: Record<string, any> = {
@@ -369,7 +368,7 @@ export default function SavedLpgTargetView({
     }
   };
 
-  // 5. PDF Export
+  // ৫. PDF এক্সপোর্ট
   const handleExportPDF = () => {
     if (matrix.rows.length === 0) return;
     const doc = new jsPDF('landscape');
@@ -431,6 +430,19 @@ export default function SavedLpgTargetView({
 
   return (
     <div className="space-y-5">
+      {errorMsg && (
+        <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-2">
+          <span>⚠️ {errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg('')}
+            className="font-black text-rose-700"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* Control Bar: Month Selector + Date-Wise Filter + Exports */}
       <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3.5">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
@@ -629,13 +641,13 @@ export default function SavedLpgTargetView({
 
         {loadingMonths || loadingData ? (
           <div className="p-12 text-center text-xs font-bold text-slate-500">
-            Loading saved LPG refill targets from database...
+            Loading saved LPG refill targets from secure API...
           </div>
         ) : availableMonths.length === 0 ? (
           <div className="p-12 text-center space-y-2">
             <p className="text-base font-black text-slate-700">No LPG Target Data Saved Yet</p>
             <p className="text-xs text-slate-500">
-              Switch to Tab 1 (&ldquo;Upload &amp; Confirm Target&rdquo;) to upload a UNHCR LPG
+              Switch to Tab 1 (&ldquo;Upload &amp; Confirm Target&rdquo;) to upload a LPG
               Refill Target PDF.
             </p>
           </div>
@@ -754,7 +766,7 @@ export default function SavedLpgTargetView({
                   </td>
                 </tr>
 
-                {/* Monthly Backlog & Grand Total Rows (shown in Full Month view) */}
+                {/* Monthly Backlog & Grand Total Rows */}
                 {dateFilterMode === 'all' && (
                   <>
                     <tr className="bg-amber-50 text-amber-950 font-black text-xs border-t border-amber-300">

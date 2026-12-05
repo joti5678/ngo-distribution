@@ -1,576 +1,607 @@
-"use client";
+'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Icons } from '../../components/Icons';
 import { createClient } from '@supabase/supabase-js';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+  StyledExcelColumn,
+  exportStyledExcelWorkbook,
+} from '@/lib/styledExcel';
 
 const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '', 
+  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
 );
 
-// ডেট ফরম্যাট করার জন্য হেল্পার ফাংশন
-const formatDisplayDate = (dateString: string) => {
-  if (!dateString) return '';
-  const datePart = dateString.split('T')[0]; 
-  const [year, month, day] = datePart.split('-');
-  return `${day}/${month}/${year}`;
-};
+interface WarehouseLite {
+  id: string;
+  name: string;
+  code: string | null;
+}
 
-// সিলেক্ট করা তারিখের সাথে বর্তমান সময় যুক্ত করার ফাংশন (সঠিক সর্টিংয়ের জন্য)
-const getSortableDateString = (selectedDateStr: string) => {
-  if (!selectedDateStr) return '';
-  const now = new Date();
-  const hours = String(now.getHours()).padStart(2, '0');
-  const minutes = String(now.getMinutes()).padStart(2, '0');
-  const seconds = String(now.getSeconds()).padStart(2, '0');
-  return `${selectedDateStr}T${hours}:${minutes}:${seconds}.000Z`;
-};
+interface PartnerLite {
+  id: string;
+  name: string;
+  type: string | null;
+}
+
+interface ProductMeta {
+  id: string;
+  name: string;
+  code: string;
+  unit_type: string;
+  product_type: string;
+  sort_order?: number;
+}
+
+interface StockItem {
+  id: string;
+  warehouse_id: string;
+  product_id: string;
+  quantity: number;
+  last_updated: string | null;
+  products: ProductMeta;
+}
+
+interface TransferBagItem {
+  product_id: string;
+  products: ProductMeta;
+  max_qty: number;
+  transfer_qty: number | '';
+}
+
+interface TransferLineItem {
+  id: string;
+  product_id: string;
+  quantity: number;
+  products?: {
+    name: string;
+    code: string | null;
+    unit_type: string | null;
+    product_type: string | null;
+  } | null;
+}
+
+interface TransferRecord {
+  id: string;
+  reference_no: string | null;
+  from_warehouse_id: string;
+  to_warehouse_id: string | null;
+  to_partner_id: string | null;
+  destination_type: 'WH' | 'PARTNER' | 'CONTINGENCY' | string;
+  transfer_date: string | null;
+  created_at: string;
+  remarks: string | null;
+  status: string;
+  created_by_email?: string | null;
+  updated_by_email?: string | null;
+  updated_at?: string | null;
+  can_manage?: boolean;
+  from_warehouse?: WarehouseLite | null;
+  to_warehouse?: WarehouseLite | null;
+  to_partner?: PartnerLite | null;
+  stock_transfer_items?: TransferLineItem[];
+}
+
+interface EditItemRow {
+  id: string;
+  product_id: string;
+  quantity: number | '';
+  original_qty: number;
+  current_stock: number;
+  max_capacity: number;
+  dest_stock: number | null;
+  products: {
+    name: string;
+    code: string | null;
+    unit_type: string | null;
+    product_type?: string | null;
+  };
+}
+
+const NO_SPINNER_CLS =
+  '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
+
+function preventArrowStep(e: React.KeyboardEvent<HTMLInputElement>) {
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();
+}
+
+function getTodayGmt6(): string {
+  const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const yyyy = nowGmt6.getUTCFullYear();
+  const mm = String(nowGmt6.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(nowGmt6.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function toGmt6DateKey(iso?: string | null): string {
+  if (!iso) return '';
+  const str = String(iso).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const dt = new Date(str);
+  if (isNaN(dt.getTime())) return str.split('T')[0] || '';
+  const shifted = new Date(dt.getTime() + 6 * 60 * 60 * 1000);
+  const yyyy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatGmt6DisplayDate(iso?: string | null): string {
+  const key = toGmt6DateKey(iso);
+  if (!key) return '-';
+  const [y, m, d] = key.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+function formatGmt6DisplayTime(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return '';
+  return dt.toLocaleTimeString('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function generateClientRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `wh-transfer-${crypto.randomUUID()}`;
+  }
+  return `wh-transfer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`;
+    }
+    if (session?.user?.id) {
+      headers['x-user-id'] = session.user.id;
+    } else if (typeof window !== 'undefined') {
+      const raw = localStorage.getItem('user_session');
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.id) headers['x-user-id'] = String(parsed.id);
+    }
+  } catch {
+    // Handled on server
+  }
+  return headers;
+}
 
 export default function ProductTransferPage() {
-  const [warehouses, setWarehouses] = useState<any[]>([]);
-  const [allWarehouses, setAllWarehouses] = useState<any[]>([]);
-  const [partners, setPartners] = useState<any[]>([]);
-  const [availableStock, setAvailableStock] = useState<any[]>([]);
-  const [recentTransfers, setRecentTransfers] = useState<any[]>([]);
-  const [currentUser, setCurrentUser] = useState<any>(null);
+  const [warehouses, setWarehouses] = useState<WarehouseLite[]>([]);
+  const [allWarehouses, setAllWarehouses] = useState<WarehouseLite[]>([]);
+  const [partners, setPartners] = useState<PartnerLite[]>([]);
+  const [allInventory, setAllInventory] = useState<StockItem[]>([]);
+  const [recentTransfers, setRecentTransfers] = useState<TransferRecord[]>([]);
+  const [noWhAssigned, setNoWhAssigned] = useState<boolean>(false);
 
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [msg, setMsg] = useState({ text: '', type: '' });
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [exportingExcel, setExportingExcel] = useState<boolean>(false);
+  const [msg, setMsg] = useState<{ text: string; type: 'success' | 'error' | '' }>({
+    text: '',
+    type: '',
+  });
 
-  const [transferDate, setTransferDate] = useState(''); 
-  const [sourceWh, setSourceWh] = useState('');
-  const [destType, setDestType] = useState('WH'); 
-  const [destId, setDestId] = useState(''); 
-  const [remarks, setRemarks] = useState('');
-  const [referenceNo, setReferenceNo] = useState(''); 
+  // Form States
+  const [transferDate, setTransferDate] = useState<string>('');
+  const [sourceWh, setSourceWh] = useState<string>('');
+  const [destType, setDestType] = useState<'WH' | 'PARTNER' | 'CONTINGENCY'>('WH');
+  const [destId, setDestId] = useState<string>('');
+  const [remarks, setRemarks] = useState<string>('');
+  const [referenceNo, setReferenceNo] = useState<string>('');
 
-  const [transferItems, setTransferItems] = useState<any[]>([]);
-  const [productSearch, setProductSearch] = useState('');
+  // Builder States
+  const [transferItems, setTransferItems] = useState<TransferBagItem[]>([]);
+  const [productSearch, setProductSearch] = useState<string>('');
 
-  // History Filters
-  const [searchQuery, setSearchQuery] = useState('');
-  const [historyWhFilter, setHistoryWhFilter] = useState('ALL');
-  const [historyDateFilter, setHistoryDateFilter] = useState('');
+  // Confirm & Success Popups (Idempotency Key bound to confirmation)
+  const [confirmTransferOpen, setConfirmTransferOpen] = useState<boolean>(false);
+  const [pendingClientReqId, setPendingClientReqId] = useState<string>('');
+  const [successPopup, setSuccessPopup] = useState<{
+    txnCode: string;
+    sourceName: string;
+    destLabel: string;
+    itemCount: number;
+    totalQty: number;
+    dateStr: string;
+  } | null>(null);
 
-  // Pagination States
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageChunk, setPageChunk] = useState(0); 
+  // History Filters & Pagination
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [historyWhFilter, setHistoryWhFilter] = useState<string>('ALL');
+  const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageChunk, setPageChunk] = useState<number>(0);
   const itemsPerPage = 5;
 
-  const [editModalOpen, setEditModalOpen] = useState(false);
-  const [transferToEdit, setTransferToEdit] = useState<any>(null);
-  const [editDate, setEditDate] = useState('');
-  const [editRemarks, setEditRemarks] = useState('');
-  const [editItems, setEditItems] = useState<any[]>([]);
-  const [originalEditItems, setOriginalEditItems] = useState<any[]>([]);
+  // Edit Modal States
+  const [editModalOpen, setEditModalOpen] = useState<boolean>(false);
+  const [transferToEdit, setTransferToEdit] = useState<TransferRecord | null>(null);
+  const [editDate, setEditDate] = useState<string>('');
+  const [editRemarks, setEditRemarks] = useState<string>('');
+  const [editItems, setEditItems] = useState<EditItemRow[]>([]);
+  const [loadingEditItems, setLoadingEditItems] = useState<boolean>(false);
 
-  const [cancelModalOpen, setCancelModalOpen] = useState(false);
-  const [transferToCancel, setTransferToCancel] = useState<any>(null);
+  // Cancel & Details Modals
+  const [cancelModalOpen, setCancelModalOpen] = useState<boolean>(false);
+  const [transferToCancel, setTransferToCancel] = useState<TransferRecord | null>(null);
 
-  const [detailsModalOpen, setDetailsModalOpen] = useState(false);
-  const [selectedTransferDetails, setSelectedTransferDetails] = useState<any>(null);
+  const [detailsModalOpen, setDetailsModalOpen] = useState<boolean>(false);
+  const [selectedTransferDetails, setSelectedTransferDetails] = useState<TransferRecord | null>(
+    null
+  );
+
+  const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
+    setMsg({ text, type });
+    setTimeout(() => setMsg({ text: '', type: '' }), 4500);
+  };
+
+  const fetchTransferData = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/transfer', {
+        headers,
+        cache: 'no-store',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load transfer module data.');
+
+      const allowedWhs: WarehouseLite[] = data.warehouses || [];
+      setWarehouses(allowedWhs);
+      setAllWarehouses(data.all_warehouses || []);
+      setPartners(data.partners || []);
+      setAllInventory(data.inventory || []);
+      setRecentTransfers(data.transfers || []);
+      setNoWhAssigned(Boolean(data.no_wh_assigned));
+
+      if (data.today_gmt6) {
+        setTransferDate((prev) => prev || data.today_gmt6);
+      }
+
+      if (allowedWhs.length === 1) {
+        setSourceWh((prev) => prev || allowedWhs[0].id);
+      }
+    } catch (err: any) {
+      showMessage(err?.message || 'Error loading transfer data.', 'error');
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    fetchInitialData();
-  }, []);
+    setTransferDate(getTodayGmt6());
+    fetchTransferData();
+  }, [fetchTransferData]);
 
   useEffect(() => {
     setCurrentPage(1);
     setPageChunk(0);
   }, [searchQuery, historyWhFilter, historyDateFilter]);
 
-  const fetchInitialData = async () => {
-    setIsLoading(true);
-    try {
-        const { data: { user } } = await supabase.auth.getUser();
-        if (user) setCurrentUser(user);
-
-        const sessionStr = localStorage.getItem('user_session');
-        const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-        const { data: profile } = await supabase.from('profiles').select('role, user_roles(role_name)').eq('id', user?.id).single();
-
-        const roleData: any = profile?.user_roles;
-        const roleName = String(roleData?.role_name || profile?.role || sessionUser?.role || '').toUpperCase();
-        const isSuperAdmin = roleName.includes('SUPER ADMIN') || roleName === 'ADMIN' || roleName.includes('WEB ADMIN');
-
-        let rawIds = sessionUser?.assigned_wh_ids;
-        if (!rawIds && user?.id) {
-            const { data: pData } = await supabase.from('profiles').select('assigned_wh_ids').eq('id', user.id).single();
-            if (pData?.assigned_wh_ids) rawIds = pData.assigned_wh_ids;
-            else {
-                const { data: uData } = await supabase.from('users').select('assigned_wh_ids').eq('id', user.id).single();
-                if (uData?.assigned_wh_ids) rawIds = uData.assigned_wh_ids;
-            }
-        }
-        if (!rawIds && user?.user_metadata?.assigned_wh_ids) {
-            rawIds = user.user_metadata.assigned_wh_ids;
-        }
-
-        let assignedIds: string[] = [];
-        if (typeof rawIds === 'string') {
-            try { assignedIds = JSON.parse(rawIds); } 
-            catch { assignedIds = rawIds.split(','); }
-        } else if (Array.isArray(rawIds)) {
-            assignedIds = rawIds;
-        } else if (rawIds && typeof rawIds === 'object') {
-            assignedIds = Object.values(rawIds);
-        }
-        assignedIds = assignedIds.map(id => String(id).trim()).filter(id => id !== '');
-
-        const today = new Date();
-        const dateStr = new Date(today.getTime() - (today.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
-        setTransferDate(dateStr);
-
-        const [whRes, partnerRes] = await Promise.all([
-          supabase.from('warehouses').select('id, name, code').order('name'),
-          supabase.from('partners').select('id, name, type').order('name')
-        ]);
-
-        const whs = whRes.data || [];
-        const pts = partnerRes.data || [];
-
-        setAllWarehouses(whs); 
-
-        if (isSuperAdmin) {
-           setWarehouses(whs);
-        } else {
-           const filteredWhs = whs.filter(w => assignedIds.includes(String(w.id)));
-           setWarehouses(filteredWhs);
-        }
-        if (pts.length) setPartners(pts);
-
-        let tQuery = supabase.from('stock_transfers').select(`
-            *,
-            stock_transfer_items (
-              id, quantity, product_id,
-              products (name, code, unit_type, product_type)
-            )
-        `).order('created_at', { ascending: false }).limit(500);
-
-        if (!isSuperAdmin) {
-            if (assignedIds.length > 0) {
-                const idStr = assignedIds.join(',');
-                tQuery = tQuery.or(`from_warehouse_id.in.(${idStr}),to_warehouse_id.in.(${idStr})`);
-            } else {
-                tQuery = tQuery.eq('id', '00000000-0000-0000-0000-000000000000'); 
-            }
-        }
-
-        const { data: transferResData } = await tQuery;
-
-        if (transferResData) {
-          const mappedTransfers = transferResData.map(t => ({
-            ...t,
-            from_warehouse: whs.find(w => w.id === t.from_warehouse_id),
-            to_warehouse: whs.find(w => w.id === t.to_warehouse_id),
-            to_partner: pts.find(p => p.id === t.to_partner_id)
-          }));
-          setRecentTransfers(mappedTransfers);
-        }
-    } catch (err) {
-        console.error("Error fetching transfer data:", err);
-    }
-    setIsLoading(false);
-  };
-
-  const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
-    setMsg({ text, type });
-    setTimeout(() => setMsg({ text: '', type: '' }), 4000);
-  };
-
-  useEffect(() => {
+  const handleSelectSourceWh = (whId: string) => {
+    setSourceWh(whId);
+    setTransferItems([]);
     setProductSearch('');
-    if (sourceWh) {
-      fetchAvailableStock(sourceWh);
-      setTransferItems([]);
-    } else {
-      setAvailableStock([]);
-      setTransferItems([]);
+    if (destType === 'WH' && destId === whId) {
+      setDestId('');
     }
-  }, [sourceWh]);
-
-  const fetchAvailableStock = async (warehouseId: string) => {
-    const { data } = await supabase
-      .from('inventory')
-      .select(`id, quantity, product_id, products (id, name, code, unit_type, product_type)`)
-      .eq('warehouse_id', warehouseId)
-      .gt('quantity', 0); 
-    if (data) setAvailableStock(data);
   };
 
-  const handleAddToBag = (stockItem: any) => {
-    if (transferItems.find(item => item.product_id === stockItem.product_id)) {
-      showMessage("Item is already in the transfer bag.", "error");
+  // Catalog-ordered available stock for currently selected source warehouse
+  const availableStock = useMemo(() => {
+    if (!sourceWh) return [];
+    return allInventory.filter((item) => item.warehouse_id === sourceWh && item.quantity > 0);
+  }, [allInventory, sourceWh]);
+
+  const filteredAvailableStock = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return availableStock;
+    return availableStock.filter(
+      (stock) =>
+        (stock.products?.name || '').toLowerCase().includes(q) ||
+        (stock.products?.code || '').toLowerCase().includes(q) ||
+        (stock.products?.product_type || '').toLowerCase().includes(q) ||
+        (stock.products?.unit_type || '').toLowerCase().includes(q)
+    );
+  }, [availableStock, productSearch]);
+
+  const handleAddToBag = (stockItem: StockItem) => {
+    if (transferItems.some((item) => item.product_id === stockItem.product_id)) {
+      showMessage('Item is already in the Issue Bag.', 'error');
       return;
     }
-    setTransferItems([...transferItems, { 
-      product_id: stockItem.product_id, 
-      products: stockItem.products,
-      max_qty: stockItem.quantity,
-      transfer_qty: '' // Default to blank
-    }]);
+    setTransferItems((prev) => [
+      ...prev,
+      {
+        product_id: stockItem.product_id,
+        products: stockItem.products,
+        max_qty: stockItem.quantity,
+        transfer_qty: '',
+      },
+    ]);
   };
 
   const handleUpdateTransferQty = (productId: string, qtyStr: string) => {
-    const qty = parseInt(qtyStr) || 0;
-    setTransferItems(transferItems.map(item => {
-      if (item.product_id === productId) {
+    setTransferItems((prev) =>
+      prev.map((item) => {
+        if (item.product_id !== productId) return item;
         if (qtyStr === '') return { ...item, transfer_qty: '' };
-        const validQty = qty > item.max_qty ? item.max_qty : (qty < 0 ? 0 : qty);
-        return { ...item, transfer_qty: validQty };
-      }
-      return item;
-    }));
+        const parsed = parseInt(qtyStr, 10) || 0;
+        const clamped = parsed > item.max_qty ? item.max_qty : parsed < 0 ? 0 : parsed;
+        return { ...item, transfer_qty: clamped };
+      })
+    );
   };
 
   const handleRemoveFromBag = (productId: string) => {
-    setTransferItems(transferItems.filter(i => i.product_id !== productId));
+    setTransferItems((prev) => prev.filter((i) => i.product_id !== productId));
   };
 
-  // 🚀 DIRECT STORE LOGIC - (Date + Time Applied for Sorting)
-  const handleSubmitTransfer = async (e: React.FormEvent) => {
+  const handleInitiateTransfer = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!transferDate) {
+      showMessage('Please select a transfer date.', 'error');
+      return;
+    }
     if (!sourceWh || transferItems.length === 0) {
-      showMessage("Please select source and at least one item.", "error");
+      showMessage('Please select a source warehouse and add at least one item.', 'error');
       return;
     }
     if ((destType === 'WH' || destType === 'PARTNER') && !destId) {
-      showMessage("Please select the target destination.", "error");
+      showMessage('Please select the target destination.', 'error');
       return;
     }
-    if (transferItems.some(i => !i.transfer_qty || i.transfer_qty <= 0)) {
-      showMessage("Transfer quantities must be greater than 0.", "error");
+    if (destType === 'WH' && destId === sourceWh) {
+      showMessage('Source and destination warehouse cannot be the same.', 'error');
+      return;
+    }
+    if (transferItems.some((i) => !i.transfer_qty || Number(i.transfer_qty) <= 0)) {
+      showMessage('Transfer quantities must be greater than 0 for all items.', 'error');
+      return;
+    }
+    if (transferItems.some((i) => Number(i.transfer_qty) > i.max_qty)) {
+      showMessage('Transfer quantity cannot exceed available source stock.', 'error');
       return;
     }
 
+    setPendingClientReqId(generateClientRequestId());
+    setConfirmTransferOpen(true);
+  };
+
+  const handleConfirmDirectTransfer = async () => {
+    if (isSubmitting) return;
     setIsSubmitting(true);
 
     try {
-      const statusStr = 'Completed'; 
-      // 🚀 FIXED: Generating exact timestamp based on selected date
-      const exactDateTimeStr = getSortableDateString(transferDate);
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/transfer', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'create',
+          payload: {
+            client_request_id: pendingClientReqId || generateClientRequestId(),
+            from_warehouse_id: sourceWh,
+            destination_type: destType,
+            to_warehouse_id: destType === 'WH' ? destId : null,
+            to_partner_id: destType === 'PARTNER' ? destId : null,
+            transfer_date: transferDate,
+            reference_no: referenceNo.trim() || null,
+            remarks: remarks.trim() || null,
+            items: transferItems.map((i) => ({
+              product_id: i.product_id,
+              quantity: Number(i.transfer_qty),
+            })),
+          },
+        }),
+      });
 
-      // 1. Create Transfer Header
-      const { data: transferData, error: transferError } = await supabase
-        .from('stock_transfers')
-        .insert([{
-          reference_no: referenceNo || null,
-          from_warehouse_id: sourceWh,
-          to_warehouse_id: destType === 'WH' ? destId : null,
-          to_partner_id: destType === 'PARTNER' ? destId : null,
-          destination_type: destType,
-          transfer_date: transferDate, 
-          created_at: exactDateTimeStr, // Updated to Date+Time for sorting
-          remarks: remarks,
-          status: statusStr,
-          created_by: currentUser?.id || null,
-          created_by_email: currentUser?.email || null
-        }]).select().single();
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Transfer failed.');
 
-      if (transferError) throw transferError;
+      const srcName = warehouses.find((w) => w.id === sourceWh)?.name || 'Source Warehouse';
+      const dstLabel =
+        destType === 'WH'
+          ? allWarehouses.find((w) => w.id === destId)?.name || 'Target Warehouse'
+          : destType === 'PARTNER'
+          ? partners.find((p) => p.id === destId)?.name || 'Target Partner'
+          : 'Contingency Stock';
+      const totalQty = transferItems.reduce((s, i) => s + (Number(i.transfer_qty) || 0), 0);
 
-      const itemsToInsert = [];
-      const ledgerEntries = [];
-      const txnIdString = `TXN-${transferData.id.split('-')[0].toUpperCase()}`;
+      setConfirmTransferOpen(false);
+      setSuccessPopup({
+        txnCode: data?.data?.txn_code || 'COMPLETED',
+        sourceName: srcName,
+        destLabel: dstLabel,
+        itemCount: transferItems.length,
+        totalQty,
+        dateStr: formatGmt6DisplayDate(transferDate),
+      });
 
-      // 2. Loop Items & Directly update Inventories
-      for (const item of transferItems) {
-        itemsToInsert.push({
-          transfer_id: transferData.id,
-          product_id: item.product_id,
-          quantity: item.transfer_qty
-        });
+      setDestId('');
+      setRemarks('');
+      setTransferItems([]);
+      setReferenceNo('');
+      setPendingClientReqId('');
 
-        // A. SOURCE WAREHOUSE LEDGER & INVENTORY (OUT)
-        ledgerEntries.push({
-          warehouse_id: sourceWh,
-          product_id: item.product_id,
-          transaction_type: 'OUT',
-          quantity: item.transfer_qty,
-          reference_no: referenceNo || null,
-          transfer_id: transferData.id,
-          remarks: `${txnIdString} | Sent to ${destType}`,
-          created_at: exactDateTimeStr, 
-          created_by: currentUser?.id || null,
-          created_by_email: currentUser?.email || null
-        });
-
-        const currentStock = availableStock.find(s => s.product_id === item.product_id)?.quantity || 0;
-        await supabase
-          .from('inventory')
-          .update({ quantity: currentStock - item.transfer_qty, last_updated: new Date().toISOString() })
-          .match({ warehouse_id: sourceWh, product_id: item.product_id });
-
-        // B. DESTINATION WAREHOUSE LEDGER & INVENTORY (IN) if target is WH
-        if (destType === 'WH') {
-            const { data: targetInv } = await supabase.from('inventory').select('id, quantity').eq('warehouse_id', destId).eq('product_id', item.product_id).single();
-            if (targetInv) {
-                await supabase.from('inventory').update({ quantity: targetInv.quantity + item.transfer_qty, last_updated: new Date().toISOString() }).eq('id', targetInv.id);
-            } else {
-                await supabase.from('inventory').insert([{ warehouse_id: destId, product_id: item.product_id, quantity: item.transfer_qty }]);
-            }
-
-            ledgerEntries.push({
-              warehouse_id: destId,
-              product_id: item.product_id,
-              transaction_type: 'IN',
-              quantity: item.transfer_qty,
-              reference_no: referenceNo || null,
-              transfer_id: transferData.id,
-              remarks: `${txnIdString} | Direct Received from WH Transfer`,
-              created_at: exactDateTimeStr,  
-              created_by: currentUser?.id || null,
-              created_by_email: currentUser?.email || null
-            });
-        }
-      }
-
-      await supabase.from('stock_transfer_items').insert(itemsToInsert);
-      await supabase.from('inventory_transactions').insert(ledgerEntries);
-
-      showMessage(`Transfer Completed Successfully! System ID: ${txnIdString}`, "success");
-
-      setDestId(''); setRemarks(''); setTransferItems([]); setReferenceNo('');
-      fetchAvailableStock(sourceWh);
-      await fetchInitialData();
-      window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
-
-    } catch (error: any) {
-      showMessage(`Transfer failed: ${error.message}`, "error");
+      await fetchTransferData();
+    } catch (err: any) {
+      setConfirmTransferOpen(false);
+      showMessage(err?.message || 'Transfer failed.', 'error');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const openCancelModal = (transfer: any) => {
-    if(transfer.status === 'Cancelled') return;
+  const openCancelModal = (transfer: TransferRecord) => {
+    if (transfer.status === 'Cancelled' || transfer.can_manage === false) return;
     setTransferToCancel(transfer);
     setCancelModalOpen(true);
   };
 
   const confirmCancelTransfer = async () => {
-    if(!transferToCancel) return;
+    if (!transferToCancel) return;
     setIsSubmitting(true);
     try {
-      const { data: items } = await supabase.from('stock_transfer_items').select('*').eq('transfer_id', transferToCancel.id);
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/transfer', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'cancel',
+          payload: { transfer_id: transferToCancel.id },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to cancel transfer.');
 
-      if (items) {
-        for (const item of items) {
-          const { data: sourceInv } = await supabase.from('inventory').select('id, quantity').eq('warehouse_id', transferToCancel.from_warehouse_id).eq('product_id', item.product_id).single();
-          if (sourceInv) {
-            await supabase.from('inventory').update({ quantity: sourceInv.quantity + item.quantity }).eq('id', sourceInv.id);
-          }
-
-          if (transferToCancel.destination_type === 'WH' && transferToCancel.to_warehouse_id) {
-             const { data: targetInv } = await supabase.from('inventory').select('id, quantity').eq('warehouse_id', transferToCancel.to_warehouse_id).eq('product_id', item.product_id).single();
-             if (targetInv) {
-               await supabase.from('inventory').update({ quantity: Math.max(0, targetInv.quantity - item.quantity) }).eq('id', targetInv.id);
-             }
-          }
-        }
-      }
-
-      await supabase.from('inventory_transactions').delete().eq('transfer_id', transferToCancel.id);
-      await supabase.from('stock_transfers').update({ 
-        status: 'Cancelled',
-        updated_by: currentUser?.id || null,
-        updated_by_email: currentUser?.email || null,
-        updated_at: new Date().toISOString()
-      }).eq('id', transferToCancel.id);
-
-      showMessage(`Transaction deleted and stock reverted back perfectly.`, "success");
+      showMessage(
+        data.message || 'Transfer cancelled and stock reverted safely back to source.',
+        'success'
+      );
       setCancelModalOpen(false);
-      if(sourceWh === transferToCancel.from_warehouse_id) fetchAvailableStock(sourceWh);
-      await fetchInitialData();
-
+      setTransferToCancel(null);
+      await fetchTransferData();
     } catch (err: any) {
-      showMessage(`Failed to delete transfer: ${err.message}`, "error");
+      showMessage(err?.message || 'Failed to cancel transfer.', 'error');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const openEditModal = async (transfer: any) => {
-    if (transfer.status === 'Cancelled') return;
+  const openEditModal = async (transfer: TransferRecord) => {
+    if (transfer.status === 'Cancelled' || transfer.can_manage === false) return;
 
     setTransferToEdit(transfer);
-    const initialEditDate = transfer.transfer_date || transfer.created_at.split('T')[0];
-    setEditDate(initialEditDate);
+    setEditDate(toGmt6DateKey(transfer.transfer_date || transfer.created_at));
     setEditRemarks(transfer.remarks || '');
     setEditItems([]);
-    setOriginalEditItems([]);
+    setLoadingEditItems(true);
     setEditModalOpen(true);
 
-    const { data } = await supabase
-      .from('stock_transfer_items')
-      .select(`id, product_id, quantity, products(name, code, unit_type)`)
-      .eq('transfer_id', transfer.id);
-
-    if (data) {
-      const productIds = data.map(d => d.product_id);
-      const { data: invData } = await supabase
-        .from('inventory')
-        .select('product_id, quantity')
-        .eq('warehouse_id', transfer.from_warehouse_id)
-        .in('product_id', productIds);
-
-      const mappedData = data.map(item => {
-        const inv = invData?.find(i => i.product_id === item.product_id);
-        const currentStock = inv ? inv.quantity : 0;
-        const maxCapacity = currentStock + item.quantity; 
-
-        return {
-          ...item,
-          current_stock: currentStock,
-          max_capacity: maxCapacity, 
-          original_qty: item.quantity
-        };
-      });
-
-      setEditItems(JSON.parse(JSON.stringify(mappedData))); 
-      setOriginalEditItems(mappedData); 
+    try {
+      const headers = await buildAuthHeaders();
+      const res = await fetch(
+        `/api/warehouse/transfer?editTransferId=${encodeURIComponent(transfer.id)}`,
+        { headers, cache: 'no-store' }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load transfer items.');
+      setEditItems(data.items || []);
+    } catch (err: any) {
+      setEditModalOpen(false);
+      showMessage(err?.message || 'Could not load transfer items for editing.', 'error');
+    } finally {
+      setLoadingEditItems(false);
     }
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if(!transferToEdit) return;
-    if (transferToEdit.status === 'Cancelled') {
-      showMessage("Cannot edit a cancelled transfer.", "error");
-      return;
-    }
+    if (!transferToEdit || transferToEdit.status === 'Cancelled') return;
 
-    if (editItems.some(i => !i.quantity || i.quantity <= 0)) {
-      showMessage("All transferred items must have a valid quantity greater than 0.", "error");
+    if (editItems.some((i) => !i.quantity || Number(i.quantity) <= 0)) {
+      showMessage('All transferred items must have a valid quantity greater than 0.', 'error');
       return;
     }
 
     setIsSubmitting(true);
-    const exactDateTimeStr = getSortableDateString(editDate);
-
     try {
-      for (const item of editItems) {
-        const oldItem = originalEditItems.find(oi => oi.id === item.id);
-        if (oldItem && oldItem.original_qty !== item.quantity) {
-          const diff = item.quantity - oldItem.original_qty;
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/transfer', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'edit',
+          payload: {
+            transfer_id: transferToEdit.id,
+            transfer_date: editDate,
+            remarks: editRemarks.trim(),
+            items: editItems.map((i) => ({
+              id: i.id,
+              quantity: Number(i.quantity),
+            })),
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update transfer.');
 
-          const { data: sourceInv } = await supabase.from('inventory')
-            .select('id, quantity').eq('warehouse_id', transferToEdit.from_warehouse_id)
-            .eq('product_id', item.product_id).single();
-
-          if (diff > 0 && (!sourceInv || sourceInv.quantity < diff)) {
-             throw new Error(`Not enough stock at Source for ${item.products?.name}.`);
-          }
-
-          if (sourceInv) {
-            await supabase.from('inventory').update({ quantity: sourceInv.quantity - diff }).eq('id', sourceInv.id);
-          }
-
-          if (transferToEdit.destination_type === 'WH' && transferToEdit.to_warehouse_id) {
-             const { data: targetInv } = await supabase.from('inventory')
-                .select('id, quantity').eq('warehouse_id', transferToEdit.to_warehouse_id)
-                .eq('product_id', item.product_id).single();
-
-             if (targetInv) {
-                await supabase.from('inventory').update({ quantity: Math.max(0, targetInv.quantity + diff) }).eq('id', targetInv.id);
-             }
-          }
-
-          await supabase.from('stock_transfer_items').update({ quantity: item.quantity }).eq('id', item.id);
-
-          const { data: outTxn } = await supabase.from('inventory_transactions')
-            .select('id, quantity').eq('transfer_id', transferToEdit.id).eq('transaction_type', 'OUT').eq('product_id', item.product_id).single();
-          if (outTxn) await supabase.from('inventory_transactions').update({ quantity: item.quantity }).eq('id', outTxn.id);
-
-          if (transferToEdit.destination_type === 'WH') {
-             const { data: inTxn } = await supabase.from('inventory_transactions')
-                .select('id, quantity').eq('transfer_id', transferToEdit.id).eq('transaction_type', 'IN').eq('product_id', item.product_id).single();
-             if (inTxn) await supabase.from('inventory_transactions').update({ quantity: item.quantity }).eq('id', inTxn.id);
-          }
-        }
-      }
-
-      await supabase.from('stock_transfers')
-        .update({ 
-          transfer_date: editDate, 
-          created_at: exactDateTimeStr, 
-          remarks: editRemarks,
-          updated_by: currentUser?.id || null,
-          updated_by_email: currentUser?.email || null,
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', transferToEdit.id);
-        
-      await supabase.from('inventory_transactions')
-        .update({ created_at: exactDateTimeStr })
-        .eq('transfer_id', transferToEdit.id);
-
-      showMessage("Transfer details updated and stock re-adjusted everywhere!", "success");
+      showMessage(
+        data.message || 'Transfer details updated and stock re-adjusted atomically!',
+        'success'
+      );
       setEditModalOpen(false);
-
-      if(sourceWh === transferToEdit.from_warehouse_id) fetchAvailableStock(sourceWh);
-      await fetchInitialData();
+      await fetchTransferData();
     } catch (err: any) {
-      showMessage(`Error updating: ${err.message}`, "error");
+      showMessage(err?.message || 'Error updating transfer.', 'error');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const preventScroll = (e: React.WheelEvent<HTMLInputElement>) => {
-    (e.target as HTMLInputElement).blur();
-  };
+  // --- HISTORY FILTERING & PAGINATION ---
+  const filteredTransfers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return recentTransfers.filter((t) => {
+      const destName =
+        t.destination_type === 'WH'
+          ? t.to_warehouse?.name || ''
+          : t.destination_type === 'PARTNER'
+          ? t.to_partner?.name || ''
+          : 'Contingency Stock';
 
-  // --- SOURCE PRODUCT FILTERING LOGIC ---
-  const filteredAvailableStock = availableStock.filter(stock => {
-    const q = productSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      (stock.products?.name || '').toLowerCase().includes(q) ||
-      (stock.products?.code || '').toLowerCase().includes(q) ||
-      (stock.products?.product_type || '').toLowerCase().includes(q) ||
-      (stock.products?.unit_type || '').toLowerCase().includes(q)
-    );
-  });
+      const txnCode = `txn-${t.id.split('-')[0]}`.toLowerCase();
+      const productMatch = (t.stock_transfer_items || []).some(
+        (i) =>
+          (i.products?.name || '').toLowerCase().includes(q) ||
+          (i.products?.code || '').toLowerCase().includes(q)
+      );
 
-  // --- UI FILTERING LOGIC ---
-  const filteredTransfers = recentTransfers.filter(t => {
-    const query = searchQuery.toLowerCase();
-    const destName = t.destination_type === 'WH' ? t.to_warehouse?.name : (t.destination_type === 'PARTNER' ? t.to_partner?.name : 'Contingency Stock');
-    const txnMatch = t.id.toLowerCase().includes(query);
-    const poMatch = (t.reference_no || '').toLowerCase().includes(query);
-    
-    const productMatch = t.stock_transfer_items?.some((i: any) => 
-        (i.products?.name || '').toLowerCase().includes(query) || 
-        (i.products?.code || '').toLowerCase().includes(query)
-    );
+      const searchMatch =
+        !q ||
+        txnCode.includes(q) ||
+        t.id.toLowerCase().includes(q) ||
+        (t.reference_no || '').toLowerCase().includes(q) ||
+        productMatch ||
+        (t.from_warehouse?.name || '').toLowerCase().includes(q) ||
+        destName.toLowerCase().includes(q) ||
+        (t.remarks || '').toLowerCase().includes(q);
 
-    const searchCondition = txnMatch || poMatch || productMatch ||
-           (t.from_warehouse?.name || '').toLowerCase().includes(query) ||
-           (destName || '').toLowerCase().includes(query);
+      const whMatch =
+        historyWhFilter === 'ALL' ||
+        t.from_warehouse_id === historyWhFilter ||
+        t.to_warehouse_id === historyWhFilter;
 
-    const filterWhCondition = historyWhFilter === 'ALL' 
-           ? true 
-           : (t.from_warehouse_id === historyWhFilter || t.to_warehouse_id === historyWhFilter);
-           
-    const tDateStr = t.transfer_date || t.created_at.split('T')[0];
-    const filterDateCondition = !historyDateFilter || tDateStr === historyDateFilter;
+      const tDateKey = toGmt6DateKey(t.transfer_date || t.created_at);
+      const dateMatch = !historyDateFilter || tDateKey === historyDateFilter;
 
-    return searchCondition && filterWhCondition && filterDateCondition;
-  });
+      return searchMatch && whMatch && dateMatch;
+    });
+  }, [recentTransfers, searchQuery, historyWhFilter, historyDateFilter]);
 
-  // --- PAGINATION LOGIC ---
   const totalPages = Math.ceil(filteredTransfers.length / itemsPerPage);
   const currentChunkStartPage = pageChunk * 5 + 1;
   const currentChunkEndPage = Math.min(currentChunkStartPage + 4, totalPages);
-  
-  const displayedPages = [];
-  for (let i = currentChunkStartPage; i <= currentChunkEndPage; i++) {
-    displayedPages.push(i);
-  }
+  const displayedPages = Array.from(
+    { length: Math.max(0, currentChunkEndPage - currentChunkStartPage + 1) },
+    (_, i) => currentChunkStartPage + i
+  );
 
   const paginatedTransfers = filteredTransfers.slice(
     (currentPage - 1) * itemsPerPage,
@@ -579,569 +610,1414 @@ export default function ProductTransferPage() {
 
   const handleNextPage = () => {
     if (currentPage < totalPages) {
-        const nextPage = currentPage + 1;
-        setCurrentPage(nextPage);
-        if (nextPage > currentChunkEndPage) setPageChunk(pageChunk + 1);
+      const next = currentPage + 1;
+      setCurrentPage(next);
+      if (next > currentChunkEndPage) setPageChunk(pageChunk + 1);
     }
   };
 
   const handlePrevPage = () => {
     if (currentPage > 1) {
-        const prevPage = currentPage - 1;
-        setCurrentPage(prevPage);
-        if (prevPage < currentChunkStartPage) setPageChunk(pageChunk - 1);
+      const prev = currentPage - 1;
+      setCurrentPage(prev);
+      if (prev < currentChunkStartPage) setPageChunk(pageChunk - 1);
     }
   };
 
   const handleLoadMoreChunk = () => {
-      if (currentChunkEndPage < totalPages) {
-          setPageChunk(pageChunk + 1);
-          setCurrentPage(currentChunkEndPage + 1);
-      }
+    if (currentChunkEndPage < totalPages) {
+      setPageChunk(pageChunk + 1);
+      setCurrentPage(currentChunkEndPage + 1);
+    }
   };
+
+  // --- STYLED EXCEL & PDF EXPORTS ---
+  const handleExportExcel = async () => {
+    if (filteredTransfers.length === 0) return;
+    setExportingExcel(true);
+    try {
+      const cols: StyledExcelColumn[] = [
+        { key: 'sl', header: 'SL', width: 7, align: 'center' },
+        { key: 'date', header: 'Transfer Date', width: 15, align: 'center' },
+        { key: 'txn_id', header: 'System TXN ID', width: 16, align: 'center' },
+        { key: 'ref_no', header: 'PO / Ref No', width: 16, align: 'center' },
+        { key: 'source_wh', header: 'Source Warehouse', width: 26, align: 'left' },
+        { key: 'dest_type', header: 'Dest. Type', width: 14, align: 'center' },
+        { key: 'destination', header: 'Destination', width: 26, align: 'left' },
+        { key: 'items', header: 'Transferred Items', width: 42, align: 'left' },
+        { key: 'total_qty', header: 'Total Units', width: 14, align: 'right', numFmt: '#,##0' },
+        { key: 'status', header: 'Status', width: 13, align: 'center' },
+        { key: 'remarks', header: 'Remarks', width: 28, align: 'left' },
+        { key: 'logged_by', header: 'Logged By', width: 24, align: 'left' },
+      ];
+
+      const firstDataRow = 5;
+      const rows = filteredTransfers.map((t, idx) => {
+        const destName =
+          t.destination_type === 'WH'
+            ? t.to_warehouse?.name || 'Unknown WH'
+            : t.destination_type === 'PARTNER'
+            ? t.to_partner?.name || 'Unknown Partner'
+            : 'Contingency Stock';
+        const itemsText = (t.stock_transfer_items || [])
+          .map(
+            (i) =>
+              `${i.products?.name || 'Item'} (${i.quantity} ${i.products?.unit_type || 'pcs'})`
+          )
+          .join(', ');
+        const totalQty = (t.stock_transfer_items || []).reduce(
+          (sum, i) => sum + (Number(i.quantity) || 0),
+          0
+        );
+        return {
+          sl: idx + 1,
+          date: formatGmt6DisplayDate(t.transfer_date || t.created_at),
+          txn_id: `TXN-${t.id.split('-')[0].toUpperCase()}`,
+          ref_no: t.reference_no || '-',
+          source_wh: t.from_warehouse?.name || 'Unknown',
+          dest_type: t.destination_type,
+          destination: destName,
+          items: itemsText || '-',
+          total_qty: totalQty,
+          status: t.status || 'Completed',
+          remarks: t.remarks || '-',
+          logged_by: t.created_by_email || 'System',
+        };
+      });
+
+      const lastRow = firstDataRow + rows.length - 1;
+
+      await exportStyledExcelWorkbook(`Warehouse_Transfers_${getTodayGmt6()}.xlsx`, [
+        {
+          sheetName: 'Direct Transfers',
+          title: 'Warehouse Direct Stock Transfers & Issues Report',
+          subtitle: `Warehouse Filter: ${
+            historyWhFilter === 'ALL'
+              ? 'All Assigned Warehouses'
+              : warehouses.find((w) => w.id === historyWhFilter)?.name || 'Selected WH'
+          }  |  Date Filter: ${historyDateFilter || 'All Dates'}  |  Records: ${rows.length}`,
+          columns: cols,
+          rows,
+          totalsRow: {
+            sl: '',
+            date: 'ACTIVE TOTAL',
+            txn_id: `${rows.length} Record(s)`,
+            ref_no: '',
+            source_wh: '',
+            dest_type: '',
+            destination: '',
+            items: 'Sum of Completed Transfers Only',
+            total_qty: {
+              formula: `SUMIF(J${firstDataRow}:J${lastRow},"Completed",I${firstDataRow}:I${lastRow})`,
+            },
+            status: '',
+            remarks: '',
+            logged_by: '',
+          },
+        },
+      ]);
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const handleExportPDF = () => {
+    if (filteredTransfers.length === 0) return;
+    const doc = new jsPDF('landscape');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(14);
+    doc.setTextColor(15, 23, 42);
+    doc.text('Warehouse Direct Stock Transfers & Issues Report', 14, 15);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Records: ${filteredTransfers.length} | Date Filter: ${
+        historyDateFilter || 'All Dates'
+      } | Generated (GMT+6): ${formatGmt6DisplayDate(new Date().toISOString())}`,
+      14,
+      21
+    );
+
+    const bodyRows = filteredTransfers.map((t, idx) => {
+      const destName =
+        t.destination_type === 'WH'
+          ? t.to_warehouse?.name || 'Unknown WH'
+          : t.destination_type === 'PARTNER'
+          ? t.to_partner?.name || 'Unknown Partner'
+          : 'Contingency Stock';
+      const itemsText = (t.stock_transfer_items || [])
+        .map((i) => `${i.products?.name || 'Item'}: ${i.quantity} ${i.products?.unit_type || ''}`)
+        .join('\n');
+      const totalQty = (t.stock_transfer_items || []).reduce(
+        (sum, i) => sum + (Number(i.quantity) || 0),
+        0
+      );
+      return [
+        idx + 1,
+        `${formatGmt6DisplayDate(t.transfer_date || t.created_at)}\nTXN-${t.id
+          .split('-')[0]
+          .toUpperCase()}`,
+        t.from_warehouse?.name || 'Unknown',
+        `[${t.destination_type}] ${destName}`,
+        itemsText || '-',
+        totalQty.toLocaleString(),
+        t.status,
+      ];
+    });
+
+    autoTable(doc, {
+      head: [['SL', 'Date & TXN', 'Source', 'Destination', 'Items & Qty', 'Total', 'Status']],
+      body: bodyRows,
+      startY: 26,
+      theme: 'grid',
+      styles: { fontSize: 7.5, cellPadding: 2.3, overflow: 'linebreak', textColor: [15, 23, 42] },
+      headStyles: { fillColor: [49, 46, 129], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 11 },
+        5: { halign: 'right', fontStyle: 'bold' },
+      },
+    });
+
+    doc.save(`Warehouse_Transfers_${getTodayGmt6()}.pdf`);
+  };
+
+  const bagTotalQty = useMemo(
+    () => transferItems.reduce((sum, i) => sum + (Number(i.transfer_qty) || 0), 0),
+    [transferItems]
+  );
+
+  const selectedSourceObj = warehouses.find((w) => w.id === sourceWh);
+  const selectedDestLabel =
+    destType === 'WH'
+      ? allWarehouses.find((w) => w.id === destId)?.name || 'Target Warehouse'
+      : destType === 'PARTNER'
+      ? partners.find((p) => p.id === destId)?.name || 'Target Partner'
+      : 'Contingency Stock';
 
   return (
     <div className="flex flex-col h-full bg-slate-50 w-full animate-in fade-in duration-500 relative">
-
-      <style dangerouslySetInnerHTML={{__html: `
-        input[type="number"]::-webkit-inner-spin-button,
-        input[type="number"]::-webkit-outer-spin-button {
-          -webkit-appearance: none;
-          margin: 0;
-        }
-        input[type="number"] {
-          -moz-appearance: textfield;
-        }
-      `}} />
-
-      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 shrink-0 shadow-sm z-10">
-        <button onClick={() => window.history.back()} className="mr-4 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors flex items-center justify-center">
-          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" /></svg>
-        </button>
-        <div>
-          <h2 className="text-xl md:text-2xl font-bold text-slate-900">Direct Store / Transfer</h2>
-          <p className="text-sm text-slate-500 hidden md:block">Instantly transfer products to other Warehouses, Partners or Contingency</p>
+      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 pr-16 md:pr-20 shrink-0 shadow-xs z-10 justify-between">
+        <div className="flex items-center min-w-0">
+          <button
+            type="button"
+            onClick={() => window.history.back()}
+            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors shrink-0"
+            title="Go Back"
+          >
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M10 19l-7-7m0 0l7-7m-7 7h18"
+              />
+            </svg>
+          </button>
+          <div className="min-w-0">
+            <h2 className="text-lg md:text-2xl font-black text-slate-900 truncate">
+              Direct Store / Transfer
+            </h2>
+            <p className="text-xs text-slate-500 font-semibold hidden md:block truncate">
+              Atomic double-ledger transfer to Warehouses, Partners or Contingency
+            </p>
+          </div>
         </div>
+
+        <button
+          type="button"
+          onClick={fetchTransferData}
+          disabled={isLoading}
+          className="text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 transition disabled:opacity-50 shrink-0"
+        >
+          {isLoading ? 'Refreshing...' : '↻ Refresh'}
+        </button>
       </header>
 
       <div className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col space-y-6 custom-scrollbar">
-
         {msg.text && (
-          <div className={`p-4 rounded-xl shadow-md border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-24 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-md ${msg.type === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
-            <span className="flex items-center"><span className="mr-2 text-lg">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}</span>
-            <button onClick={() => setMsg({text:'', type:''})} className="p-1 rounded-md hover:bg-black/5"><Icons.Close /></button>
+          <div
+            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-24 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
+              msg.type === 'error'
+                ? 'bg-rose-50 text-rose-800 border-rose-300'
+                : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+            }`}
+          >
+            <span className="flex items-center">
+              <span className="mr-2 text-lg">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMsg({ text: '', type: '' })}
+              className="p-1 rounded-md hover:bg-black/5"
+            >
+              <Icons.Close />
+            </button>
           </div>
         )}
 
-        <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 shrink-0">
-
-          <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm xl:col-span-1 h-fit flex flex-col">
-            <h3 className="text-lg font-bold text-slate-900 mb-5 flex items-center">
-              <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center mr-3"><Icons.Upload /></div>
-              Issue Details
+        {!isLoading && noWhAssigned ? (
+          <div className="bg-white border-2 border-dashed border-rose-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
+            <p className="text-3xl">🔒</p>
+            <h3 className="text-base font-black text-slate-900">
+              No Warehouse Assigned to Your Account
             </h3>
-
-            <form id="transfer-form" onSubmit={handleSubmitTransfer} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Date</label>
-                <input type="date" value={transferDate} onChange={(e) => setTransferDate(e.target.value)} required className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 focus:bg-white transition-all" />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5 text-indigo-600">Source Warehouse</label>
-                <select value={sourceWh} onChange={(e) => setSourceWh(e.target.value)} required className="w-full px-4 py-2.5 bg-indigo-50 border border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 transition-colors shadow-sm">
-                  {warehouses.length === 0 ? (
-                      <option value="">-- No Assigned Warehouses --</option>
-                  ) : (
-                      <option value="">-- Select Origin --</option>
-                  )}
-                  {warehouses.map(w => <option key={w.id} value={w.id}>[{w.code}] {w.name}</option>)}
-                </select>
-              </div>
-
-              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-4">
-                 <div>
-                   <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Destination Type</label>
-                   <select value={destType} onChange={(e) => {setDestType(e.target.value); setDestId('');}} className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500">
-                     <option value="WH">Another Warehouse (Direct Store)</option>
-                     <option value="PARTNER">Issued to Other Partner/Inst.</option>
-                     <option value="CONTINGENCY">Issued to Contingency Stock</option>
-                   </select>
-                 </div>
-
-                 {destType !== 'CONTINGENCY' && (
-                   <div className="animate-in fade-in">
-                     <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Select Target</label>
-                     <select value={destId} onChange={(e) => setDestId(e.target.value)} required className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500">
-                       <option value="">-- Choose Target --</option>
-                       {destType === 'WH' 
-                         ? allWarehouses.filter(w => w.id !== sourceWh).map(w => <option key={w.id} value={w.id}>[{w.code}] {w.name}</option>)
-                         : partners.map(p => <option key={p.id} value={p.id}>{p.name} ({p.type})</option>)
-                       }
-                     </select>
-                   </div>
-                 )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Remarks / Details</label>
-                <input type="text" value={remarks} onChange={(e) => setRemarks(e.target.value)} className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500" placeholder="e.g. Sent via Truck DHA-11" />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">PO / Ref No (Optional)</label>
-                <input 
-                  type="text" 
-                  value={referenceNo} 
-                  onChange={(e) => setReferenceNo(e.target.value)}
-                  placeholder="Leave blank if N/A"
-                  className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 transition-colors" 
-                />
-              </div>
-            </form>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Contact your administrator to assign warehouse permissions before transferring stock.
+            </p>
           </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 shrink-0">
+              {/* Left Form Card */}
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm xl:col-span-1 h-fit flex flex-col">
+                <h3 className="text-base font-black text-slate-900 mb-4 flex items-center">
+                  <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center mr-2.5 border border-indigo-100">
+                    <Icons.Upload />
+                  </div>
+                  Issue Details
+                </h3>
 
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm xl:col-span-2 flex flex-col min-h-[500px] overflow-hidden">
-             <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
-                <div className="w-full md:w-1/2 flex flex-col border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 min-h-[350px]">
-                   <div className="p-4 border-b border-slate-200 bg-white shrink-0 space-y-2.5">
-                     <div className="flex items-center justify-between">
-                       <div>
-                         <h4 className="font-bold text-slate-800 text-xs uppercase tracking-wide">Available in Source</h4>
-                         <p className="text-[10px] text-slate-500 mt-0.5">
-                           {sourceWh
-                             ? `${filteredAvailableStock.length} of ${availableStock.length} item(s) shown`
-                             : 'Select a source warehouse first.'}
-                         </p>
-                       </div>
-                     </div>
+                <form id="transfer-form" onSubmit={handleInitiateTransfer} className="space-y-4">
+                  <div>
+                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                      Date (GMT+6)
+                    </label>
+                    <input
+                      type="date"
+                      value={transferDate}
+                      onChange={(e) => setTransferDate(e.target.value)}
+                      required
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 focus:bg-white transition-all"
+                    />
+                  </div>
 
-                     <div className="relative">
-                       <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
-                         <Icons.Search />
-                       </div>
-                       <input
-                         type="text"
-                         placeholder="Search by name, code, or type..."
-                         value={productSearch}
-                         onChange={(e) => setProductSearch(e.target.value)}
-                         disabled={!sourceWh}
-                         className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                       />
-                       {productSearch && (
-                         <button
-                           type="button"
-                           onClick={() => setProductSearch('')}
-                           className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-600"
-                           title="Clear search"
-                         >
-                           <Icons.Close />
-                         </button>
-                       )}
-                     </div>
-                   </div>
-                   <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[400px] md:max-h-none custom-scrollbar">
-                     {isLoading ? (
-                       <div className="text-center p-6"><Icons.Spinner /></div>
-                     ) : !sourceWh ? (
-                       <div className="text-center p-6 text-slate-400 text-sm font-medium border-2 border-dashed border-slate-200 rounded-xl m-2">
-                         Select Source Warehouse
-                       </div>
-                     ) : availableStock.length === 0 ? (
-                       <div className="text-center p-6 text-slate-400 text-sm font-medium">No stock available.</div>
-                     ) : filteredAvailableStock.length === 0 ? (
-                       <div className="text-center p-6 text-slate-400 text-xs font-bold">
-                         No products match &ldquo;{productSearch}&rdquo;.
-                       </div>
-                     ) : (
-                       filteredAvailableStock.map(stock => (
-                         <div key={stock.id} className="flex items-center justify-between p-3 border border-slate-200 rounded-xl bg-white shadow-sm hover:border-indigo-300 transition-colors">
-                           <div className="truncate pr-2">
-                              <div className="flex items-center space-x-2">
-                                <span className={`text-[8px] font-bold px-1.5 py-0.5 rounded uppercase shrink-0 ${stock.products?.product_type === 'LPG' ? 'bg-orange-100 text-orange-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                                  {stock.products?.product_type}
-                                </span>
-                                <p className="font-bold text-slate-900 text-xs truncate">{stock.products?.name}</p>
-                              </div>
-                              <p className="text-[10px] text-slate-500 font-mono mt-1">
-                                Code: <span className="font-bold text-slate-700">{stock.products?.code || 'N/A'}</span> | Avail: <span className="font-bold text-indigo-600">{stock.quantity}</span> {stock.products?.unit_type}
-                              </p>
-                           </div>
-                           <button type="button" onClick={() => handleAddToBag(stock)} className="w-8 h-8 rounded-lg bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center shrink-0 hover:bg-indigo-600 hover:text-white transition-colors shadow-sm">
-                             <Icons.Plus />
-                           </button>
-                         </div>
-                       ))
-                     )}
-                   </div>
-                </div>
-
-                <div className="w-full md:w-1/2 flex flex-col bg-white min-h-[400px]">
-                   <div className="p-4 border-b border-indigo-100 bg-indigo-50 shrink-0 flex justify-between items-center">
-                     <h4 className="font-bold text-indigo-900 text-xs uppercase flex items-center">
-                       <Icons.Manifest /> <span className="ml-2">Issue Bag</span>
-                     </h4>
-                     <div className="flex items-center space-x-2">
-                        <span className="bg-indigo-600 text-white text-[10px] font-bold px-2 py-1 rounded-full">{transferItems.length} Items</span>
-                     </div>
-                   </div>
-
-                   <div className="flex-1 overflow-y-auto p-3 space-y-3 max-h-[400px] md:max-h-none custom-scrollbar relative">
-                     {transferItems.length === 0 ? (
-                       <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 text-center p-4">
-                         <span className="text-4xl mb-3 opacity-50">📦</span>
-                         <p className="text-sm font-bold text-slate-500">Bag is empty</p>
-                       </div>
-                     ) : (
-                       transferItems.map(item => (
-                         <div key={item.product_id} className="bg-slate-50 p-3 rounded-xl border border-indigo-100 shadow-sm relative">
-                           <div className="flex justify-between items-start mb-2 pr-6">
-                             <p className="font-bold text-slate-900 text-xs leading-tight">{item.products.name}</p>
-                             <button type="button" onClick={() => handleRemoveFromBag(item.product_id)} className="text-rose-400 hover:text-rose-600 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2 right-2">
-                               <Icons.Trash />
-                             </button>
-                           </div>
-                           <div className="flex items-center justify-between mt-2 pt-2 border-t border-slate-200">
-                             <div className="text-[9px] font-bold text-slate-500">
-                               MAX: <span className="text-slate-800">{item.max_qty}</span>
-                             </div>
-                             <div className="flex items-center space-x-2">
-                               <span className="text-[10px] font-bold text-slate-700 uppercase">Qty:</span>
-                               <input 
-                                 type="number" min="1" max={item.max_qty}
-                                 value={item.transfer_qty} 
-                                 onChange={(e) => handleUpdateTransferQty(item.product_id, e.target.value)}
-                                 onWheel={preventScroll}
-                                 className="w-20 text-right px-2 py-1 bg-white border border-slate-300 rounded-md text-xs font-bold text-emerald-700 outline-none focus:border-emerald-500"
-                                 placeholder="0"
-                               />
-                             </div>
-                           </div>
-                         </div>
-                       ))
-                     )}
-                   </div>
-                   <div className="p-4 border-t border-slate-200 bg-slate-50 shrink-0 mt-auto">
-                      <button type="submit" form="transfer-form" disabled={isSubmitting || transferItems.length === 0} className="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-3 rounded-xl text-sm transition-all shadow-md flex justify-center disabled:opacity-50">
-                        {isSubmitting ? <><Icons.Spinner /> Processing...</> : 'Confirm Direct Transfer'}
-                      </button>
-                   </div>
-                </div>
-             </div>
-          </div>
-        </div>
-
-        {/* BOTTOM SECTION: List */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col shrink-0 mt-4">
-           <div className="p-4 border-b border-slate-100 flex flex-col lg:flex-row justify-between items-center bg-slate-50/50 gap-4">
-              <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wide">Recent Transfers / Issues</h3>
-              <div className="flex flex-col sm:flex-row items-center space-y-3 sm:space-y-0 sm:space-x-3 w-full lg:w-auto">
-                 
-                 {/* Date Filter */}
-                 <div className="w-full sm:w-auto">
-                   <input 
-                     type="date" 
-                     value={historyDateFilter} 
-                     onChange={(e) => setHistoryDateFilter(e.target.value)}
-                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500" 
-                     title="Filter by Transfer Date"
-                   />
-                 </div>
-
-                 <div className="relative w-full sm:w-64">
-                   <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><Icons.Search /></div>
-                   <input type="text" placeholder="Search TXN, Product, Source..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full pl-10 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500" />
-                 </div>
-              </div>
-           </div>
-
-           <div className="overflow-x-auto w-full custom-scrollbar">
-             <table className="w-full text-left border-collapse table-auto min-w-[900px]">
-                <thead className="bg-slate-50 border-b border-slate-200">
-                  <tr>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase w-32">Date & TXN</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase">Source</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase">Destination</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase text-right">Items / Qty</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase text-center w-28">Status</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase text-right w-40">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {isLoading ? (
-                    <tr><td colSpan={6} className="p-10 text-center"><Icons.Spinner /></td></tr>
-                  ) : paginatedTransfers.length === 0 ? (
-                    <tr><td colSpan={6} className="p-10 text-center text-sm text-slate-500 font-medium">No recent transfers found.</td></tr>
-                  ) : (
-                    paginatedTransfers.map((t) => {
-                      const isDisabled = t.status === 'Cancelled' || t.status === 'Rejected';
-                      const txnId = `TXN-${t.id.split('-')[0].toUpperCase()}`;
-                      const totalQty = t.stock_transfer_items?.reduce((sum: number, i: any) => sum + i.quantity, 0) || 0;
-
-                      return (
-                        <tr key={t.id} className={`hover:bg-slate-50 group transition-colors ${isDisabled ? 'grayscale opacity-70' : ''}`}>
-                          <td className="px-4 py-3 align-top">
-                            <p className="font-bold text-slate-900 text-sm">{formatDisplayDate(t.transfer_date || t.created_at)}</p>
-                            <p className="text-[10px] text-indigo-600 font-mono mt-0.5 font-bold">{txnId}</p>
-                            {t.reference_no && <p className="text-[9px] text-slate-400 mt-0.5">PO: {t.reference_no}</p>}
-                          </td>
-
-                          <td className="px-4 py-3 align-top">
-                             <p className="font-bold text-slate-900 text-sm">{t.from_warehouse?.name || 'Unknown'}</p>
-                             <p className="text-[10px] text-slate-500 mt-0.5">Code: {t.from_warehouse?.code || 'N/A'}</p>
-                          </td>
-
-                          <td className="px-4 py-3 align-top">
-                             {t.destination_type === 'WH' && (
-                               <><span className="text-[8px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded border border-indigo-100 mb-1 inline-block uppercase">WAREHOUSE</span>
-                               <p className="font-bold text-slate-900 text-sm">{t.to_warehouse?.name}</p></>
-                             )}
-                             {t.destination_type === 'PARTNER' && (
-                               <><span className="text-[8px] font-bold bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-100 mb-1 inline-block uppercase">PARTNER/NGO</span>
-                               <p className="font-bold text-slate-900 text-sm">{t.to_partner?.name}</p></>
-                             )}
-                             {t.destination_type === 'CONTINGENCY' && (
-                               <><span className="text-[8px] font-bold bg-rose-50 text-rose-700 px-1.5 py-0.5 rounded border border-rose-100 mb-1 inline-block uppercase">CONTINGENCY</span>
-                               <p className="font-bold text-slate-900 text-sm">Contingency Stock</p></>
-                             )}
-                          </td>
-
-                          <td className="px-4 py-3 text-right align-top">
-                             <div className="flex flex-col items-end justify-start">
-                               <div className="flex items-baseline space-x-1">
-                                 <span className="font-black text-rose-600 text-lg">{totalQty}</span>
-                                 <span className="text-[10px] text-slate-500 uppercase">Units</span>
-                               </div>
-                               <span className="text-[8px] font-bold bg-rose-50 text-rose-700 px-1.5 py-0.5 rounded border border-rose-100 mt-1 inline-block uppercase">STORE/OUT</span>
-                             </div>
-                          </td>
-
-                          <td className="px-4 py-3 align-top text-center">
-                             <span className={`text-[10px] font-bold px-2 py-1 rounded-full border inline-block mt-1 ${t.status === 'Completed' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-500 border-slate-200'}`}>
-                               {t.status}
-                             </span>
-                          </td>
-
-                          <td className="px-4 py-3 align-top text-right">
-                             <div className="flex justify-end items-center">
-                               <button onClick={() => { setSelectedTransferDetails(t); setDetailsModalOpen(true); }} className="px-2 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-bold border border-indigo-100 transition-colors mr-2 whitespace-nowrap">
-                                 View Details
-                               </button>
-                               <button onClick={() => openEditModal(t)} disabled={isDisabled} className={`p-1.5 rounded-lg transition-colors border mr-1 ${isDisabled ? 'text-slate-300 border-transparent cursor-not-allowed' : 'text-indigo-400 hover:text-indigo-600 hover:bg-indigo-50 border-transparent hover:border-indigo-100'}`} title={isDisabled ? 'Cancelled' : 'Edit Quantities'}>
-                                 <Icons.Edit />
-                               </button>
-                               <button onClick={() => openCancelModal(t)} disabled={isDisabled} className={`p-1.5 rounded-lg transition-colors border ${isDisabled ? 'text-slate-300 border-transparent cursor-not-allowed' : 'text-rose-400 hover:text-rose-600 hover:bg-rose-50 border-transparent hover:border-rose-100'}`} title={isDisabled ? 'Cancelled' : 'Delete & Revert Stock'}>
-                                 <Icons.Trash />
-                               </button>
-                             </div>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-             </table>
-           </div>
-
-           {/* --- PAGINATION CONTROLS --- */}
-           {totalPages > 1 && (
-             <div className="p-4 border-t border-slate-100 bg-slate-50 flex items-center justify-between">
-                <p className="text-xs text-slate-500 font-medium">
-                  Showing <span className="font-bold text-slate-900">{(currentPage - 1) * itemsPerPage + 1}</span> to <span className="font-bold text-slate-900">{Math.min(currentPage * itemsPerPage, filteredTransfers.length)}</span> of <span className="font-bold text-slate-900">{filteredTransfers.length}</span> entries
-                </p>
-                
-                <div className="flex items-center space-x-1">
-                  <button 
-                    onClick={handlePrevPage} 
-                    disabled={currentPage === 1}
-                    className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-600 disabled:opacity-50 hover:bg-slate-100 transition-colors"
-                  >
-                    Prev
-                  </button>
-                  
-                  {displayedPages.map(page => (
-                    <button 
-                      key={page} 
-                      onClick={() => setCurrentPage(page)}
-                      className={`w-8 h-8 rounded-lg text-xs font-bold transition-colors ${currentPage === page ? 'bg-indigo-600 text-white shadow-sm' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'}`}
+                  <div>
+                    <label className="block text-[11px] font-extrabold text-indigo-700 uppercase mb-1.5">
+                      Source Warehouse *
+                    </label>
+                    <select
+                      value={sourceWh}
+                      onChange={(e) => handleSelectSourceWh(e.target.value)}
+                      required
+                      className="w-full px-3.5 py-2.5 bg-indigo-50/50 border-2 border-indigo-300 rounded-xl text-sm text-slate-900 font-extrabold outline-none focus:border-indigo-600 transition-colors"
                     >
-                      {page}
-                    </button>
-                  ))}
+                      {warehouses.length > 1 && <option value="">-- Select Origin --</option>}
+                      {warehouses.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.code ? `[${w.code}] ` : ''}
+                          {w.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-                  {currentChunkEndPage < totalPages && (
-                    <button onClick={handleLoadMoreChunk} className="px-3 py-1.5 bg-indigo-50 text-indigo-600 text-xs font-bold rounded-lg hover:bg-indigo-100 transition-colors ml-1">
-                      See More...
-                    </button>
-                  )}
+                  <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3.5">
+                    <div>
+                      <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                        Destination Type
+                      </label>
+                      <select
+                        value={destType}
+                        onChange={(e) => {
+                          setDestType(e.target.value as 'WH' | 'PARTNER' | 'CONTINGENCY');
+                          setDestId('');
+                        }}
+                        className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
+                      >
+                        <option value="WH">Another Warehouse (Direct Store)</option>
+                        <option value="PARTNER">Issued to Other Partner / Inst.</option>
+                        <option value="CONTINGENCY">Issued to Contingency Stock</option>
+                      </select>
+                    </div>
 
-                  <button 
-                    onClick={handleNextPage} 
-                    disabled={currentPage === totalPages}
-                    className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-600 disabled:opacity-50 hover:bg-slate-100 transition-colors ml-1"
-                  >
-                    Next
-                  </button>
+                    {destType !== 'CONTINGENCY' && (
+                      <div className="animate-in fade-in">
+                        <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                          Select Target *
+                        </label>
+                        <select
+                          value={destId}
+                          onChange={(e) => setDestId(e.target.value)}
+                          required
+                          className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
+                        >
+                          <option value="">-- Choose Target --</option>
+                          {destType === 'WH'
+                            ? allWarehouses
+                                .filter((w) => w.id !== sourceWh)
+                                .map((w) => (
+                                  <option key={w.id} value={w.id}>
+                                    {w.code ? `[${w.code}] ` : ''}
+                                    {w.name}
+                                  </option>
+                                ))
+                            : partners.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name} {p.type ? `(${p.type})` : ''}
+                                </option>
+                              ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                      Remarks / Details
+                    </label>
+                    <input
+                      type="text"
+                      value={remarks}
+                      onChange={(e) => setRemarks(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
+                      placeholder="e.g. Sent via Truck DHA-11"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                      PO / Ref No (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={referenceNo}
+                      onChange={(e) => setReferenceNo(e.target.value)}
+                      placeholder="Leave blank if N/A"
+                      className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 transition-colors"
+                    />
+                  </div>
+                </form>
+              </div>
+
+              {/* Right 2-Column Stock & Issue Bag Builder */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm xl:col-span-2 flex flex-col min-h-[520px] overflow-hidden">
+                <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
+                  {/* Available in Source */}
+                  <div className="w-full md:w-1/2 flex flex-col border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 min-h-[360px]">
+                    <div className="p-4 border-b border-slate-200 bg-white shrink-0 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <h4 className="font-black text-slate-800 text-xs uppercase tracking-wide">
+                            Available in Source
+                          </h4>
+                          <p className="text-[10px] text-slate-500 font-semibold mt-0.5">
+                            {sourceWh
+                              ? `${filteredAvailableStock.length} of ${availableStock.length} item(s) shown`
+                              : 'Select a source warehouse first.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="relative">
+                        <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                          <Icons.Search />
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Search by name, code, or type..."
+                          value={productSearch}
+                          onChange={(e) => setProductSearch(e.target.value)}
+                          disabled={!sourceWh}
+                          className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        />
+                        {productSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setProductSearch('')}
+                            className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-600"
+                            title="Clear search"
+                          >
+                            <Icons.Close />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[460px] custom-scrollbar">
+                      {isLoading ? (
+                        <div className="text-center p-8">
+                          <Icons.Spinner />
+                        </div>
+                      ) : !sourceWh ? (
+                        <div className="text-center p-8 text-slate-400 text-xs font-bold border-2 border-dashed border-slate-200 rounded-xl m-2">
+                          Select Source Warehouse
+                        </div>
+                      ) : availableStock.length === 0 ? (
+                        <div className="text-center p-8 text-slate-400 text-xs font-bold">
+                          No stock available in this warehouse.
+                        </div>
+                      ) : filteredAvailableStock.length === 0 ? (
+                        <div className="text-center p-8 text-slate-400 text-xs font-bold">
+                          No products match &ldquo;{productSearch}&rdquo;.
+                        </div>
+                      ) : (
+                        filteredAvailableStock.map((stock) => {
+                          const alreadyAdded = transferItems.some(
+                            (b) => b.product_id === stock.product_id
+                          );
+                          const isLpg = String(stock.products?.product_type || '')
+                            .toUpperCase()
+                            .includes('LPG');
+                          return (
+                            <div
+                              key={stock.id}
+                              className={`flex items-center justify-between p-3 border rounded-xl bg-white shadow-2xs transition-colors ${
+                                alreadyAdded
+                                  ? 'border-indigo-300 bg-indigo-50/30'
+                                  : 'border-slate-200 hover:border-indigo-400'
+                              }`}
+                            >
+                              <div className="truncate pr-2">
+                                <div className="flex items-center space-x-2">
+                                  <span
+                                    className={`text-[8.5px] font-black px-1.5 py-0.5 rounded uppercase shrink-0 ${
+                                      isLpg
+                                        ? 'bg-orange-100 text-orange-700'
+                                        : 'bg-emerald-100 text-emerald-700'
+                                    }`}
+                                  >
+                                    {stock.products?.product_type}
+                                  </span>
+                                  <p className="font-extrabold text-slate-900 text-xs truncate">
+                                    {stock.products?.name}
+                                  </p>
+                                </div>
+                                <p className="text-[10px] text-slate-500 font-mono mt-1">
+                                  Code:{' '}
+                                  <span className="font-bold text-slate-700">
+                                    {stock.products?.code || '-'}
+                                  </span>{' '}
+                                  | Avail:{' '}
+                                  <span className="font-black text-indigo-700">
+                                    {stock.quantity.toLocaleString()}
+                                  </span>{' '}
+                                  {stock.products?.unit_type}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={alreadyAdded}
+                                onClick={() => handleAddToBag(stock)}
+                                className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors shadow-2xs ${
+                                  alreadyAdded
+                                    ? 'bg-indigo-600 text-white border-indigo-600 cursor-default'
+                                    : 'bg-indigo-50 border-indigo-200 text-indigo-600 hover:bg-indigo-600 hover:text-white'
+                                }`}
+                                title={alreadyAdded ? 'Already in bag' : 'Add to Issue Bag'}
+                              >
+                                {alreadyAdded ? (
+                                  <span className="text-xs font-black">✓</span>
+                                ) : (
+                                  <Icons.Plus />
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Issue Bag */}
+                  <div className="w-full md:w-1/2 flex flex-col bg-white min-h-[400px]">
+                    <div className="p-4 border-b border-indigo-200 bg-indigo-50 shrink-0 flex justify-between items-center">
+                      <h4 className="font-black text-indigo-950 text-xs uppercase flex items-center">
+                        <Icons.Manifest /> <span className="ml-2">Issue Bag</span>
+                      </h4>
+                      <div className="flex items-center gap-2">
+                        {bagTotalQty > 0 && (
+                          <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-white text-indigo-800 border border-indigo-200">
+                            Total: {bagTotalQty.toLocaleString()}
+                          </span>
+                        )}
+                        <span className="bg-indigo-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full">
+                          {transferItems.length} Items
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto p-3 space-y-2.5 max-h-[400px] md:max-h-[430px] custom-scrollbar relative">
+                      {transferItems.length === 0 ? (
+                        <div className="h-full min-h-[240px] flex flex-col items-center justify-center text-slate-400 text-center p-4">
+                          <span className="text-4xl mb-3 opacity-50">📦</span>
+                          <p className="text-xs font-extrabold text-slate-600">Issue Bag is empty</p>
+                          <p className="text-[11px] mt-1">
+                            Click + on source products to prepare transfer
+                          </p>
+                        </div>
+                      ) : (
+                        transferItems.map((item) => (
+                          <div
+                            key={item.product_id}
+                            className="bg-slate-50 p-3 rounded-xl border border-indigo-200/80 shadow-2xs relative"
+                          >
+                            <div className="flex justify-between items-start mb-2 pr-8">
+                              <div>
+                                <p className="font-extrabold text-slate-900 text-xs leading-tight">
+                                  {item.products.name}
+                                </p>
+                                <p className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                  {item.products.code || '-'}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveFromBag(item.product_id)}
+                                className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5"
+                                title="Remove"
+                              >
+                                <Icons.Trash />
+                              </button>
+                            </div>
+                            <div className="flex items-center justify-between mt-2 pt-2 border-t border-slate-200">
+                              <div className="text-[10px] font-extrabold text-slate-500">
+                                MAX:{' '}
+                                <span className="text-slate-900">
+                                  {item.max_qty.toLocaleString()}
+                                </span>
+                              </div>
+                              <div className="flex items-center space-x-2">
+                                <span className="text-[10px] font-extrabold text-indigo-700 uppercase">
+                                  Qty:
+                                </span>
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={1}
+                                  max={item.max_qty}
+                                  value={item.transfer_qty}
+                                  onChange={(e) =>
+                                    handleUpdateTransferQty(item.product_id, e.target.value)
+                                  }
+                                  onWheel={(e) => e.currentTarget.blur()}
+                                  onKeyDown={preventArrowStep}
+                                  className={`w-24 text-right px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-black text-emerald-700 outline-none focus:border-emerald-600 ${NO_SPINNER_CLS}`}
+                                  placeholder="0"
+                                />
+                                <span className="text-[10px] font-bold text-slate-500 uppercase w-9">
+                                  {item.products.unit_type}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="p-4 border-t border-slate-200 bg-slate-50 shrink-0 mt-auto">
+                      <button
+                        type="submit"
+                        form="transfer-form"
+                        disabled={isSubmitting || transferItems.length === 0 || !sourceWh}
+                        className="w-full bg-slate-900 hover:bg-black text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex justify-center disabled:opacity-45"
+                      >
+                        Review &amp; Confirm Direct Transfer ({transferItems.length} Item
+                        {transferItems.length === 1 ? '' : 's'})
+                      </button>
+                    </div>
+                  </div>
                 </div>
-             </div>
-           )}
-        </div>
+              </div>
+            </div>
+
+            {/* BOTTOM SECTION: Recent Transfers History */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col shrink-0">
+              <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row justify-between items-start lg:items-center bg-slate-50/70 gap-3">
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide">
+                    Recent Transfers / Issues ({filteredTransfers.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-semibold">
+                    Edits and cancellations adjust both Source &amp; Destination stock atomically
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
+                  <input
+                    type="date"
+                    value={historyDateFilter}
+                    onChange={(e) => setHistoryDateFilter(e.target.value)}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                    title="Filter by Transfer Date"
+                  />
+
+                  <select
+                    value={historyWhFilter}
+                    onChange={(e) => setHistoryWhFilter(e.target.value)}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                  >
+                    <option value="ALL">All Assigned Warehouses</option>
+                    {warehouses.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="relative sm:w-56">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                      <Icons.Search />
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Search TXN, Product, WH..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="w-full pl-10 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  <div className="flex gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleExportExcel}
+                      disabled={filteredTransfers.length === 0 || exportingExcel}
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40"
+                    >
+                      <Icons.Download />{' '}
+                      <span className="ml-1">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportPDF}
+                      disabled={filteredTransfers.length === 0}
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40"
+                    >
+                      <Icons.Download /> <span className="ml-1">PDF</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto w-full custom-scrollbar">
+                <table className="w-full text-left border-collapse table-auto min-w-[920px]">
+                  <thead className="bg-slate-100 border-b border-slate-200">
+                    <tr>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase w-36">
+                        Date &amp; TXN
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase">
+                        Source
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase">
+                        Destination
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right">
+                        Items / Qty
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-center w-28">
+                        Status
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right w-44">
+                        Actions
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {isLoading ? (
+                      <tr>
+                        <td colSpan={6} className="p-10 text-center">
+                          <Icons.Spinner />
+                        </td>
+                      </tr>
+                    ) : paginatedTransfers.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={6}
+                          className="p-10 text-center text-sm text-slate-500 font-semibold"
+                        >
+                          No recent transfers found matching your filters.
+                        </td>
+                      </tr>
+                    ) : (
+                      paginatedTransfers.map((t) => {
+                        const isCancelled = t.status === 'Cancelled' || t.status === 'Rejected';
+                        const disableMutate = isCancelled || t.can_manage === false;
+                        const txnId = `TXN-${t.id.split('-')[0].toUpperCase()}`;
+                        const totalQty =
+                          t.stock_transfer_items?.reduce(
+                            (sum, i) => sum + (Number(i.quantity) || 0),
+                            0
+                          ) || 0;
+                        const itemCount = t.stock_transfer_items?.length || 0;
+
+                        return (
+                          <tr
+                            key={t.id}
+                            className={`hover:bg-slate-50 group transition-colors ${
+                              isCancelled ? 'grayscale opacity-65' : ''
+                            }`}
+                          >
+                            <td className="px-4 py-3 align-top">
+                              <p className="font-extrabold text-slate-900 text-sm">
+                                {formatGmt6DisplayDate(t.transfer_date || t.created_at)}
+                              </p>
+                              <p className="text-[10px] text-slate-400 font-semibold">
+                                {formatGmt6DisplayTime(t.created_at)}
+                              </p>
+                              <p className="text-[10px] text-indigo-600 font-mono mt-0.5 font-bold">
+                                {txnId}
+                              </p>
+                              {t.reference_no && (
+                                <p className="text-[9.5px] text-slate-500 mt-0.5 font-semibold">
+                                  PO: {t.reference_no}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="px-4 py-3 align-top">
+                              <p className="font-bold text-slate-900 text-sm">
+                                {t.from_warehouse?.name || 'Unknown'}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                Code: {t.from_warehouse?.code || 'N/A'}
+                              </p>
+                            </td>
+
+                            <td className="px-4 py-3 align-top">
+                              {t.destination_type === 'WH' && (
+                                <>
+                                  <span className="text-[8.5px] font-black bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded border border-indigo-200 mb-1 inline-block uppercase">
+                                    WAREHOUSE
+                                  </span>
+                                  <p className="font-bold text-slate-900 text-sm">
+                                    {t.to_warehouse?.name || 'Unknown'}
+                                  </p>
+                                </>
+                              )}
+                              {t.destination_type === 'PARTNER' && (
+                                <>
+                                  <span className="text-[8.5px] font-black bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-200 mb-1 inline-block uppercase">
+                                    PARTNER / NGO
+                                  </span>
+                                  <p className="font-bold text-slate-900 text-sm">
+                                    {t.to_partner?.name || 'Unknown'}
+                                  </p>
+                                </>
+                              )}
+                              {t.destination_type === 'CONTINGENCY' && (
+                                <>
+                                  <span className="text-[8.5px] font-black bg-rose-50 text-rose-700 px-1.5 py-0.5 rounded border border-rose-200 mb-1 inline-block uppercase">
+                                    CONTINGENCY
+                                  </span>
+                                  <p className="font-bold text-slate-900 text-sm">
+                                    Contingency Stock
+                                  </p>
+                                </>
+                              )}
+                            </td>
+
+                            <td className="px-4 py-3 text-right align-top">
+                              <div className="flex flex-col items-end justify-start">
+                                <div className="flex items-baseline space-x-1">
+                                  <span className="font-black text-rose-600 text-lg tabular-nums">
+                                    {totalQty.toLocaleString()}
+                                  </span>
+                                  <span className="text-[10px] text-slate-500 uppercase font-bold">
+                                    Units
+                                  </span>
+                                </div>
+                                <span className="text-[9px] font-extrabold bg-rose-50 text-rose-700 px-1.5 py-0.5 rounded border border-rose-200 mt-1 inline-block uppercase">
+                                  {itemCount} Item{itemCount === 1 ? '' : 's'} • OUT
+                                </span>
+                              </div>
+                            </td>
+
+                            <td className="px-4 py-3 align-top text-center">
+                              <span
+                                className={`text-[10px] font-black px-2.5 py-1 rounded-full border inline-block mt-1 ${
+                                  t.status === 'Completed'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-slate-100 text-slate-500 border-slate-200'
+                                }`}
+                              >
+                                {t.status}
+                              </span>
+                            </td>
+
+                            <td className="px-4 py-3 align-top text-right">
+                              <div className="flex justify-end items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTransferDetails(t);
+                                    setDetailsModalOpen(true);
+                                  }}
+                                  className="px-2.5 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-extrabold border border-indigo-200 transition-colors whitespace-nowrap"
+                                >
+                                  Details
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(t)}
+                                  disabled={disableMutate}
+                                  className={`p-1.5 rounded-lg transition-colors border ${
+                                    disableMutate
+                                      ? 'text-slate-300 border-transparent cursor-not-allowed'
+                                      : 'text-indigo-600 hover:bg-indigo-50 border-transparent hover:border-indigo-200'
+                                  }`}
+                                  title={
+                                    isCancelled
+                                      ? 'Cancelled'
+                                      : t.can_manage === false
+                                      ? 'Only source warehouse staff can edit'
+                                      : 'Edit Quantities & Date'
+                                  }
+                                >
+                                  <Icons.Edit />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openCancelModal(t)}
+                                  disabled={disableMutate}
+                                  className={`p-1.5 rounded-lg transition-colors border ${
+                                    disableMutate
+                                      ? 'text-slate-300 border-transparent cursor-not-allowed'
+                                      : 'text-rose-500 hover:bg-rose-50 border-transparent hover:border-rose-200'
+                                  }`}
+                                  title={
+                                    isCancelled
+                                      ? 'Cancelled'
+                                      : t.can_manage === false
+                                      ? 'Only source warehouse staff can cancel'
+                                      : 'Cancel & Revert Stock'
+                                  }
+                                >
+                                  <Icons.Trash />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {totalPages > 1 && (
+                <div className="p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-slate-500 font-semibold">
+                    Showing{' '}
+                    <span className="font-black text-slate-900">
+                      {(currentPage - 1) * itemsPerPage + 1}
+                    </span>{' '}
+                    to{' '}
+                    <span className="font-black text-slate-900">
+                      {Math.min(currentPage * itemsPerPage, filteredTransfers.length)}
+                    </span>{' '}
+                    of <span className="font-black text-slate-900">{filteredTransfers.length}</span>{' '}
+                    entries
+                  </p>
+
+                  <div className="flex items-center space-x-1">
+                    <button
+                      type="button"
+                      onClick={handlePrevPage}
+                      disabled={currentPage === 1}
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100"
+                    >
+                      Prev
+                    </button>
+                    {displayedPages.map((page) => (
+                      <button
+                        key={page}
+                        type="button"
+                        onClick={() => setCurrentPage(page)}
+                        className={`w-8 h-8 rounded-lg text-xs font-black transition-colors ${
+                          currentPage === page
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {page}
+                      </button>
+                    ))}
+                    {currentChunkEndPage < totalPages && (
+                      <button
+                        type="button"
+                        onClick={handleLoadMoreChunk}
+                        className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-lg hover:bg-indigo-100 ml-1"
+                      >
+                        See More...
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleNextPage}
+                      disabled={currentPage === totalPages}
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 ml-1"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
-      {detailsModalOpen && selectedTransferDetails && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 mt-16 md:mt-0">
-          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95">
-            <div className="p-5 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
+      {/* --- CONFIRM DIRECT TRANSFER MODAL --- */}
+      {confirmTransferOpen && (
+        <div
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4"
+          onClick={() => !isSubmitting && setConfirmTransferOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-indigo-200 flex flex-col max-h-[88vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 bg-indigo-50 border-b border-indigo-200 flex justify-between items-center shrink-0">
               <div>
-                <h3 className="font-bold text-slate-900">Transfer Details</h3>
-                <p className="text-[10px] text-indigo-600 font-mono font-bold mt-1">TXN-{selectedTransferDetails.id.split('-')[0].toUpperCase()}</p>
+                <h3 className="font-black text-indigo-950 text-base">
+                  Confirm Direct Stock Transfer
+                </h3>
+                <p className="text-xs font-bold text-indigo-700 mt-0.5">
+                  Date: {formatGmt6DisplayDate(transferDate)} • {destType}
+                </p>
               </div>
-              <button onClick={() => setDetailsModalOpen(false)} className="text-slate-400 hover:text-slate-700 bg-white p-1.5 rounded-lg border border-slate-200"><Icons.Close /></button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setConfirmTransferOpen(false)}
+                className="p-1.5 bg-white border border-indigo-200 rounded-lg text-indigo-700"
+              >
+                <Icons.Close />
+              </button>
             </div>
 
-            <div className="p-6 space-y-4 max-h-[70vh] overflow-y-auto custom-scrollbar">
+            <div className="p-5 overflow-y-auto space-y-3 text-xs">
+              <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 font-bold">From (Source):</span>
+                  <span className="font-black text-slate-900 text-right">
+                    {selectedSourceObj?.name || 'Source WH'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 font-bold">To ({destType}):</span>
+                  <span className="font-black text-indigo-700 text-right">{selectedDestLabel}</span>
+                </div>
+                {referenceNo && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500 font-bold">PO / Ref No:</span>
+                    <span className="font-bold text-slate-800">{referenceNo}</span>
+                  </div>
+                )}
+              </div>
 
-               <div className="grid grid-cols-2 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-100">
-                 <div>
-                   <p className="text-[9px] font-bold text-slate-500 uppercase">Transfer Date</p>
-                   <p className="text-sm font-bold text-slate-800">{formatDisplayDate(selectedTransferDetails.transfer_date || selectedTransferDetails.created_at)}</p>
-                 </div>
-                 <div>
-                   <p className="text-[9px] font-bold text-slate-500 uppercase">Status</p>
-                   <p className="text-xs font-bold text-emerald-600">{selectedTransferDetails.status}</p>
-                 </div>
-                 <div className="col-span-2 pt-2 border-t border-slate-200">
-                   <p className="text-[9px] font-bold text-slate-500 uppercase">Source Warehouse</p>
-                   <p className="text-sm font-bold text-slate-800">{selectedTransferDetails.from_warehouse?.name}</p>
-                 </div>
-                 <div className="col-span-2 pt-2 border-t border-slate-200">
-                   <p className="text-[9px] font-bold text-slate-500 uppercase">Target Destination ({selectedTransferDetails.destination_type})</p>
-                   <p className="text-sm font-bold text-slate-800">
-                     {selectedTransferDetails.destination_type === 'WH' && selectedTransferDetails.to_warehouse?.name}
-                     {selectedTransferDetails.destination_type === 'PARTNER' && selectedTransferDetails.to_partner?.name}
-                     {selectedTransferDetails.destination_type === 'CONTINGENCY' && "Contingency Stock"}
-                   </p>
-                 </div>
-               </div>
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 flex justify-between text-[10px] font-black uppercase text-slate-600">
+                  <span>Items to Transfer ({transferItems.length})</span>
+                  <span>Total: {bagTotalQty.toLocaleString()} Units</span>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-52 overflow-y-auto">
+                  {transferItems.map((item) => (
+                    <div
+                      key={item.product_id}
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-900 truncate">{item.products.name}</p>
+                        <p className="text-[10px] font-mono text-slate-500">
+                          {item.products.code || '-'}
+                        </p>
+                      </div>
+                      <span className="font-black text-indigo-700 shrink-0 tabular-nums">
+                        {Number(item.transfer_qty).toLocaleString()} {item.products.unit_type}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
 
-               <div>
-                 <p className="text-[10px] font-bold text-slate-500 uppercase mb-2">Items Included</p>
-                 <div className="space-y-2">
-                   {selectedTransferDetails.stock_transfer_items?.map((item: any, idx: number) => (
-                     <div key={idx} className="flex justify-between items-center bg-white border border-slate-200 p-3 rounded-lg shadow-sm">
-                       <div>
-                         <p className="text-sm font-bold text-slate-900">{item.products?.name}</p>
-                         <p className="text-[9px] text-slate-500 font-mono mt-0.5">Code: {item.products?.code}</p>
-                       </div>
-                       <div className="text-right">
-                         <span className="font-black text-rose-600 text-base">{item.quantity}</span>
-                         <span className="text-[9px] font-bold text-slate-500 uppercase ml-1">{item.products?.unit_type}</span>
-                       </div>
-                     </div>
-                   ))}
-                 </div>
-               </div>
-
-               {selectedTransferDetails.remarks && (
-                 <div>
-                   <p className="text-[10px] font-bold text-slate-500 uppercase mb-1">Remarks</p>
-                   <p className="text-xs text-slate-600 bg-slate-50 p-2 rounded-lg border border-slate-100">{selectedTransferDetails.remarks}</p>
-                 </div>
-               )}
+            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={handleConfirmDirectTransfer}
+                className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50"
+              >
+                {isSubmitting ? (
+                  <>
+                    <Icons.Spinner /> <span className="ml-2">Transferring Atomically...</span>
+                  </>
+                ) : (
+                  '✓ Yes, Execute Direct Transfer'
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setConfirmTransferOpen(false)}
+                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs"
+              >
+                Back to Edit
+              </button>
             </div>
           </div>
         </div>
       )}
 
-      {editModalOpen && transferToEdit && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 mt-16 md:mt-0">
-          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95">
-            <div className="p-5 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
-              <div>
-                <h3 className="font-bold text-slate-900">Edit Transfer Details</h3>
-                <p className="text-[10px] text-indigo-600 font-mono font-bold mt-1">TXN-{transferToEdit.id.split('-')[0].toUpperCase()}</p>
+      {/* --- BIG GREEN TICK SUCCESS POPUP --- */}
+      {successPopup && (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-900/75 backdrop-blur-sm p-4"
+          onClick={() => setSuccessPopup(null)}
+        >
+          <div
+            className="bg-white w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden border border-emerald-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="pt-7 pb-5 px-6 bg-gradient-to-b from-emerald-50 to-white flex flex-col items-center text-center">
+              <div className="w-20 h-20 rounded-full bg-emerald-100 flex items-center justify-center ring-8 ring-emerald-50 mb-4">
+                <div className="w-14 h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center text-3xl font-black shadow-lg">
+                  ✓
+                </div>
               </div>
-              <button onClick={() => setEditModalOpen(false)} className="text-slate-400 hover:text-slate-700 bg-white p-1.5 rounded-lg border border-slate-200"><Icons.Close /></button>
+              <h3 className="text-xl font-black text-slate-900">Transfer Completed!</h3>
+              <p className="text-[11px] font-mono font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-3 py-0.5 rounded-full mt-2">
+                {successPopup.txnCode}
+              </p>
+              <p className="text-xs font-semibold text-slate-600 mt-2.5 leading-relaxed">
+                Transferred <strong>{successPopup.itemCount}</strong> item(s) totaling{' '}
+                <strong className="text-emerald-700">
+                  {successPopup.totalQty.toLocaleString()} units
+                </strong>{' '}
+                from <strong>{successPopup.sourceName}</strong> →{' '}
+                <strong>{successPopup.destLabel}</strong> ({successPopup.dateStr}).
+              </p>
+            </div>
+            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setSuccessPopup(null)}
+                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- DETAILS MODAL --- */}
+      {detailsModalOpen && selectedTransferDetails && (
+        <div
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          onClick={() => setDetailsModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
+              <div>
+                <h3 className="font-black text-slate-900">Transfer Details</h3>
+                <p className="text-[10px] text-indigo-600 font-mono font-bold mt-0.5">
+                  TXN-{selectedTransferDetails.id.split('-')[0].toUpperCase()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailsModalOpen(false)}
+                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200"
+              >
+                <Icons.Close />
+              </button>
             </div>
 
-            <form onSubmit={handleSaveEdit} className="p-6 space-y-4 max-h-[70vh] overflow-y-auto custom-scrollbar">
-               <div>
-                 <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Transfer Date</label>
-                 <input type="date" value={editDate} onChange={(e) => setEditDate(e.target.value)} required className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 transition-colors" />
-               </div>
-
-               <div>
-                 <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Transferred Items</label>
-                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 max-h-48 overflow-y-auto space-y-2 custom-scrollbar">
-                    {editItems.length === 0 ? (
-                      <div className="text-center text-xs text-slate-400 py-4"><Icons.Spinner /> Loading...</div>
-                    ) : (
-                      editItems.map((item, idx) => (
-                        <div key={idx} className="flex justify-between items-center text-sm border-b border-slate-200 pb-3 mb-3 last:border-0 last:pb-0 last:mb-0">
-                           <div className="pr-2">
-                             <span className="font-bold text-slate-800 block text-sm">{item.products?.name}</span>
-                             <span className="text-[10px] font-bold text-slate-500 uppercase mt-0.5 block">
-                               Max Allowed: <span className="text-emerald-600 font-black">{item.max_capacity}</span> {item.products?.unit_type}
-                               <span className="text-slate-400 font-normal ml-1 normal-case">(Avail: {item.current_stock} + Transferred: {item.original_qty})</span>
-                             </span>
-                           </div>
-                           <div className="flex items-center space-x-2 shrink-0">
-                             <input 
-                               type="number" min="1" max={item.max_capacity}
-                               value={item.quantity || ''}
-                               onChange={(e) => {
-                                 const val = parseInt(e.target.value) || 0;
-                                 setEditItems(editItems.map((i, currIdx) => currIdx === idx ? { ...i, quantity: val } : i));
-                               }}
-                               onWheel={preventScroll}
-                               className="w-16 text-right px-2 py-1.5 bg-white border border-slate-300 rounded-md text-sm font-bold text-indigo-700 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all"
-                             />
-                             <span className="text-[10px] text-slate-500 uppercase font-bold w-8">{item.products?.unit_type}</span>
-                           </div>
-                        </div>
-                      ))
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto custom-scrollbar">
+              <div className="grid grid-cols-2 gap-3.5 bg-slate-50 p-4 rounded-xl border border-slate-200">
+                <div>
+                  <p className="text-[9.5px] font-bold text-slate-400 uppercase">Transfer Date</p>
+                  <p className="text-sm font-extrabold text-slate-900">
+                    {formatGmt6DisplayDate(
+                      selectedTransferDetails.transfer_date || selectedTransferDetails.created_at
                     )}
-                 </div>
-               </div>
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[9.5px] font-bold text-slate-400 uppercase">Status</p>
+                  <p
+                    className={`text-xs font-black ${
+                      selectedTransferDetails.status === 'Completed'
+                        ? 'text-emerald-600'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {selectedTransferDetails.status}
+                  </p>
+                </div>
+                <div className="col-span-2 pt-2 border-t border-slate-200">
+                  <p className="text-[9.5px] font-bold text-slate-400 uppercase">
+                    Source Warehouse
+                  </p>
+                  <p className="text-sm font-extrabold text-slate-900">
+                    {selectedTransferDetails.from_warehouse?.name || 'Unknown'}
+                  </p>
+                </div>
+                <div className="col-span-2 pt-2 border-t border-slate-200">
+                  <p className="text-[9.5px] font-bold text-slate-400 uppercase">
+                    Target Destination ({selectedTransferDetails.destination_type})
+                  </p>
+                  <p className="text-sm font-extrabold text-indigo-800">
+                    {selectedTransferDetails.destination_type === 'WH' &&
+                      (selectedTransferDetails.to_warehouse?.name || 'Unknown')}
+                    {selectedTransferDetails.destination_type === 'PARTNER' &&
+                      (selectedTransferDetails.to_partner?.name || 'Unknown')}
+                    {selectedTransferDetails.destination_type === 'CONTINGENCY' &&
+                      'Contingency Stock'}
+                  </p>
+                </div>
+              </div>
 
-               <div>
-                 <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Remarks / Details</label>
-                 <input type="text" value={editRemarks} onChange={(e) => setEditRemarks(e.target.value)} className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 transition-colors" />
-               </div>
+              <div>
+                <p className="text-[10px] font-extrabold text-slate-500 uppercase mb-2">
+                  Items Included ({selectedTransferDetails.stock_transfer_items?.length || 0})
+                </p>
+                <div className="space-y-2">
+                  {selectedTransferDetails.stock_transfer_items?.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex justify-between items-center bg-white border border-slate-200 p-3 rounded-xl shadow-2xs"
+                    >
+                      <div className="min-w-0 pr-2">
+                        <p className="text-xs font-extrabold text-slate-900 truncate">
+                          {item.products?.name || 'Unknown'}
+                        </p>
+                        <p className="text-[9.5px] text-slate-500 font-mono mt-0.5">
+                          Code: {item.products?.code || '-'}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="font-black text-rose-600 text-base tabular-nums">
+                          {item.quantity.toLocaleString()}
+                        </span>
+                        <span className="text-[9.5px] font-bold text-slate-500 uppercase ml-1">
+                          {item.products?.unit_type || 'pcs'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
 
-               <button type="submit" disabled={isSubmitting} className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl text-sm transition-all shadow-md flex justify-center items-center mt-2 disabled:opacity-50">
-                 {isSubmitting ? <><Icons.Spinner /> Saving...</> : 'Save Changes & Update DB'}
-               </button>
+              {selectedTransferDetails.remarks && (
+                <div>
+                  <p className="text-[10px] font-extrabold text-slate-500 uppercase mb-1">
+                    Remarks
+                  </p>
+                  <p className="text-xs font-semibold text-slate-700 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                    {selectedTransferDetails.remarks}
+                  </p>
+                </div>
+              )}
+
+              <div className="text-[10px] text-slate-500 font-mono border-t border-slate-100 pt-3 space-y-0.5">
+                <p>Logged By: {selectedTransferDetails.created_by_email || 'System'}</p>
+                {selectedTransferDetails.updated_by_email && (
+                  <p>Last Updated By: {selectedTransferDetails.updated_by_email}</p>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- EDIT MODAL --- */}
+      {editModalOpen && transferToEdit && (
+        <div
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          onClick={() => !isSubmitting && setEditModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
+              <div>
+                <h3 className="font-black text-slate-900">Edit Transfer Details</h3>
+                <p className="text-[10px] text-indigo-600 font-mono font-bold mt-0.5">
+                  TXN-{transferToEdit.id.split('-')[0].toUpperCase()}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setEditModalOpen(false)}
+                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200"
+              >
+                <Icons.Close />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleSaveEdit}
+              className="p-5 space-y-4 max-h-[75vh] overflow-y-auto custom-scrollbar"
+            >
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
+                  Transfer Date (GMT+6)
+                </label>
+                <input
+                  type="date"
+                  value={editDate}
+                  onChange={(e) => setEditDate(e.target.value)}
+                  required
+                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
+                  Transferred Items
+                </label>
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 max-h-56 overflow-y-auto space-y-3 custom-scrollbar">
+                  {loadingEditItems ? (
+                    <div className="text-center text-xs text-slate-500 py-5 flex items-center justify-center gap-2">
+                      <Icons.Spinner /> Loading live capacities...
+                    </div>
+                  ) : editItems.length === 0 ? (
+                    <div className="text-center text-xs text-slate-400 py-4">No items found.</div>
+                  ) : (
+                    editItems.map((item, idx) => (
+                      <div
+                        key={item.id}
+                        className="flex justify-between items-center text-sm border-b border-slate-200 pb-3 last:border-0 last:pb-0 gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-extrabold text-slate-900 block text-xs truncate">
+                            {item.products?.name}
+                          </span>
+                          <span className="text-[10px] font-bold text-slate-500 mt-0.5 block">
+                            Source Max:{' '}
+                            <span className="text-emerald-700 font-black">
+                              {item.max_capacity.toLocaleString()}
+                            </span>{' '}
+                            (Avail: {item.current_stock} + Sent: {item.original_qty})
+                          </span>
+                          {item.dest_stock !== null && (
+                            <span className="text-[9.5px] font-semibold text-indigo-700 block">
+                              Destination Live Stock: {item.dest_stock.toLocaleString()}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center space-x-1.5 shrink-0">
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min={1}
+                            max={item.max_capacity}
+                            value={item.quantity}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              const val = raw === '' ? '' : Math.max(0, parseInt(raw, 10) || 0);
+                              setEditItems((prev) =>
+                                prev.map((row, currIdx) =>
+                                  currIdx === idx ? { ...row, quantity: val } : row
+                                )
+                              );
+                            }}
+                            onWheel={(e) => e.currentTarget.blur()}
+                            onKeyDown={preventArrowStep}
+                            className={`w-20 text-right px-2 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-black text-indigo-700 outline-none focus:border-indigo-600 ${NO_SPINNER_CLS}`}
+                          />
+                          <span className="text-[10px] text-slate-500 uppercase font-bold w-8">
+                            {item.products?.unit_type || 'pcs'}
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
+                  Remarks / Details
+                </label>
+                <input
+                  type="text"
+                  value={editRemarks}
+                  onChange={(e) => setEditRemarks(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-bold outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSubmitting || loadingEditItems}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex justify-center items-center disabled:opacity-50"
+              >
+                {isSubmitting ? 'Saving Atomically...' : 'Save Changes & Update Stock'}
+              </button>
             </form>
           </div>
         </div>
       )}
 
+      {/* --- CANCEL & REVERT MODAL --- */}
       {cancelModalOpen && transferToCancel && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 mt-16 md:mt-0">
-          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95">
+        <div
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          onClick={() => !isSubmitting && setCancelModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="p-5 border-b border-rose-100 bg-rose-50 flex justify-between items-center">
-              <h3 className="font-bold text-rose-900">Delete & Revert Stock</h3>
-              <button onClick={() => setCancelModalOpen(false)} className="text-rose-400 hover:text-rose-700 bg-white p-1.5 rounded-lg border border-rose-200"><Icons.Close /></button>
+              <h3 className="font-black text-rose-900">Cancel &amp; Revert Transfer</h3>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setCancelModalOpen(false)}
+                className="text-rose-500 hover:text-rose-700 bg-white p-1.5 rounded-lg border border-rose-200"
+              >
+                <Icons.Close />
+              </button>
             </div>
 
             <div className="p-6 text-center">
-               <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">⚠️</div>
-               <h4 className="text-lg font-bold text-slate-900 mb-2">Are you sure?</h4>
-               <p className="text-sm text-slate-500 mb-6">
-                 Deleting TXN-{transferToCancel.id.split('-')[0].toUpperCase()} will permanently revert the stock back from Destination to Source Warehouse.
-               </p>
-               <button onClick={confirmCancelTransfer} disabled={isSubmitting} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-3 rounded-xl shadow-md transition-all flex justify-center items-center">
-                 {isSubmitting ? <><Icons.Spinner /> Reverting...</> : 'Yes, Delete Transaction'}
-               </button>
-               <button onClick={() => setCancelModalOpen(false)} className="w-full bg-slate-100 text-slate-600 hover:bg-slate-200 font-bold py-3 rounded-xl mt-3 transition-all">
-                 Keep Transfer
-               </button>
+              <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">
+                ⚠️
+              </div>
+              <h4 className="text-lg font-black text-slate-900 mb-2">Revert Transfer Stock?</h4>
+              <p className="text-xs text-slate-600 mb-6 leading-relaxed">
+                Cancelling{' '}
+                <strong className="text-slate-900">
+                  TXN-{transferToCancel.id.split('-')[0].toUpperCase()}
+                </strong>{' '}
+                will atomically revert stock from Destination back to{' '}
+                <strong className="text-slate-900">{transferToCancel.from_warehouse?.name}</strong>.
+                (Automatically blocked if destination warehouse has already distributed those
+                units.)
+              </p>
+              <button
+                type="button"
+                onClick={confirmCancelTransfer}
+                disabled={isSubmitting}
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center items-center text-sm disabled:opacity-50"
+              >
+                {isSubmitting ? 'Reverting Atomically...' : 'Yes, Cancel & Revert Transfer'}
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setCancelModalOpen(false)}
+                className="w-full bg-slate-100 text-slate-700 hover:bg-slate-200 font-bold py-2.5 rounded-xl mt-2.5 text-xs transition-all"
+              >
+                Keep Transfer
+              </button>
             </div>
           </div>
         </div>
       )}
-
     </div>
   );
 }

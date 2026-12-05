@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { createClient } from '@supabase/supabase-js';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
@@ -23,11 +22,6 @@ import {
   buildManifestProductMatrices,
   formatCompactColDate,
 } from './components/DailyReportMatrixTabs';
-
-const supabaseClient = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 interface CountingRuleConfig {
   target_source: 'gdt_manifest' | 'lpg_monthly_db';
@@ -102,24 +96,6 @@ interface SummaryBucket {
   dist_progress_pct: number;
   manifest_count: number;
   dp_count: number;
-}
-
-function parseAssignedDpIds(rawIds: any): string[] {
-  let dpIds: string[] = [];
-  if (typeof rawIds === 'string') {
-    try {
-      const parsed = JSON.parse(rawIds);
-      if (Array.isArray(parsed)) dpIds = parsed;
-      else if (parsed) dpIds = [String(parsed)];
-    } catch {
-      dpIds = rawIds.includes(',') ? rawIds.split(',') : [rawIds];
-    }
-  } else if (Array.isArray(rawIds)) {
-    dpIds = rawIds;
-  } else if (rawIds && typeof rawIds === 'object') {
-    dpIds = Object.values(rawIds);
-  }
-  return Array.from(new Set(dpIds.map((id) => String(id).trim()).filter(Boolean)));
 }
 
 function getMonthBoundsGmt6(dateStr: string): { start: string; end: string } {
@@ -263,7 +239,7 @@ function UserTwoColumnProgressGrid({
 }: UserTwoColumnProgressProps) {
   return (
     <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
-      {/* COLUMN 1 (50%): GDT PROGRESS (No Verified Alert) */}
+      {/* COLUMN 1 (50%): GDT PROGRESS */}
       <div className="rounded-2xl bg-gradient-to-br from-sky-50 via-blue-50/75 to-indigo-50/80 border-2 border-sky-200/90 hover:border-sky-400/90 hover:shadow-sm transition-all p-3.5 space-y-3 flex flex-col justify-between">
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -386,10 +362,8 @@ function UserTwoColumnProgressGrid({
 }
 
 export default function UserDistributionDashboardPage() {
-  // User Identity & Strict Assigned DP Scope
+  // সার্ভার-ভেরিফাইড ইউজার ইনফো ও DP অ্যাক্সেস
   const [authUserName, setAuthUserName] = useState<string>('User');
-  const [scopeReady, setScopeReady] = useState<boolean>(false);
-  const [dpScopeParam, setDpScopeParam] = useState<string>('NONE-NO-ACCESS');
   const [noDpAssigned, setNoDpAssigned] = useState<boolean>(false);
 
   const [todayDhaka, setTodayDhaka] = useState<string>('');
@@ -429,73 +403,13 @@ export default function UserDistributionDashboardPage() {
   const [reportMetric, setReportMetric] = useState<'qty' | 'hh'>('qty');
   const [showZeroDates, setShowZeroDates] = useState<boolean>(false);
 
-  // Step 1: Init GMT+6 current month & resolve assigned_dp_ids
+  // Step 1: Init GMT+6 current month
   useEffect(() => {
     const today = getTodayGmt6();
     const mBounds = getMonthBoundsGmt6(today);
     setTodayDhaka(today);
     setStartDate(mBounds.start);
     setEndDate(mBounds.end);
-
-    const resolveUserScope = async () => {
-      try {
-        const {
-          data: { user },
-        } = await supabaseClient.auth.getUser();
-        const sessionStr =
-          typeof window !== 'undefined' ? localStorage.getItem('user_session') : null;
-        const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-        let profile: any = null;
-        if (user) {
-          const { data } = await supabaseClient
-            .from('profiles')
-            .select('*')
-            .eq('id', user.id)
-            .maybeSingle();
-          profile = data;
-        }
-
-        const resolvedName =
-          profile?.full_name ||
-          profile?.name ||
-          sessionUser?.full_name ||
-          sessionUser?.name ||
-          user?.user_metadata?.full_name ||
-          user?.user_metadata?.name ||
-          (user?.email ? user.email.split('@')[0] : sessionUser?.email?.split('@')[0]) ||
-          'User';
-        setAuthUserName(String(resolvedName).trim());
-
-        const roleStr = String(profile?.role || sessionUser?.role || '').toUpperCase();
-        const isSuperAdmin =
-          roleStr === 'SUPER ADMIN' || roleStr === 'ADMIN' || roleStr.includes('WEB ADMIN');
-
-        if (isSuperAdmin) {
-          setDpScopeParam('');
-          setNoDpAssigned(false);
-        } else {
-          const cleanDpIds = parseAssignedDpIds(
-            profile?.assigned_dp_ids ?? sessionUser?.assigned_dp_ids ?? []
-          );
-          if (cleanDpIds.length > 0) {
-            setDpScopeParam(cleanDpIds.join(','));
-            setNoDpAssigned(false);
-          } else {
-            setDpScopeParam('NONE-NO-ACCESS');
-            setNoDpAssigned(true);
-          }
-        }
-      } catch (err) {
-        console.error('Error resolving user assigned DPs:', err);
-        setDpScopeParam('NONE-NO-ACCESS');
-        setNoDpAssigned(true);
-      } finally {
-        setScopeReady(true);
-      }
-    };
-
-    resolveUserScope();
   }, []);
 
   const fetchDashboard = async (
@@ -506,7 +420,7 @@ export default function UserDistributionDashboardPage() {
     const s = sOverride || startDate;
     const e = eOverride || endDate;
     const inc = incOverride !== undefined ? incOverride : includeInactive;
-    if (!s || !e || !scopeReady) return;
+    if (!s || !e) return;
 
     setLoading(true);
     setErrorText('');
@@ -516,11 +430,20 @@ export default function UserDistributionDashboardPage() {
         endDate: e,
         includeInactive: String(inc),
       });
-      if (dpScopeParam) params.set('dpIds', dpScopeParam);
 
       const res = await fetch(`/api/dp/dashboard?${params.toString()}`, { cache: 'no-store' });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load dashboard data');
+
+      if (data.auth_user) {
+        setAuthUserName(data.auth_user.name || 'User');
+        setNoDpAssigned(Boolean(data.auth_user.no_dp_assigned));
+      }
 
       const allowedDps: DpLite[] = data.distribution_points || [];
       if (data.today_dhaka) setTodayDhaka(data.today_dhaka);
@@ -545,9 +468,9 @@ export default function UserDistributionDashboardPage() {
   };
 
   useEffect(() => {
-    if (!scopeReady || !startDate || !endDate) return;
+    if (!startDate || !endDate) return;
     fetchDashboard(startDate, endDate, includeInactive);
-  }, [scopeReady, dpScopeParam, startDate, endDate, includeInactive]);
+  }, [startDate, endDate, includeInactive]);
 
   const applyDatePreset = (preset: 'today' | 'last7' | 'this_month' | 'last_month') => {
     const t = todayDhaka || getTodayGmt6();
@@ -1422,7 +1345,7 @@ export default function UserDistributionDashboardPage() {
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800">
       {/* Clean User Header */}
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 pr-16 md:pr-20 py-3.5 sticky top-0 z-30 shadow-xs">
+      <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-xs">
         <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button

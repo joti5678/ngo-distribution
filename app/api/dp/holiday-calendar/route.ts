@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { resolveWarehouseAuth } from '@/lib/warehouseServer';
 
 export const maxDuration = 60;
 
@@ -16,6 +17,21 @@ const SHORT_MONTHS = [
   'Oct',
   'Nov',
   'Dec',
+];
+
+const FULL_MONTHS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
 ];
 
 function getTodayGmt6(): string {
@@ -79,7 +95,6 @@ async function verifyHolidayMasterPassword(
   return String(data.password) === cleanPwd;
 }
 
-// Safely shifts LPG targets from hDate -> sDate (inserts missing rows on sDate so targets are never lost)
 async function shiftTargetsSafe(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   hDate: string,
@@ -148,7 +163,6 @@ async function shiftTargetsSafe(
   return { shiftedDps, totalMoved };
 }
 
-// Safely reverts shifted LPG targets from sDate -> hDate
 async function revertTargetsSafe(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   hDate: string,
@@ -206,32 +220,54 @@ async function revertTargetsSafe(
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
     const todayGmt6 = getTodayGmt6();
     const [defY, defM] = todayGmt6.split('-').map(Number);
 
-    const year = Math.max(2020, Math.min(2099, parseInt(req.nextUrl.searchParams.get('year') || String(defY), 10) || defY));
-    const month = Math.max(1, Math.min(12, parseInt(req.nextUrl.searchParams.get('month') || String(defM), 10) || defM));
+    const year = Math.max(
+      2020,
+      Math.min(2099, parseInt(req.nextUrl.searchParams.get('year') || String(defY), 10) || defY)
+    );
+    const month = Math.max(
+      1,
+      Math.min(12, parseInt(req.nextUrl.searchParams.get('month') || String(defM), 10) || defM)
+    );
     const { start: monthStart, end: monthEnd } = getMonthBounds(year, month);
 
-    const dpIdsParam = req.nextUrl.searchParams.get('dpIds') || '';
-    const requestedDpIds = dpIdsParam
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const hasDpScope = requestedDpIds.length > 0;
-    const isNoAccess = requestedDpIds.includes('NONE-NO-ACCESS');
+    const hasDpScope = !auth.isSuperAdmin;
+    const requestedDpIds = auth.isSuperAdmin ? [] : auth.assignedDpIds;
+    const isNoAccess = hasDpScope && requestedDpIds.length === 0;
+
+    const authUserPayload = {
+      id: auth.userId,
+      name: auth.userName,
+      email: auth.userEmail || '',
+      role_name: auth.roleName,
+      is_super_admin: auth.isSuperAdmin,
+      no_dp_assigned: isNoAccess,
+    };
 
     if (isNoAccess) {
       return NextResponse.json(
         {
           ok: true,
+          auth_user: authUserPayload,
+          no_dp_assigned: true,
           today_gmt6: todayGmt6,
           year,
           month,
           distribution_points: [],
           holidays: [],
           daily_stats: {},
+          monthly_backlogs: { ALL: 0 },
         },
         { headers: { 'Cache-Control': 'no-store, max-age=0' } }
       );
@@ -251,6 +287,11 @@ export async function GET(req: NextRequest) {
       .lte('target_date', monthEnd);
     if (hasDpScope) targetQuery = targetQuery.in('dp_id', requestedDpIds);
 
+    let backlogQuery = supabase
+      .from('lpg_monthly_backlogs')
+      .select('target_month, dp_id, backlog_quantity');
+    if (hasDpScope) backlogQuery = backlogQuery.in('dp_id', requestedDpIds);
+
     let distQuery = supabase
       .from('distributions')
       .select(
@@ -267,18 +308,44 @@ export async function GET(req: NextRequest) {
       .lte('distribution_date', monthEnd);
     if (hasDpScope) distQuery = distQuery.in('distribution_point_id', requestedDpIds);
 
-    const [{ data: dps, error: dpErr }, { data: holidays, error: hErr }, { data: targets, error: tErr }, { data: dists, error: dErr }] =
-      await Promise.all([
-        dpQuery,
-        supabase.from('holiday_calendar').select('*').order('holiday_date', { ascending: true }),
-        targetQuery,
-        distQuery,
-      ]);
+    const [
+      { data: dps, error: dpErr },
+      { data: holidays, error: hErr },
+      { data: targets, error: tErr },
+      { data: backlogs, error: bErr },
+      { data: dists, error: dErr },
+    ] = await Promise.all([
+      dpQuery,
+      supabase.from('holiday_calendar').select('*').order('holiday_date', { ascending: true }),
+      targetQuery,
+      backlogQuery,
+      distQuery,
+    ]);
 
     if (dpErr) throw dpErr;
     if (hErr) throw hErr;
     if (tErr) throw tErr;
+    if (bErr) throw bErr;
     if (dErr) throw dErr;
+
+    // বর্তমান মাসের Monthly Backlog (প্রতি DP ও ALL-এর জন্য)
+    const shortMonthKey = `${SHORT_MONTHS[month - 1]} ${year}`.toLowerCase();
+    const fullMonthKey = `${FULL_MONTHS[month - 1]} ${year}`.toLowerCase();
+    const ymKey = `${year}-${String(month).padStart(2, '0')}`;
+
+    const monthly_backlogs: Record<string, number> = { ALL: 0 };
+    for (const row of backlogs || []) {
+      const dpId = String(row.dp_id || '').trim();
+      const tm = String(row.target_month || '').trim().toLowerCase();
+      if (!dpId) continue;
+      if (tm !== shortMonthKey && tm !== fullMonthKey && tm !== ymKey) continue;
+
+      const qty = Math.max(0, Number(row.backlog_quantity) || 0);
+      if (qty <= 0) continue;
+
+      monthly_backlogs.ALL = (monthly_backlogs.ALL || 0) + qty;
+      monthly_backlogs[dpId] = (monthly_backlogs[dpId] || 0) + qty;
+    }
 
     interface DayBucket {
       target: number;
@@ -357,12 +424,15 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         ok: true,
+        auth_user: authUserPayload,
+        no_dp_assigned: false,
         today_gmt6: todayGmt6,
         year,
         month,
         distribution_points: dps || [],
         holidays: holidays || [],
         daily_stats,
+        monthly_backlogs,
       },
       { headers: { 'Cache-Control': 'no-store, max-age=0' } }
     );
@@ -376,6 +446,14 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const body = await req.json();
     const { action, payload, masterPassword } = body || {};
 
@@ -397,14 +475,16 @@ export async function POST(req: NextRequest) {
       const holiday_date = String(payload?.date || '').split('T')[0];
       const description = String(payload?.desc || '').trim();
       if (!holiday_date || !description) {
-        return NextResponse.json({ error: 'Date and description are required.' }, { status: 400 });
+        return NextResponse.json(
+          { error: 'Date and description are required.' },
+          { status: 400 }
+        );
       }
       const { error } = await supabase
         .from('holiday_calendar')
-        .upsert(
-          [{ holiday_date, description, shift_to_date: holiday_date }],
-          { onConflict: 'holiday_date' }
-        );
+        .upsert([{ holiday_date, description, shift_to_date: holiday_date }], {
+          onConflict: 'holiday_date',
+        });
       if (error) throw error;
       return NextResponse.json({ ok: true, message: `Holiday saved for ${holiday_date}.` });
     }
@@ -413,7 +493,10 @@ export async function POST(req: NextRequest) {
       const hDate = String(payload?.hDate || '').split('T')[0];
       const sDate = String(payload?.sDate || '').split('T')[0];
       if (!hDate || !sDate) {
-        return NextResponse.json({ error: 'From date and To date are required.' }, { status: 400 });
+        return NextResponse.json(
+          { error: 'From date and To date are required.' },
+          { status: 400 }
+        );
       }
       if (hDate === sDate) {
         return NextResponse.json(
@@ -534,7 +617,10 @@ export async function POST(req: NextRequest) {
     if (action === 'excel_upload') {
       const rows = Array.isArray(payload?.rows) ? payload.rows : [];
       if (rows.length === 0) {
-        return NextResponse.json({ error: 'No valid rows found in Excel file.' }, { status: 400 });
+        return NextResponse.json(
+          { error: 'No valid rows found in Excel file.' },
+          { status: 400 }
+        );
       }
 
       const inserts = rows
@@ -542,12 +628,17 @@ export async function POST(req: NextRequest) {
           const hDate = String(r.holiday_date || '').split('T')[0].trim();
           const sDate = String(r.shift_to_date || hDate).split('T')[0].trim();
           const desc = String(r.description || 'Holiday').trim();
-          return hDate ? { holiday_date: hDate, description: desc, shift_to_date: sDate || hDate } : null;
+          return hDate
+            ? { holiday_date: hDate, description: desc, shift_to_date: sDate || hDate }
+            : null;
         })
         .filter(Boolean) as { holiday_date: string; description: string; shift_to_date: string }[];
 
       if (inserts.length === 0) {
-        return NextResponse.json({ error: 'No valid dates found in uploaded file.' }, { status: 400 });
+        return NextResponse.json(
+          { error: 'No valid dates found in uploaded file.' },
+          { status: 400 }
+        );
       }
 
       const { error } = await supabase

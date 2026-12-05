@@ -9,6 +9,7 @@ import {
   CheckCircle,
   Database,
   FileText,
+  Lock,
   RefreshCw,
   Save,
   Trash2,
@@ -83,6 +84,28 @@ interface ParsedRow {
   [colId: string]: any;
 }
 
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`;
+    }
+    if (session?.user?.id) {
+      headers['x-user-id'] = session.user.id;
+    } else if (typeof window !== 'undefined') {
+      const raw = localStorage.getItem('user_session');
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.id) headers['x-user-id'] = String(parsed.id);
+    }
+  } catch {
+    // সার্ভার API-তে অথেনটিকেশন যাচাই হবে
+  }
+  return headers;
+}
+
 function formatExactDate(dateStr: string): string {
   const parts = String(dateStr || '').trim().split(/\s+/);
   if (parts.length === 3 && MONTHS_MAP[parts[1]]) {
@@ -119,12 +142,16 @@ function getDayBadgeStyle(dayName: string): string {
 export default function LpgTargetSetupPage() {
   const router = useRouter();
 
-  // 2-Tab Navigation: Tab 1 (Upload & Confirm) | Tab 2 (Saved Targets)
+  // ২-ট্যাব নেভিগেশন: Tab 1 (Upload & Confirm) | Tab 2 (Saved Targets)
   const [activeTab, setActiveTab] = useState<'upload' | 'saved'>('upload');
   const [savedRefreshTrigger, setSavedRefreshTrigger] = useState<number>(0);
   const [lastSavedMonth, setLastSavedMonth] = useState<string>('');
 
-  // Upload & Parse States
+  // সার্ভার-ভেরিফাইড পারমিশন ও ইনিশিয়াল ডেটা স্টেট
+  const [initLoading, setInitLoading] = useState<boolean>(true);
+  const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(false);
+
+  // আপলোড ও পার্সিং স্টেট
   const [loadingPdf, setLoadingPdf] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [dragActive, setDragActive] = useState<boolean>(false);
@@ -136,7 +163,7 @@ export default function LpgTargetSetupPage() {
   const [rows, setRows] = useState<ParsedRow[]>([]);
   const [backlogs, setBacklogs] = useState<Record<string, number>>({});
 
-  // Confirm Modal + Notification Popup
+  // কনফার্ম মোডাল + নোটিফিকেশন পপআপ
   const [confirmSaveOpen, setConfirmSaveOpen] = useState<boolean>(false);
   const [errorPopup, setErrorPopup] = useState<string | null>(null);
   const [successPopup, setSuccessPopup] = useState<{
@@ -148,20 +175,30 @@ export default function LpgTargetSetupPage() {
 
   useEffect(() => {
     const fetchInitialData = async () => {
+      setInitLoading(true);
       try {
-        const [dpRes, mapRes] = await Promise.all([
-          supabase
-            .from('distribution_points')
-            .select('id, name, code')
-            .order('sort_order', { ascending: true })
-            .order('name', { ascending: true }),
-          supabase.from('dp_name_mapping').select('pdf_dp_name, mapped_dp_id'),
-        ]);
+        const headers = await buildAuthHeaders();
+        const res = await fetch('/api/dp/lpg-target-setup', {
+          headers,
+          cache: 'no-store',
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load LPG target setup metadata.');
+        }
 
-        if (dpRes.data) setSystemDps(dpRes.data);
-        if (mapRes.data) setSavedMappings(mapRes.data);
-      } catch (error) {
+        setSystemDps(data.distribution_points || []);
+        setSavedMappings(data.saved_mappings || []);
+        const adminFlag = Boolean(data.is_super_admin);
+        setIsSuperAdmin(adminFlag);
+        if (!adminFlag) {
+          setActiveTab('saved');
+        }
+      } catch (error: any) {
         console.error('Error fetching initial LPG setup data:', error);
+        setErrorPopup(error?.message || 'Unable to load initial LPG target setup data.');
+      } finally {
+        setInitLoading(false);
       }
     };
     fetchInitialData();
@@ -225,7 +262,7 @@ export default function LpgTargetSetupPage() {
 
     if (tempRows.length === 0) {
       setErrorPopup(
-        'Could not detect any valid daily target dates in this PDF. Please verify you uploaded the UNHCR LPG Refill Daily Target Report PDF.'
+        'Could not detect any valid daily target dates in this PDF. Please verify you uploaded the LPG Refill Daily Target Report PDF.'
       );
       return;
     }
@@ -236,6 +273,10 @@ export default function LpgTargetSetupPage() {
   };
 
   const processFile = async (selectedFile: File) => {
+    if (!isSuperAdmin) {
+      setErrorPopup('Only Admin / Super Admin accounts can upload monthly LPG target PDFs.');
+      return;
+    }
     setLoadingPdf(true);
     setErrorPopup(null);
     setUploadedFileName(selectedFile.name);
@@ -308,7 +349,7 @@ export default function LpgTargetSetupPage() {
     setUploadedFileName('');
   };
 
-  // Live Computed Summary for Tab 1 Confirmation View
+  // লাইভ সামারি ক্যালকুলেশন
   const uploadSummary = useMemo(() => {
     const detectedMonth = rows.length > 0 ? rows[0].date.split(/\s+/).slice(1).join(' ') : '';
     const unmappedCount = columns.filter((c) => !c.mappedDp).length;
@@ -356,6 +397,10 @@ export default function LpgTargetSetupPage() {
   }, [columns, rows, backlogs]);
 
   const handleInitiateSave = () => {
+    if (!isSuperAdmin) {
+      setErrorPopup('Only Admin / Super Admin accounts can save monthly LPG targets.');
+      return;
+    }
     if (uploadSummary.unmappedCount > 0) {
       setErrorPopup(
         `Please map all Distribution Points to System DPs before saving (${uploadSummary.unmappedCount} unmapped remaining).`
@@ -369,6 +414,7 @@ export default function LpgTargetSetupPage() {
     setConfirmSaveOpen(true);
   };
 
+  // সিকিউর সার্ভার API রুটের মাধ্যমে ডেটাবেজে সেভ
   const handleConfirmSaveToDatabase = async () => {
     setIsSaving(true);
     setErrorPopup(null);
@@ -377,47 +423,58 @@ export default function LpgTargetSetupPage() {
       const targetMonth = uploadSummary.detectedMonth;
       if (!targetMonth) throw new Error('Could not determine target month from data.');
 
-      const targetInserts: any[] = [];
+      const targets: {
+        target_date: string;
+        dp_id: string;
+        pdf_dp_name: string;
+        target_quantity: number;
+      }[] = [];
+
       rows.forEach((row) => {
         const exactDate = row.isoDate || formatExactDate(row.date);
         columns.forEach((col) => {
-          const qty = Number(row[col.id]) || 0;
-          targetInserts.push({
+          targets.push({
             target_date: exactDate,
-            target_month: targetMonth,
             dp_id: col.mappedDp,
             pdf_dp_name: col.pdfName,
-            target_quantity: qty,
-            final_target: qty,
+            target_quantity: Math.max(0, Number(row[col.id]) || 0),
           });
         });
       });
 
-      const backlogInserts = columns.map((col) => ({
-        target_month: targetMonth,
+      const backlogPayload = columns.map((col) => ({
         dp_id: col.mappedDp,
         pdf_dp_name: col.pdfName,
-        backlog_quantity: Number(backlogs[col.id]) || 0,
+        backlog_quantity: Math.max(0, Number(backlogs[col.id]) || 0),
       }));
 
-      const mappingInserts = columns.map((col) => ({
+      const mappingPayload = columns.map((col) => ({
         pdf_dp_name: col.pdfName,
         mapped_dp_id: col.mappedDp,
       }));
 
-      await supabase.from('lpg_refill_targets').delete().eq('target_month', targetMonth);
-      await supabase.from('lpg_monthly_backlogs').delete().eq('target_month', targetMonth);
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/dp/lpg-target-setup', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'save_targets',
+          payload: {
+            target_month: targetMonth,
+            targets,
+            backlogs: backlogPayload,
+            mappings: mappingPayload,
+          },
+        }),
+      });
 
-      const { error: tError } = await supabase.from('lpg_refill_targets').insert(targetInserts);
-      if (tError) throw tError;
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save LPG target data.');
+      }
 
-      const { error: bError } = await supabase.from('lpg_monthly_backlogs').insert(backlogInserts);
-      if (bError) throw bError;
-
-      await supabase.from('dp_name_mapping').upsert(mappingInserts, { onConflict: 'pdf_dp_name' });
-
-      // Refresh local saved mappings so next upload remembers updated selections
-      setSavedMappings(mappingInserts);
+      setSavedMappings(mappingPayload);
       setLastSavedMonth(targetMonth);
       setSavedRefreshTrigger((prev) => prev + 1);
       setConfirmSaveOpen(false);
@@ -456,7 +513,7 @@ export default function LpgTargetSetupPage() {
                 ⛽ LPG Refill Monthly Target Setup
               </h1>
               <p className="text-[11px] text-slate-500 font-semibold truncate">
-                Upload UNHCR Monthly Target PDF, verify day-wise figures &amp; explore saved targets
+                Upload Monthly Target PDF, verify day-wise figures &amp; explore saved targets
               </p>
             </div>
           </div>
@@ -476,7 +533,7 @@ export default function LpgTargetSetupPage() {
       </header>
 
       <div className="max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-5 pb-12">
-        {/* 2-TAB INTERACTIVE SWITCHER */}
+        {/* ২-ট্যাব ইন্টার‍্যাক্টিভ সুইচার */}
         <div className="bg-white border border-slate-200 rounded-2xl p-2 shadow-sm flex flex-wrap gap-2">
           <button
             type="button"
@@ -487,7 +544,7 @@ export default function LpgTargetSetupPage() {
                 : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
             }`}
           >
-            <UploadCloud size={18} />
+            {initLoading || isSuperAdmin ? <UploadCloud size={18} /> : <Lock size={16} />}
             <span>1. Upload &amp; Confirm Target PDF</span>
             {rows.length > 0 && (
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/20 text-white font-black">
@@ -515,13 +572,36 @@ export default function LpgTargetSetupPage() {
         {/* ================================================================= */}
         {activeTab === 'upload' && (
           <div className="space-y-5">
-            {columns.length === 0 ? (
+            {initLoading ? (
+              <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center text-xs font-bold text-slate-500 shadow-sm">
+                Verifying permissions &amp; loading system DP mappings...
+              </div>
+            ) : !isSuperAdmin ? (
+              <div className="bg-white rounded-3xl border-2 border-dashed border-amber-300 p-10 text-center space-y-3 shadow-sm">
+                <div className="mx-auto w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center">
+                  <Lock size={30} />
+                </div>
+                <h2 className="text-lg font-black text-slate-900">Admin Access Required</h2>
+                <p className="text-xs sm:text-sm text-slate-600 max-w-md mx-auto">
+                  Only Admin / Super Admin accounts can upload or overwrite monthly LPG refill
+                  targets. You can still view and export saved targets in Tab 2.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('saved')}
+                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm shadow-md transition"
+                >
+                  <Database size={16} />
+                  <span>Go to Saved Targets →</span>
+                </button>
+              </div>
+            ) : columns.length === 0 ? (
               /* Interactive Sporty Dropzone */
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
                 <div className="px-5 py-4 bg-gradient-to-r from-slate-950 via-indigo-950 to-indigo-900 text-white flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-sm sm:text-base font-black tracking-wide">
-                      Upload Monthly UNHCR LPG Refill Daily Target PDF
+                      Upload Monthly LPG Refill Daily Target PDF
                     </h2>
                     <p className="text-[11px] text-indigo-200 font-semibold mt-0.5">
                       Automatically extracts all daily DP targets, day names &amp; monthly backlog
@@ -538,7 +618,7 @@ export default function LpgTargetSetupPage() {
                     </span>
                     <span className="text-indigo-300">→</span>
                     <span className="px-2.5 py-1 rounded-full bg-emerald-500/25 border border-emerald-400/40 text-emerald-200">
-                      3. Save to DB
+                      3. Save via Secure API
                     </span>
                   </div>
                 </div>
@@ -568,10 +648,10 @@ export default function LpgTargetSetupPage() {
                     <h3 className="text-lg sm:text-xl font-black text-slate-900">
                       {loadingPdf
                         ? 'Extracting Daily Targets & Backlog from PDF...'
-                        : 'Drag & Drop UNHCR Target PDF Here'}
+                        : 'Drag & Drop Target PDF Here'}
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-500 font-semibold mt-1.5 max-w-md">
-                      Supports official UNHCR &ldquo;LPG Refill Daily Target Report&rdquo; multi-page
+                      Supports official &ldquo;LPG Refill Daily Target Report&rdquo; multi-page
                       PDFs with DP columns and pending backlog row.
                     </p>
 
@@ -1053,7 +1133,7 @@ export default function LpgTargetSetupPage() {
               </div>
               <p className="text-[11px] text-slate-500 text-center">
                 If targets already exist for <strong>{uploadSummary.detectedMonth}</strong>, they
-                will be cleanly replaced with this verified upload.
+                will be cleanly replaced via the secure server API.
               </p>
             </div>
 
@@ -1064,7 +1144,7 @@ export default function LpgTargetSetupPage() {
                 onClick={handleConfirmSaveToDatabase}
                 className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md disabled:opacity-50"
               >
-                {isSaving ? 'Saving to Database...' : '✓ Yes, Save Target Data Now'}
+                {isSaving ? 'Saving via Secure API...' : '✓ Yes, Save Target Data Now'}
               </button>
               <button
                 type="button"
