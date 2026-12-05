@@ -1,31 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getGdtAdminSupabase, verifyMasterPassword } from '@/lib/gdtServer';
+import { getGdtAdminSupabase } from '@/lib/gdtServer';
 
-function getTodayDhakaIso(): string {
-  try {
-    return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' });
-  } catch {
-    return new Date().toISOString().slice(0, 10);
-  }
+export const maxDuration = 60;
+
+function getGmt6NowParts() {
+  const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const yyyy = nowGmt6.getUTCFullYear();
+  const mm = String(nowGmt6.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(nowGmt6.getUTCDate()).padStart(2, '0');
+  const hh24 = nowGmt6.getUTCHours();
+  const hh = String(hh24).padStart(2, '0');
+  const min = String(nowGmt6.getUTCMinutes()).padStart(2, '0');
+  const sec = String(nowGmt6.getUTCSeconds()).padStart(2, '0');
+  const ampm = hh24 >= 12 ? 'PM' : 'AM';
+  const hh12 = String(hh24 % 12 || 12).padStart(2, '0');
+
+  return {
+    dateStr: `${yyyy}-${mm}-${dd}`,
+    time24: `${hh}:${min}:${sec}`,
+    displayDateTime: `${dd}/${mm}/${yyyy}, ${hh12}:${min} ${ampm}`,
+  };
 }
 
-function getNowDhakaDisplay(): string {
-  try {
-    return (
-      new Date().toLocaleString('en-GB', {
-        timeZone: 'Asia/Dhaka',
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: true,
-      }) + ' GMT+6'
-    );
-  } catch {
-    return new Date().toISOString();
-  }
+function getSortableGmt6DateString(selectedDateStr: string): string {
+  const cleanDate = String(selectedDateStr || '').split('T')[0];
+  const { time24 } = getGmt6NowParts();
+  return `${cleanDate}T${time24}.000Z`;
 }
 
 function normalizeWorkers(rows: any[]) {
@@ -64,237 +64,115 @@ function computeEffectiveActive(
     valid_to: string | null;
     status_override: string | null;
     is_active: boolean | null;
+    status?: string | null;
   },
-  todayDhaka: string
+  targetDate: string
 ): boolean {
   if (m.status_override === 'force_active') return true;
   if (m.status_override === 'force_inactive') return false;
-  if (m.valid_from && m.valid_to) return todayDhaka >= m.valid_from && todayDhaka <= m.valid_to;
-  if (m.valid_to) return todayDhaka <= m.valid_to;
-  if (m.valid_from) return todayDhaka >= m.valid_from;
-  return Boolean(m.is_active);
-}
-
-function parseOptionalInt(val: any): number | null {
-  if (val === undefined || val === null) return null;
-  const s = String(val).trim();
-  if (!s) return null;
-  const num = parseInt(s, 10);
-  return Number.isFinite(num) && num >= 0 ? num : null;
-}
-
-async function upsertSingleDistributionGroup(
-  supabase: ReturnType<typeof getGdtAdminSupabase>,
-  params: {
-    distribution_id?: string | null;
-    distribution_point_id: string;
-    warehouse_id?: string | null;
-    distribution_date: string;
-    distribution_type: string;
-    remarks?: string;
-    operator_name?: string;
-    operator_email?: string;
-    adjust_inventory?: boolean;
-    items: any[];
+  const statusLow = String(m.status || '').trim().toLowerCase();
+  if (statusLow === 'hold') return false;
+  if (m.valid_from && m.valid_to) {
+    const vf = String(m.valid_from).split('T')[0];
+    const vt = String(m.valid_to).split('T')[0];
+    return targetDate >= vf && targetDate <= vt;
   }
-): Promise<{ distribution_id: string; item_count: number; updated: boolean; edit_count: number }> {
-  const {
-    distribution_id,
-    distribution_point_id,
-    warehouse_id,
-    distribution_date,
-    distribution_type,
-    remarks,
-    operator_name,
-    operator_email,
-    adjust_inventory,
-    items,
-  } = params;
-
-  const validItems = (Array.isArray(items) ? items : [])
-    .map((it: any) => ({
-      manifest_id: it.manifest_id || null,
-      product_id: it.product_id,
-      quantity: Math.max(0, parseInt(String(it.quantity || 0), 10) || 0),
-      total_hh: Math.max(0, parseInt(String(it.total_hh || 0), 10) || 0),
-      manifest_total_hh: parseOptionalInt(it.manifest_total_hh),
-    }))
-    .filter((it: any) => it.product_id && (it.quantity > 0 || it.total_hh > 0));
-
-  if (validItems.length === 0) {
-    throw new Error(
-      `No product with quantity or HH greater than 0 for ${distribution_type}.`
-    );
-  }
-
-  const nowIso = new Date().toISOString();
-  const nowGmt6 = getNowDhakaDisplay();
-  const cleanName = (operator_name || 'Operator').trim();
-  const cleanEmail = (operator_email || '').trim() || null;
-
-  let existingDist: any = null;
-  if (distribution_id) {
-    const { data } = await supabase
-      .from('distributions')
-      .select('*')
-      .eq('id', distribution_id)
-      .maybeSingle();
-    existingDist = data;
-  } else {
-    const { data } = await supabase
-      .from('distributions')
-      .select('*')
-      .eq('distribution_point_id', distribution_point_id)
-      .eq('distribution_date', distribution_date)
-      .eq('distribution_type', distribution_type)
-      .maybeSingle();
-    existingDist = data;
-  }
-
-  const prevProductTotals = new Map<string, number>();
-  if (existingDist?.id) {
-    const { data: oldItems } = await supabase
-      .from('distribution_items')
-      .select('product_id, quantity')
-      .eq('distribution_id', existingDist.id);
-    for (const oi of oldItems || []) {
-      prevProductTotals.set(
-        oi.product_id,
-        (prevProductTotals.get(oi.product_id) || 0) + (oi.quantity || 0)
-      );
-    }
-  }
-
-  let savedDistId: string;
-  let editCount = 0;
-
-  if (existingDist?.id) {
-    editCount = (existingDist.edit_count || 0) + 1;
-    const { error: updErr } = await supabase
-      .from('distributions')
-      .update({
-        warehouse_id: warehouse_id || existingDist.warehouse_id || null,
-        remarks: (remarks || '').trim() || null,
-        updated_by_name: cleanName,
-        updated_by_email: cleanEmail,
-        last_edited_at_gmt6: nowGmt6,
-        edit_count: editCount,
-        updated_at: nowIso,
-      })
-      .eq('id', existingDist.id);
-    if (updErr) throw updErr;
-
-    savedDistId = existingDist.id;
-
-    const { error: delItemsErr } = await supabase
-      .from('distribution_items')
-      .delete()
-      .eq('distribution_id', savedDistId);
-    if (delItemsErr) throw delItemsErr;
-  } else {
-    const { data: inserted, error: insErr } = await supabase
-      .from('distributions')
-      .insert({
-        distribution_point_id,
-        warehouse_id: warehouse_id || null,
-        distribution_date,
-        distribution_type,
-        remarks: (remarks || '').trim() || null,
-        created_by_name: cleanName,
-        created_by_email: cleanEmail,
-        updated_by_name: cleanName,
-        updated_by_email: cleanEmail,
-        submitted_at_gmt6: nowGmt6,
-        last_edited_at_gmt6: nowGmt6,
-        edit_count: 0,
-        created_at: nowIso,
-        updated_at: nowIso,
-      })
-      .select('id')
-      .single();
-
-    if (insErr || !inserted) throw insErr || new Error('Failed to save distribution header.');
-    savedDistId = inserted.id;
-  }
-
-  const rowsToInsert = validItems.map((it: any) => ({
-    distribution_id: savedDistId,
-    manifest_id: it.manifest_id,
-    product_id: it.product_id,
-    quantity: it.quantity,
-    total_hh: it.total_hh, // Individual item HH (used by Daily Report)
-    manifest_total_hh: it.manifest_total_hh, // Optional manifest-level Total HH (null if left blank)
-  }));
-
-  const { error: insItemsErr } = await supabase
-    .from('distribution_items')
-    .insert(rowsToInsert);
-  if (insItemsErr) throw insItemsErr;
-
-  const targetWarehouseId = warehouse_id || existingDist?.warehouse_id || null;
-  if (adjust_inventory && targetWarehouseId) {
-    const newProductTotals = new Map<string, number>();
-    for (const it of validItems) {
-      newProductTotals.set(
-        it.product_id,
-        (newProductTotals.get(it.product_id) || 0) + it.quantity
-      );
-    }
-
-    const affectedProductIds = Array.from(
-      new Set([...prevProductTotals.keys(), ...newProductTotals.keys()])
-    );
-
-    for (const prodId of affectedProductIds) {
-      const oldQty = prevProductTotals.get(prodId) || 0;
-      const newQty = newProductTotals.get(prodId) || 0;
-      const delta = newQty - oldQty;
-      if (delta === 0) continue;
-
-      const { data: invRow } = await supabase
-        .from('inventory')
-        .select('id, quantity')
-        .eq('warehouse_id', targetWarehouseId)
-        .eq('product_id', prodId)
-        .maybeSingle();
-
-      if (invRow) {
-        await supabase
-          .from('inventory')
-          .update({
-            quantity: (invRow.quantity || 0) - delta,
-            last_updated: nowIso,
-          })
-          .eq('id', invRow.id);
-      } else {
-        await supabase.from('inventory').insert({
-          warehouse_id: targetWarehouseId,
-          product_id: prodId,
-          quantity: -delta,
-          last_updated: nowIso,
-        });
-      }
-    }
-  }
-
-  return {
-    distribution_id: savedDistId,
-    item_count: validItems.length,
-    updated: Boolean(existingDist?.id),
-    edit_count: editCount,
-  };
+  if (m.valid_to) return targetDate <= String(m.valid_to).split('T')[0];
+  if (m.valid_from) return targetDate >= String(m.valid_from).split('T')[0];
+  if (statusLow === 'inactive') return false;
+  return Boolean(m.is_active ?? statusLow === 'active');
 }
 
 export async function GET(req: NextRequest) {
   try {
     const supabase = getGdtAdminSupabase();
-    const todayDhaka = getTodayDhakaIso();
+    const { dateStr: todayDhaka } = getGmt6NowParts();
     const targetDate = req.nextUrl.searchParams.get('date') || todayDhaka;
+    const historyLimit = Math.min(
+      500,
+      Math.max(10, parseInt(req.nextUrl.searchParams.get('historyLimit') || '25', 10) || 25)
+    );
     const jobIdsParam = req.nextUrl.searchParams.get('jobIds') || '';
     const jobIds = jobIdsParam
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+
+    // Optional DP scope filter (used by regular user page to enforce assigned_dp_ids)
+    const dpIdsParam = req.nextUrl.searchParams.get('dpIds') || '';
+    const requestedDpIds = dpIdsParam
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const hasDpScope = requestedDpIds.length > 0;
+    const isNoAccess = requestedDpIds.includes('NONE-NO-ACCESS');
+
+    if (isNoAccess) {
+      return NextResponse.json(
+        {
+          today_dhaka: todayDhaka,
+          target_date: targetDate,
+          sites: [],
+          distribution_points: [],
+          products: [],
+          manifests: [],
+          manifest_items: [],
+          inventory: [],
+          distributions: [],
+          distribution_items: [],
+          history_distributions: [],
+          total_history_count: 0,
+          live_results: [],
+          workers: [],
+          default_target_worker: 'AUTO',
+          worker: { status: 'offline', online_count: 0, busy_count: 0 },
+          jobs: [],
+        },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
+
+    let dpsQuery = supabase
+      .from('distribution_points')
+      .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
+      .order('sort_order', { ascending: true })
+      .order('name', { ascending: true });
+    if (hasDpScope) dpsQuery = dpsQuery.in('id', requestedDpIds);
+
+    let manifestsQuery = supabase
+      .from('manifests')
+      .select('*')
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: false });
+    if (hasDpScope) manifestsQuery = manifestsQuery.in('distribution_point_id', requestedDpIds);
+
+    let dateDistQuery = supabase
+      .from('distributions')
+      .select('*')
+      .eq('distribution_date', targetDate)
+      .order('created_at', { ascending: false });
+    if (hasDpScope) dateDistQuery = dateDistQuery.in('distribution_point_id', requestedDpIds);
+
+    let histDistQuery = supabase
+      .from('distributions')
+      .select(
+        `
+        *,
+        distribution_points (id, name, code, nfi_warehouse_id, lpg_warehouse_id),
+        distribution_items (
+          id, quantity, total_hh, manifest_total_hh, product_id, manifest_id,
+          products (id, name, code, unit_type, product_type, is_open_stock),
+          manifests (id, title, manifest_code, sort_order)
+        )
+      `
+      )
+      .order('distribution_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(historyLimit);
+    if (hasDpScope) histDistQuery = histDistQuery.in('distribution_point_id', requestedDpIds);
+
+    let histCountQuery = supabase.from('distributions').select('*', { count: 'exact', head: true });
+    if (hasDpScope) histCountQuery = histCountQuery.in('distribution_point_id', requestedDpIds);
 
     const [
       { data: sites },
@@ -303,7 +181,9 @@ export async function GET(req: NextRequest) {
       { data: manifests },
       { data: manifestItems },
       { data: inventoryRows },
-      { data: distributions },
+      { data: dateDistributions },
+      { data: historyDistributions },
+      { count: totalHistoryCount },
       { data: liveResults },
       { data: workerRows },
       { data: legacyWorker },
@@ -314,33 +194,18 @@ export async function GET(req: NextRequest) {
         .select('id, site_name, site_code, sort_order')
         .eq('is_active', true)
         .order('sort_order', { ascending: true }),
-      supabase
-        .from('distribution_points')
-        .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
-        .order('sort_order', { ascending: true })
-        .order('name', { ascending: true }),
+      dpsQuery,
       supabase
         .from('products')
-        .select('id, name, code, unit_type, product_type, status, sort_order')
+        .select('id, name, code, unit_type, product_type, status, is_open_stock, sort_order')
         .order('sort_order', { ascending: true })
         .order('name', { ascending: true }),
-      supabase
-        .from('manifests')
-        .select('*')
-        .order('sort_order', { ascending: true })
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('manifest_items')
-        .select('*')
-        .order('sort_order', { ascending: true }),
-      supabase
-        .from('inventory')
-        .select('id, warehouse_id, product_id, quantity, last_updated'),
-      supabase
-        .from('distributions')
-        .select('*')
-        .eq('distribution_date', targetDate)
-        .order('created_at', { ascending: false }),
+      manifestsQuery,
+      supabase.from('manifest_items').select('*').order('sort_order', { ascending: true }),
+      supabase.from('inventory').select('id, warehouse_id, product_id, quantity, last_updated'),
+      dateDistQuery,
+      histDistQuery,
+      histCountQuery,
       supabase
         .from('gdt_live_results')
         .select('*')
@@ -356,7 +221,7 @@ export async function GET(req: NextRequest) {
         .maybeSingle(),
     ]);
 
-    const distIds = (distributions || []).map((d) => d.id);
+    const distIds = (dateDistributions || []).map((d) => d.id);
     let distItems: any[] = [];
     if (distIds.length > 0) {
       const { data: itemsData } = await supabase
@@ -407,8 +272,10 @@ export async function GET(req: NextRequest) {
         manifests: enrichedManifests,
         manifest_items: manifestItems || [],
         inventory: inventoryRows || [],
-        distributions: distributions || [],
+        distributions: dateDistributions || [],
         distribution_items: distItems,
+        history_distributions: historyDistributions || [],
+        total_history_count: totalHistoryCount || 0,
         live_results: liveResults || [],
         workers,
         default_target_worker: sysSettings?.default_target_worker || 'AUTO',
@@ -431,21 +298,10 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { action, masterPassword, payload } = body;
+    const { action, payload } = body;
     const supabase = getGdtAdminSupabase();
 
-    if (action === 'verify_master_password') {
-      const valid = await verifyMasterPassword(masterPassword);
-      if (!valid) {
-        return NextResponse.json(
-          { error: 'Invalid master password. Delete access denied.' },
-          { status: 401 }
-        );
-      }
-      return NextResponse.json({ ok: true, message: 'Delete access unlocked.' });
-    }
-
-    // 1. Trigger Auto-Fetch Jobs (Always runs LPG portal(s) FIRST, then NFI portal(s) SECOND)
+    // 1. Trigger Auto-Fetch Jobs (Admin automation only)
     if (action === 'trigger_auto_fetch') {
       const { date, site_batches, download_pdf, show_browser, target_worker_id } = payload || {};
       if (!date || !Array.isArray(site_batches) || site_batches.length === 0) {
@@ -465,8 +321,8 @@ export async function POST(req: NextRequest) {
 
       const getSitePriority = (siteId: string): number => {
         const label = siteInfoMap.get(siteId) || '';
-        if (label.includes('lpg')) return 0; // LPG runs first
-        if (label.includes('nfi')) return 1; // NFI runs right after LPG
+        if (label.includes('lpg')) return 0;
+        if (label.includes('nfi')) return 1;
         return 2;
       };
 
@@ -482,7 +338,6 @@ export async function POST(req: NextRequest) {
         const batch = sortedBatches[i];
         if (!batch.site_id || !Array.isArray(batch.items) || batch.items.length === 0) continue;
 
-        // Deduplicate items by report_name + manifest_name within same portal batch
         const seen = new Set<string>();
         const uniqueItems = batch.items.filter((it: any) => {
           const k = `${String(it.report_name || '').trim().toLowerCase()}||${String(
@@ -497,7 +352,6 @@ export async function POST(req: NextRequest) {
 
         if (uniqueItems.length === 0) continue;
 
-        // Explicit staggered created_at ensures worker claims LPG first, then NFI
         const orderedTimestamp = new Date(baseTimeMs + i * 1000).toISOString();
 
         const { data: createdJob, error } = await supabase
@@ -540,157 +394,198 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 2A. Save Batch of Distribution Reports (Supports Unified LPG + NFI & All DPs at once)
+    // 2. Check Existing Same-Day Reports (for Double-Confirmation Warning Popup)
+    if (action === 'check_same_day_duplicates') {
+      const { distribution_date, dp_ids, exclude_distribution_id } = payload || {};
+      if (!distribution_date || !Array.isArray(dp_ids) || dp_ids.length === 0) {
+        return NextResponse.json({ ok: true, existing_reports: [] });
+      }
+
+      let q = supabase
+        .from('distributions')
+        .select(
+          `
+          *,
+          distribution_points (id, name, code),
+          distribution_items (
+            id, quantity, total_hh, manifest_total_hh,
+            products (name, code, unit_type),
+            manifests (title)
+          )
+        `
+        )
+        .in('distribution_point_id', dp_ids)
+        .eq('distribution_date', distribution_date)
+        .order('created_at', { ascending: false });
+
+      if (exclude_distribution_id) {
+        q = q.neq('id', exclude_distribution_id);
+      }
+
+      const { data, error } = await q;
+      if (error) throw error;
+
+      return NextResponse.json({
+        ok: true,
+        existing_reports: data || [],
+      });
+    }
+
+    // 3. Atomic Combined Save / Update via Single PostgreSQL Transaction RPC
     if (action === 'save_distribution_batch') {
       const {
         distribution_date,
         remarks,
+        operator_id,
         operator_name,
         operator_email,
-        adjust_inventory,
+        client_request_id,
         groups,
       } = payload || {};
 
       if (!distribution_date || !Array.isArray(groups) || groups.length === 0) {
         return NextResponse.json(
-          { error: 'Date and at least one DP/Stream group with items are required.' },
+          { error: 'Date and at least one DP group with items are required.' },
           { status: 400 }
         );
       }
 
-      let savedCount = 0;
-      let totalItems = 0;
+      const exactDateTimeStr = getSortableGmt6DateString(distribution_date);
+      const { displayDateTime: gmt6DisplayNow } = getGmt6NowParts();
 
-      for (const grp of groups) {
-        if (!grp.distribution_point_id || !grp.distribution_type) continue;
-        const result = await upsertSingleDistributionGroup(supabase, {
-          distribution_id: grp.distribution_id || null,
-          distribution_point_id: grp.distribution_point_id,
-          warehouse_id: grp.warehouse_id || null,
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('rpc_save_distribution_batch', {
+        p_payload: {
           distribution_date,
-          distribution_type: grp.distribution_type,
-          remarks,
-          operator_name,
-          operator_email,
-          adjust_inventory,
-          items: grp.items || [],
-        });
-        savedCount++;
-        totalItems += result.item_count;
+          remarks: remarks || null,
+          operator_id: operator_id || null,
+          operator_name: (operator_name || 'Unknown User').trim(),
+          operator_email: (operator_email || '').trim() || null,
+          exact_datetime: exactDateTimeStr,
+          gmt6_display: gmt6DisplayNow,
+          client_request_id: (client_request_id || '').trim() || null,
+          groups,
+        },
+      });
+
+      if (rpcErr) {
+        return NextResponse.json(
+          { error: rpcErr.message || 'Database transaction rolled back safely.' },
+          { status: 500 }
+        );
       }
 
-      if (savedCount === 0) {
-        return NextResponse.json(
-          { error: 'Enter at least one product with quantity or HH greater than 0 before saving.' },
-          { status: 400 }
-        );
+      const createdCount = Number(rpcRes?.created_count || 0);
+      const updatedCount = Number(rpcRes?.updated_count || 0);
+      const idempotentCount = Number(rpcRes?.idempotent_count || 0);
+      const totalItems = Number(rpcRes?.total_items || 0);
+      const savedTransactions = Array.isArray(rpcRes?.saved_transactions)
+        ? rpcRes.saved_transactions
+        : [];
+
+      const summaryParts: string[] = [];
+      if (createdCount > 0) summaryParts.push(`Submitted ${createdCount} report(s)`);
+      if (updatedCount > 0) summaryParts.push(`Updated ${updatedCount} report(s)`);
+
+      let message =
+        summaryParts.length > 0
+          ? `${summaryParts.join(' & ')} (${totalItems} item(s)) — inventory & ledger updated!`
+          : 'Report already saved safely (duplicate retry prevented).';
+
+      if (summaryParts.length > 0 && idempotentCount > 0) {
+        message += ` (${idempotentCount} already synced)`;
       }
 
       return NextResponse.json({
         ok: true,
-        saved_groups: savedCount,
-        total_items: totalItems,
-        message: `Saved ${savedCount} distribution report(s) (${totalItems} product line(s)) for ${distribution_date}.`,
+        result: rpcRes,
+        saved_transactions: savedTransactions,
+        message,
       });
     }
 
-    // 2B. Single Distribution Save (Backward Compatible)
-    if (action === 'save_distribution') {
+    // 4. Atomic Edit Existing Transaction via Single PostgreSQL Transaction RPC
+    if (action === 'edit_distribution') {
       const {
         distribution_id,
-        distribution_point_id,
-        warehouse_id,
         distribution_date,
-        distribution_type,
         remarks,
+        operator_id,
         operator_name,
         operator_email,
-        adjust_inventory,
+        client_request_id,
         items,
       } = payload || {};
 
-      if (!distribution_point_id || !distribution_date || !distribution_type) {
+      if (!distribution_id || !distribution_date || !Array.isArray(items)) {
         return NextResponse.json(
-          { error: 'Distribution Point, Date, and Stream Type are required.' },
+          { error: 'Distribution ID, date, and items are required.' },
           { status: 400 }
         );
       }
 
-      const result = await upsertSingleDistributionGroup(supabase, {
-        distribution_id,
-        distribution_point_id,
-        warehouse_id,
-        distribution_date,
-        distribution_type,
-        remarks,
-        operator_name,
-        operator_email,
-        adjust_inventory,
-        items,
+      const exactDateTimeStr = getSortableGmt6DateString(distribution_date);
+      const { displayDateTime: gmt6EditNow } = getGmt6NowParts();
+
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('rpc_edit_distribution', {
+        p_payload: {
+          distribution_id,
+          distribution_date,
+          remarks: remarks || null,
+          operator_id: operator_id || null,
+          operator_name: (operator_name || 'Unknown User').trim(),
+          operator_email: (operator_email || '').trim() || null,
+          exact_datetime: exactDateTimeStr,
+          gmt6_display: gmt6EditNow,
+          client_request_id: (client_request_id || '').trim() || null,
+          items,
+        },
       });
 
-      return NextResponse.json({
-        ok: true,
-        distribution_id: result.distribution_id,
-        message: result.updated
-          ? `Distribution report updated (${result.item_count} item(s), Edit #${result.edit_count}).`
-          : `Distribution report saved successfully (${result.item_count} item(s)).`,
-      });
-    }
-
-    // 3. Master-Password Protected Delete of a Saved Distribution Report
-    if (action === 'delete_distribution') {
-      const valid = await verifyMasterPassword(masterPassword);
-      if (!valid) {
+      if (rpcErr) {
         return NextResponse.json(
-          { error: 'Invalid master password. Delete blocked.' },
-          { status: 401 }
+          { error: rpcErr.message || 'Edit rolled back safely. No partial changes saved.' },
+          { status: 500 }
         );
       }
 
-      const { distribution_id, restore_inventory } = payload || {};
+      return NextResponse.json({
+        ok: true,
+        result: rpcRes,
+        txn_code: rpcRes?.txn_code || `DIST-${String(distribution_id).split('-')[0].toUpperCase()}`,
+        dp_name: rpcRes?.dp_name || 'Distribution Point',
+        distribution_date: rpcRes?.distribution_date || distribution_date,
+        message: rpcRes?.idempotent
+          ? 'Changes were already saved safely.'
+          : 'Transaction updated & stock balance adjusted successfully!',
+      });
+    }
+
+    // 5. Atomic Delete / Revert Transaction via Single PostgreSQL Transaction RPC
+    if (action === 'delete_distribution') {
+      const { distribution_id } = payload || {};
       if (!distribution_id) {
         return NextResponse.json({ error: 'Distribution ID is required.' }, { status: 400 });
       }
 
-      const { data: dist } = await supabase
-        .from('distributions')
-        .select('*')
-        .eq('id', distribution_id)
-        .maybeSingle();
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('rpc_delete_distribution', {
+        p_distribution_id: distribution_id,
+      });
 
-      if (dist && restore_inventory && dist.warehouse_id) {
-        const { data: oldItems } = await supabase
-          .from('distribution_items')
-          .select('product_id, quantity')
-          .eq('distribution_id', distribution_id);
-
-        const nowIso = new Date().toISOString();
-        for (const oi of oldItems || []) {
-          if (!oi.product_id || !oi.quantity) continue;
-          const { data: invRow } = await supabase
-            .from('inventory')
-            .select('id, quantity')
-            .eq('warehouse_id', dist.warehouse_id)
-            .eq('product_id', oi.product_id)
-            .maybeSingle();
-          if (invRow) {
-            await supabase
-              .from('inventory')
-              .update({
-                quantity: (invRow.quantity || 0) + oi.quantity,
-                last_updated: nowIso,
-              })
-              .eq('id', invRow.id);
-          }
-        }
+      if (rpcErr) {
+        return NextResponse.json(
+          { error: rpcErr.message || 'Delete rolled back safely.' },
+          { status: 500 }
+        );
       }
 
-      await supabase.from('distribution_items').delete().eq('distribution_id', distribution_id);
-      const { error } = await supabase.from('distributions').delete().eq('id', distribution_id);
-      if (error) throw error;
-
-      return NextResponse.json({ ok: true, message: 'Distribution report deleted permanently.' });
+      return NextResponse.json({
+        ok: true,
+        result: rpcRes,
+        txn_code: rpcRes?.txn_code || `DIST-${String(distribution_id).split('-')[0].toUpperCase()}`,
+        dp_name: rpcRes?.dp_name || 'Distribution Point',
+        distribution_date: rpcRes?.distribution_date || '',
+        message: 'Transaction deleted & warehouse stock restored.',
+      });
     }
 
     return NextResponse.json({ error: 'Unknown action.' }, { status: 400 });

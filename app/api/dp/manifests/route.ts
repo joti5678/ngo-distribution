@@ -14,8 +14,12 @@ function normalizeWorkers(rows: any[]) {
   return (rows || []).map((w) => {
     const hbTime = w.last_heartbeat ? new Date(w.last_heartbeat).getTime() : 0;
     const isFresh = hbTime > 0 && Math.abs(now - hbTime) < 90000;
-    const effectiveStatus: 'online' | 'busy' | 'offline' =
-      isFresh && w.status !== 'offline' ? (w.status === 'busy' ? 'busy' : 'online') : 'offline';
+    let effectiveStatus: 'online' | 'busy' | 'paused' | 'offline' = 'offline';
+    if (isFresh && w.status !== 'offline') {
+      if (w.status === 'busy') effectiveStatus = 'busy';
+      else if (w.status === 'paused' || w.is_paused) effectiveStatus = 'paused';
+      else effectiveStatus = 'online';
+    }
 
     return {
       worker_id: w.worker_id,
@@ -142,6 +146,184 @@ function matchManifestTypeUniversal(
   return null;
 }
 
+// Auto-route Uncategorized manifests into rule's target category AND auto-attach warehouse products
+async function runProductKeywordAutoAttach(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  options: { ruleId?: string; includeInactive?: boolean } = {}
+): Promise<{
+  manifestsRouted: number;
+  manifestsUpdated: number;
+  productsAttached: number;
+  skippedInactive: number;
+}> {
+  let rulesQuery = supabase
+    .from('manifest_product_keyword_rules')
+    .select('*')
+    .eq('is_active', true)
+    .order('sort_order', { ascending: true });
+
+  if (options.ruleId) {
+    rulesQuery = rulesQuery.eq('id', options.ruleId);
+  }
+
+  const [
+    { data: rules, error: rulesErr },
+    { data: allManifests },
+    { data: existingItems },
+    { data: allTypes },
+  ] = await Promise.all([
+    rulesQuery,
+    supabase.from('manifests').select('*'),
+    supabase.from('manifest_items').select('manifest_id, product_id, sort_order'),
+    supabase
+      .from('manifest_types')
+      .select('id, name, default_report_category, default_source_daily_report')
+      .eq('is_active', true),
+  ]);
+
+  if (rulesErr) throw rulesErr;
+  if (!rules || rules.length === 0) {
+    return { manifestsRouted: 0, manifestsUpdated: 0, productsAttached: 0, skippedInactive: 0 };
+  }
+
+  const typeByLowerName = new Map<string, any>();
+  for (const t of allTypes || []) {
+    if (t.name) typeByLowerName.set(String(t.name).trim().toLowerCase(), t);
+  }
+
+  const existingByManifest = new Map<string, Set<string>>();
+  const maxSortByManifest = new Map<string, number>();
+
+  for (const it of existingItems || []) {
+    if (!existingByManifest.has(it.manifest_id)) {
+      existingByManifest.set(it.manifest_id, new Set());
+    }
+    existingByManifest.get(it.manifest_id)!.add(it.product_id);
+    const curMax = maxSortByManifest.get(it.manifest_id) || 0;
+    maxSortByManifest.set(it.manifest_id, Math.max(curMax, Number(it.sort_order) || 0));
+  }
+
+  let manifestsRouted = 0;
+  let manifestsUpdated = 0;
+  let productsAttached = 0;
+  let skippedInactive = 0;
+
+  for (const m of allManifests || []) {
+    const manifestText = `${m.portal_manifest_name || ''} ${m.title || ''}`.toLowerCase();
+    const currentTypeName = String(m.manifest_type || '').trim();
+    const currentTypeLower = currentTypeName.toLowerCase();
+
+    const isActiveNow = computeIsActive(
+      m.valid_from,
+      m.valid_to,
+      m.status_override,
+      Boolean(m.is_active)
+    );
+
+    const attachedSet = existingByManifest.get(m.id) || new Set<string>();
+    const toAddProductIds: string[] = [];
+    let targetCategoryToAssign: string | null = null;
+    let anyKeywordMatched = false;
+
+    for (const rule of rules) {
+      const keywords: string[] = Array.isArray(rule.match_keywords) ? rule.match_keywords : [];
+      const matched = keywords.some((kw) => {
+        const clean = String(kw || '').trim().toLowerCase();
+        return clean.length > 0 && manifestText.includes(clean);
+      });
+
+      if (!matched) continue;
+
+      const ruleType = String(rule.apply_to_type || '').trim();
+      const ruleTypeLower = ruleType.toLowerCase();
+
+      // If rule specifies a category (e.g. "General NFI"):
+      // - Auto-route if manifest is Uncategorized
+      // - Attach if manifest is already in this category
+      // - Skip if manifest already belongs to a different category
+      if (ruleType && ruleTypeLower !== 'all') {
+        if (currentTypeLower && currentTypeLower !== ruleTypeLower) {
+          continue;
+        }
+        if (!currentTypeLower && !targetCategoryToAssign) {
+          targetCategoryToAssign = ruleType;
+        }
+      }
+
+      anyKeywordMatched = true;
+
+      const prodIds: string[] = Array.isArray(rule.product_ids) ? rule.product_ids : [];
+      for (const pid of prodIds) {
+        if (pid && !attachedSet.has(pid) && !toAddProductIds.includes(pid)) {
+          toAddProductIds.push(pid);
+        }
+      }
+    }
+
+    if (!anyKeywordMatched) continue;
+
+    if (!options.includeInactive && !isActiveNow) {
+      if (targetCategoryToAssign || toAddProductIds.length > 0) {
+        skippedInactive += 1;
+      }
+      continue;
+    }
+
+    // 1. Auto-route Uncategorized manifest into rule's target category
+    if (targetCategoryToAssign) {
+      const matchedTypeRow = typeByLowerName.get(targetCategoryToAssign.toLowerCase());
+      const patch: Record<string, any> = {
+        manifest_type: matchedTypeRow ? matchedTypeRow.name : targetCategoryToAssign,
+      };
+      if (
+        matchedTypeRow?.default_report_category &&
+        (!m.report_category || m.report_category === 'manual_only')
+      ) {
+        patch.report_category = matchedTypeRow.default_report_category;
+      }
+      if (matchedTypeRow?.default_source_daily_report && !m.source_daily_report_name) {
+        patch.source_daily_report_name = matchedTypeRow.default_source_daily_report;
+      }
+
+      const { error: routeErr } = await supabase
+        .from('manifests')
+        .update(patch)
+        .eq('id', m.id);
+      if (routeErr) throw routeErr;
+
+      manifestsRouted += 1;
+    }
+
+    // 2. Attach matched warehouse products
+    if (toAddProductIds.length > 0) {
+      let nextSort = maxSortByManifest.get(m.id) || attachedSet.size;
+      const rowsToInsert = toAddProductIds.map((pid) => {
+        nextSort += 1;
+        return {
+          manifest_id: m.id,
+          product_id: pid,
+          qty_per_hh: 1,
+          report_column_header: null,
+          target_qty: 0,
+          distributed_qty: 0,
+          sort_order: nextSort,
+        };
+      });
+
+      const { error: insErr } = await supabase.from('manifest_items').insert(rowsToInsert);
+      if (insErr) throw insErr;
+
+      manifestsUpdated += 1;
+      productsAttached += rowsToInsert.length;
+      for (const pid of toAddProductIds) attachedSet.add(pid);
+      existingByManifest.set(m.id, attachedSet);
+      maxSortByManifest.set(m.id, nextSort);
+    }
+  }
+
+  return { manifestsRouted, manifestsUpdated, productsAttached, skippedInactive };
+}
+
 export async function GET(req: NextRequest) {
   try {
     const supabase = getGdtAdminSupabase();
@@ -158,6 +340,7 @@ export async function GET(req: NextRequest) {
       { data: distributionPoints },
       { data: manifestTypes },
       { data: typeDefaultProducts },
+      { data: productKeywordRules },
       { data: products },
       { data: catalogReports },
       { data: manifests },
@@ -195,6 +378,11 @@ export async function GET(req: NextRequest) {
         .from('manifest_type_default_products')
         .select('*')
         .order('sort_order', { ascending: true }),
+      supabase
+        .from('manifest_product_keyword_rules')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: false }),
       supabase
         .from('products')
         .select('id, name, code, unit_type, product_type, status, sort_order')
@@ -258,6 +446,7 @@ export async function GET(req: NextRequest) {
         distribution_points: distributionPoints || [],
         manifest_types: manifestTypes || [],
         type_default_products: typeDefaultProducts || [],
+        product_keyword_rules: productKeywordRules || [],
         products: products || [],
         catalog_reports: catalogReports || [],
         manifests: manifests || [],
@@ -298,7 +487,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Delete access unlocked.' });
     }
 
-    // 1A. Trigger Integrated Smart Sync (with Multi-PC target_worker_id)
+    // 1A. Trigger Integrated Smart Sync
     if (action === 'trigger_smart_sync') {
       const {
         site_id,
@@ -343,7 +532,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1B. Trigger Whole HTML Catalog Sync Only (with Multi-PC target_worker_id)
+    // 1B. Trigger Whole HTML Catalog Sync Only
     if (action === 'trigger_catalog_sync') {
       const { site_id, target_worker_id, show_browser, record_video } = payload || {};
       if (!site_id) {
@@ -376,7 +565,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1C. Trigger Playwright Page-1 Validity & Target Sync Only (with Multi-PC target_worker_id)
+    // 1C. Trigger Playwright Page-1 Validity & Target Sync Only
     if (action === 'trigger_validity_sync') {
       const {
         site_id,
@@ -689,6 +878,256 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Manifest Type deleted.' });
     }
 
+    // 4B. Save or Create Name-Keyword -> Product Auto-Attach Rule
+    if (action === 'save_product_keyword_rule') {
+      const { id, rule_name, keywords_text, product_ids, apply_to_type, is_active } = payload || {};
+      if (!rule_name?.trim()) {
+        return NextResponse.json({ error: 'Rule name is required.' }, { status: 400 });
+      }
+      const match_keywords = String(keywords_text || '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+      const cleanProductIds = Array.from(
+        new Set((Array.isArray(product_ids) ? product_ids : []).filter(Boolean))
+      );
+
+      if (match_keywords.length === 0) {
+        return NextResponse.json(
+          { error: 'Enter at least one keyword from the manifest name.' },
+          { status: 400 }
+        );
+      }
+      if (cleanProductIds.length === 0) {
+        return NextResponse.json(
+          { error: 'Select at least one warehouse product to auto-attach.' },
+          { status: 400 }
+        );
+      }
+
+      const cleanApplyType =
+        apply_to_type && String(apply_to_type).trim() && String(apply_to_type) !== 'ALL'
+          ? String(apply_to_type).trim()
+          : null;
+
+      const rowPayload = {
+        rule_name: rule_name.trim(),
+        match_keywords,
+        product_ids: cleanProductIds,
+        apply_to_type: cleanApplyType,
+        is_active: is_active !== undefined ? Boolean(is_active) : true,
+        updated_at: new Date().toISOString(),
+      };
+
+      if (id) {
+        const { error } = await supabase
+          .from('manifest_product_keyword_rules')
+          .update(rowPayload)
+          .eq('id', id);
+        if (error) throw error;
+      } else {
+        const { count } = await supabase
+          .from('manifest_product_keyword_rules')
+          .select('*', { count: 'exact', head: true });
+        const { error } = await supabase.from('manifest_product_keyword_rules').insert({
+          ...rowPayload,
+          sort_order: (count || 0) + 1,
+        });
+        if (error) throw error;
+      }
+
+      return NextResponse.json({
+        ok: true,
+        message: 'Product auto-attach keyword rule saved.',
+      });
+    }
+
+    // 4C. Delete Name-Keyword Product Rule (Master Password Protected)
+    if (action === 'delete_product_keyword_rule') {
+      const valid = await verifyMasterPassword(masterPassword);
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Invalid master password. Delete blocked.' },
+          { status: 401 }
+        );
+      }
+      const { id } = payload || {};
+      const { error } = await supabase
+        .from('manifest_product_keyword_rules')
+        .delete()
+        .eq('id', id);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Product keyword rule deleted.' });
+    }
+
+    // 4D. Run Name-Keyword Product Auto-Attach & Category Auto-Route Rules immediately
+    if (action === 'apply_product_keyword_rules') {
+      const res = await runProductKeywordAutoAttach(supabase, {
+        ruleId: payload?.rule_id || undefined,
+        includeInactive: Boolean(payload?.include_inactive),
+      });
+
+      const parts: string[] = [];
+      if (res.manifestsRouted > 0) {
+        parts.push(`Routed ${res.manifestsRouted} manifest(s) to category`);
+      }
+      if (res.productsAttached > 0) {
+        parts.push(
+          `Attached ${res.productsAttached} product(s) across ${res.manifestsUpdated} manifest(s)`
+        );
+      }
+      if (res.skippedInactive > 0) {
+        parts.push(
+          `${res.skippedInactive} inactive match(es) skipped (tick "Include Inactive" to include them)`
+        );
+      }
+
+      const message =
+        parts.length > 0
+          ? `${parts.join(' • ')}.`
+          : 'No new active manifests matched (or all matching manifests already have this category & product).';
+
+      return NextResponse.json({
+        ok: true,
+        summary: res,
+        message,
+      });
+    }
+
+    // 4E. Drag & Drop Re-Route a Manifest to Another Category (Tab 3)
+    if (action === 'move_manifest_category') {
+      const { manifest_id, target_type_name } = payload || {};
+      if (!manifest_id) {
+        return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
+      }
+
+      const cleanTargetType =
+        target_type_name &&
+        String(target_type_name).trim() &&
+        String(target_type_name) !== 'UNCATEGORIZED'
+          ? String(target_type_name).trim()
+          : null;
+
+      const patch: Record<string, any> = {
+        manifest_type: cleanTargetType,
+      };
+
+      let targetTypeRow: any = null;
+      if (cleanTargetType) {
+        const { data: tRow } = await supabase
+          .from('manifest_types')
+          .select('*')
+          .ilike('name', cleanTargetType)
+          .maybeSingle();
+        targetTypeRow = tRow || null;
+
+        if (targetTypeRow) {
+          patch.manifest_type = targetTypeRow.name;
+          if (targetTypeRow.default_report_category) {
+            patch.report_category = targetTypeRow.default_report_category;
+          }
+          if (targetTypeRow.default_source_daily_report) {
+            patch.source_daily_report_name = targetTypeRow.default_source_daily_report;
+          }
+        }
+      }
+
+      const { error: updErr } = await supabase
+        .from('manifests')
+        .update(patch)
+        .eq('id', manifest_id);
+      if (updErr) throw updErr;
+
+      let addedDefaults = 0;
+      if (targetTypeRow?.id) {
+        const [{ count: existingCount }, { data: defProds }] = await Promise.all([
+          supabase
+            .from('manifest_items')
+            .select('id', { count: 'exact', head: true })
+            .eq('manifest_id', manifest_id),
+          supabase
+            .from('manifest_type_default_products')
+            .select('*')
+            .eq('manifest_type_id', targetTypeRow.id)
+            .order('sort_order', { ascending: true }),
+        ]);
+
+        if ((existingCount || 0) === 0 && defProds && defProds.length > 0) {
+          const rowsToInsert = defProds.map((dp: any, idx: number) => ({
+            manifest_id,
+            product_id: dp.product_id,
+            qty_per_hh: Number(dp.qty_per_hh) > 0 ? Number(dp.qty_per_hh) : 1,
+            report_column_header: dp.report_column_header || null,
+            target_qty: 0,
+            distributed_qty: 0,
+            sort_order: idx + 1,
+          }));
+          const { error: insErr } = await supabase.from('manifest_items').insert(rowsToInsert);
+          if (!insErr) addedDefaults = rowsToInsert.length;
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        message: cleanTargetType
+          ? `Moved to "${patch.manifest_type}"${
+              addedDefaults > 0 ? ` (+${addedDefaults} default product(s) added)` : ''
+            }.`
+          : 'Moved to Uncategorized.',
+      });
+    }
+
+    // 4F. Quick Add Product to Manifest (Tab 3 Collapsible Panel)
+    if (action === 'quick_add_manifest_product') {
+      const { manifest_id, product_id } = payload || {};
+      if (!manifest_id || !product_id) {
+        return NextResponse.json(
+          { error: 'Manifest ID and Product ID are required.' },
+          { status: 400 }
+        );
+      }
+
+      const { data: existing } = await supabase
+        .from('manifest_items')
+        .select('id')
+        .eq('manifest_id', manifest_id)
+        .eq('product_id', product_id)
+        .maybeSingle();
+
+      if (existing) {
+        return NextResponse.json({ ok: true, message: 'Product is already linked to this manifest.' });
+      }
+
+      const { count } = await supabase
+        .from('manifest_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('manifest_id', manifest_id);
+
+      const { error } = await supabase.from('manifest_items').insert({
+        manifest_id,
+        product_id,
+        qty_per_hh: 1,
+        report_column_header: null,
+        target_qty: 0,
+        distributed_qty: 0,
+        sort_order: (count || 0) + 1,
+      });
+      if (error) throw error;
+
+      return NextResponse.json({ ok: true, message: 'Product added to manifest.' });
+    }
+
+    // 4G. Quick Remove Product from Manifest (Tab 3 Collapsible Panel)
+    if (action === 'quick_remove_manifest_product') {
+      const { item_id } = payload || {};
+      if (!item_id) {
+        return NextResponse.json({ error: 'Item ID is required.' }, { status: 400 });
+      }
+      const { error } = await supabase.from('manifest_items').delete().eq('id', item_id);
+      if (error) throw error;
+      return NextResponse.json({ ok: true, message: 'Product removed from manifest.' });
+    }
+
     // 5. Apply Universal Routing Rules across ALL functionalities
     if (action === 'apply_universal_rules') {
       const mode: 'fill_missing' | 'resync_pending' =
@@ -868,10 +1307,23 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      // Also apply Manifest-Name Keyword -> Category Auto-Route & Product Auto-Attach Rules
+      const kwProdRes = await runProductKeywordAutoAttach(supabase, { includeInactive });
+
       return NextResponse.json({
         ok: true,
-        summary: { updatedCampDp, updatedType, populatedProducts, updatedCatalogLinks },
-        message: `Universal rules applied globally! Master Camp/DP: ${updatedCampDp}, Types: ${updatedType}, Default Products: ${populatedProducts}, Live Catalog Links: ${updatedCatalogLinks}.`,
+        summary: {
+          updatedCampDp,
+          updatedType: updatedType + kwProdRes.manifestsRouted,
+          populatedProducts,
+          updatedCatalogLinks,
+          keywordProductsAttached: kwProdRes.productsAttached,
+        },
+        message: `Universal rules applied! Camp/DP: ${updatedCampDp}, Types: ${
+          updatedType + kwProdRes.manifestsRouted
+        }, Type Defaults: ${populatedProducts}, Keyword Products: +${
+          kwProdRes.productsAttached
+        }, Live Catalog: ${updatedCatalogLinks}.`,
       });
     }
 

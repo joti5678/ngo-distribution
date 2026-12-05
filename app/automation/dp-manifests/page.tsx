@@ -2,6 +2,11 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import CategoryGlanceBoard from './components/CategoryGlanceBoard';
+import ProductKeywordRulesPanel, {
+  ProductKeywordRuleItem,
+} from './components/ProductKeywordRulesPanel';
+import ManifestAlignmentPanel from './components/ManifestAlignmentPanel';
 
 interface PortalItem {
   id: string;
@@ -268,13 +273,13 @@ const CATEGORY_LABELS: Record<
   single_product: {
     label: 'Type 1: Single Count -> 1 Product',
     short: 'Single Product',
-    desc: 'Report shows total HH count (e.g. LPG Refill Daily) — multiplies by 1 warehouse product.',
+    desc: 'Report shows total HH count (e.g. LPG Refill Daily) — maps to 1 warehouse product.',
     badge: 'bg-indigo-50 text-indigo-800 border-indigo-200',
   },
   kit_multiplier: {
     label: 'Type 2: Single Count -> Multi-Product Kit',
     short: 'Kit Multiplier',
-    desc: 'Report shows distribution count — multiplies across all kit products by Qty per HH.',
+    desc: 'Report shows distribution count — applies across all kit products.',
     badge: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   },
   column_mapped: {
@@ -295,7 +300,9 @@ export default function DpMasterManifestsPage() {
   const defaultWorkerInitialized = useRef(false);
 
   const [loading, setLoading] = useState(true);
-  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'registry' | 'routing'>('registry');
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<
+    'registry' | 'routing' | 'category_board' | 'alignment'
+  >('registry');
   const [todayDhaka, setTodayDhaka] = useState<string>('');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
   const [onlineWorkerCount, setOnlineWorkerCount] = useState<number>(0);
@@ -312,6 +319,7 @@ export default function DpMasterManifestsPage() {
   const [dps, setDps] = useState<DpItem[]>([]);
   const [manifestTypes, setManifestTypes] = useState<ManifestTypeItem[]>([]);
   const [typeDefaultProducts, setTypeDefaultProducts] = useState<TypeDefaultProductItem[]>([]);
+  const [productKeywordRules, setProductKeywordRules] = useState<ProductKeywordRuleItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [catalogReports, setCatalogReports] = useState<CatalogReportItem[]>([]);
   const [manifests, setManifests] = useState<MasterManifest[]>([]);
@@ -365,7 +373,7 @@ export default function DpMasterManifestsPage() {
   const [typeProductSearch, setTypeProductSearch] = useState<string>('');
   const [savingTypeRule, setSavingTypeRule] = useState<boolean>(false);
 
-  // Interactive Text Extractor
+  // Interactive Text Extractor (Section B)
   const [sampleManifestId, setSampleManifestId] = useState<string>('');
   const [selectedSnippet, setSelectedSnippet] = useState<string>('');
 
@@ -407,7 +415,7 @@ export default function DpMasterManifestsPage() {
   const [deletePasswordSession, setDeletePasswordSession] = useState<string>('');
   const [deleteUnlocked, setDeleteUnlocked] = useState<boolean>(false);
   const [deleteTarget, setDeleteTarget] = useState<{
-    kind: 'manifest' | 'manifest_type';
+    kind: 'manifest' | 'manifest_type' | 'product_keyword_rule';
     id: string;
     label: string;
   } | null>(null);
@@ -451,6 +459,7 @@ export default function DpMasterManifestsPage() {
       setDps(data.distribution_points || []);
       setManifestTypes(data.manifest_types || []);
       setTypeDefaultProducts(data.type_default_products || []);
+      setProductKeywordRules(data.product_keyword_rules || []);
       setProducts(data.products || []);
       setCatalogReports(data.catalog_reports || []);
       setManifests(data.manifests || []);
@@ -545,6 +554,11 @@ export default function DpMasterManifestsPage() {
   const beneficiaryReportsForScanSite = catalogReports.filter(
     (r) => r.site_id === scanSiteId && r.report_name.toLowerCase().includes('beneficiary')
   );
+
+  // Unlinked manual manifest counter for Tab 4 badge
+  const unlinkedManualCount = manifests.filter(
+    (m) => !m.portal_site_id || !m.portal_manifest_name
+  ).length;
 
   // Enrich manifests dynamically based on chosen Specific Date OR Whole Month
   const enrichedManifests = manifests.map((m) => ({
@@ -682,7 +696,7 @@ export default function DpMasterManifestsPage() {
     });
   };
 
-  // --- INTEGRATED SYNC HANDLERS (MULTI-PC AWARE) ---
+  // --- INTEGRATED SYNC HANDLERS ---
   const ensureWorkerReady = (): boolean => {
     if (workerStatus === 'offline') {
       showNotice(
@@ -831,10 +845,7 @@ export default function DpMasterManifestsPage() {
           show_browser: showBrowser,
         });
         setActiveJobIds(res.job_ids || (res.job?.id ? [res.job.id] : []));
-        showNotice(
-          'ok',
-          `Refreshing ${activeNames.length} active manifest(s) (${periodLabel})...`
-        );
+        showNotice('ok', `Refreshing ${activeNames.length} active manifest(s) (${periodLabel})...`);
       } catch (err: any) {
         showNotice('err', err.message);
       }
@@ -934,7 +945,7 @@ export default function DpMasterManifestsPage() {
         keywords_text: typeKeywordsInput,
         default_report_category: typeDefaultCatInput,
         default_source_daily_report: typeDefaultReportInput,
-        default_products: typeDefaultProdRows,
+        default_products: typeDefaultProdRows.map((r) => ({ ...r, qty_per_hh: 1 })),
       });
       await fetchData();
       resetTypeRuleForm();
@@ -960,6 +971,80 @@ export default function DpMasterManifestsPage() {
       showNotice('err', err.message);
     } finally {
       setApplyingRules(false);
+    }
+  };
+
+  // Tab 2 Section C: Product Keyword Auto-Attach & Auto-Route Handlers
+  const handleSaveProductKeywordRule = async (payload: {
+    id: string | null;
+    rule_name: string;
+    keywords_text: string;
+    product_ids: string[];
+    apply_to_type: string | null;
+  }) => {
+    try {
+      const res = await callApi('save_product_keyword_rule', payload);
+      await fetchData();
+      showNotice('ok', res.message);
+      return res.message as string;
+    } catch (err: any) {
+      showNotice('err', err.message);
+      throw err;
+    }
+  };
+
+  const handleApplyProductKeywordRules = async (ruleId?: string, includeInactive?: boolean) => {
+    try {
+      const res = await callApi('apply_product_keyword_rules', {
+        rule_id: ruleId || undefined,
+        include_inactive: Boolean(includeInactive),
+      });
+      await fetchData();
+      showNotice('ok', res.message);
+      return res.message as string;
+    } catch (err: any) {
+      showNotice('err', err.message);
+      throw err;
+    }
+  };
+
+  // Tab 3: Category Glance Board Handlers
+  const handleMoveManifestCategory = async (
+    manifestId: string,
+    targetTypeName: string | null
+  ) => {
+    try {
+      const res = await callApi('move_manifest_category', {
+        manifest_id: manifestId,
+        target_type_name: targetTypeName || 'UNCATEGORIZED',
+      });
+      await fetchData();
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  const handleQuickAddManifestProduct = async (manifestId: string, productId: string) => {
+    try {
+      const res = await callApi('quick_add_manifest_product', {
+        manifest_id: manifestId,
+        product_id: productId,
+      });
+      await fetchData();
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
+  const handleQuickRemoveManifestProduct = async (itemId: string) => {
+    try {
+      const res = await callApi('quick_remove_manifest_product', { item_id: itemId });
+      await fetchData();
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
     }
   };
 
@@ -1031,12 +1116,9 @@ export default function DpMasterManifestsPage() {
       setFormProductRules(
         defProds.map((dp) => ({
           product_id: dp.product_id,
-          qty_per_hh: Number(dp.qty_per_hh) || 1,
+          qty_per_hh: 1,
           report_column_header: dp.report_column_header || '',
-          target_qty:
-            typeRow.default_report_category === 'column_mapped'
-              ? 0
-              : Math.round((formTargetTotal || 0) * (Number(dp.qty_per_hh) || 1)),
+          target_qty: 0,
         }))
       );
     }
@@ -1066,7 +1148,7 @@ export default function DpMasterManifestsPage() {
         report_category: formReportCategory,
         source_daily_report_name: formSourceDailyReport || null,
         target_total: formTargetTotal,
-        items: formProductRules,
+        items: formProductRules.map((it) => ({ ...it, qty_per_hh: Number(it.qty_per_hh) || 1 })),
       });
       await fetchData();
       setEditModalOpen(false);
@@ -1109,7 +1191,7 @@ export default function DpMasterManifestsPage() {
 
   // Protected Delete Modal Handlers
   const openDeleteModal = (target: {
-    kind: 'manifest' | 'manifest_type';
+    kind: 'manifest' | 'manifest_type' | 'product_keyword_rule';
     id: string;
     label: string;
   }) => {
@@ -1143,7 +1225,11 @@ export default function DpMasterManifestsPage() {
     setDeleteSubmitting(true);
     try {
       const actionName =
-        deleteTarget.kind === 'manifest_type' ? 'delete_manifest_type' : 'delete_manifest';
+        deleteTarget.kind === 'manifest_type'
+          ? 'delete_manifest_type'
+          : deleteTarget.kind === 'product_keyword_rule'
+          ? 'delete_product_keyword_rule'
+          : 'delete_manifest';
       const res = await callApi(
         actionName,
         { id: deleteTarget.id },
@@ -1295,7 +1381,7 @@ export default function DpMasterManifestsPage() {
               DP Master Manifest Registry &amp; Integrated Sync Hub
             </h1>
             <p className="text-xs text-slate-500">
-              One-click Smart Sync (HTML Catalog + Validity), Multi-PC worker routing, Universal Auto-Routing, and dynamic Date/Month validity
+              Smart Sync, Universal Auto-Routing, Name-Keyword Product Auto-Attach, Category Drag-Drop Board &amp; Manual-to-Auto Alignment
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1364,7 +1450,7 @@ export default function DpMasterManifestsPage() {
           </div>
         )}
 
-        {/* Workspace Tabs */}
+        {/* Workspace 4-Tab Navigation */}
         <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
           <button
             type="button"
@@ -1386,14 +1472,146 @@ export default function DpMasterManifestsPage() {
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
             }`}
           >
-            2. Universal Auto-Routing &amp; Default Products ({manifestTypes.length} Types)
+            2. Universal Auto-Routing &amp; Product Rules ({manifestTypes.length} Types •{' '}
+            {productKeywordRules.length} Keyword Rules)
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveWorkspaceTab('category_board')}
+            className={`px-4 py-2 text-sm font-bold rounded-lg transition ${
+              activeWorkspaceTab === 'category_board'
+                ? 'bg-emerald-600 text-white'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            3. Category Board (At-a-Glance &amp; Drag-Drop)
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveWorkspaceTab('alignment')}
+            className={`px-4 py-2 text-sm font-bold rounded-lg transition inline-flex items-center gap-2 ${
+              activeWorkspaceTab === 'alignment'
+                ? 'bg-violet-600 text-white shadow-xs'
+                : 'bg-white border border-violet-200 text-violet-900 hover:bg-violet-50'
+            }`}
+          >
+            <span>4. Manifest Alignment (Manual → Auto)</span>
+            <span
+              className={`text-[11px] font-black px-2 py-0.5 rounded-full ${
+                activeWorkspaceTab === 'alignment'
+                  ? 'bg-white text-violet-700'
+                  : unlinkedManualCount > 0
+                  ? 'bg-amber-500 text-white'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {unlinkedManualCount}
+            </span>
           </button>
         </div>
+
+        {/* SHARED DATE & MONTH VALIDITY SWITCHER (Visible for Tab 1 & Tab 3) */}
+        {(activeWorkspaceTab === 'registry' || activeWorkspaceTab === 'category_board') && (
+          <div className="bg-white border border-emerald-200 rounded-xl p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-xs font-extrabold uppercase text-emerald-900">
+                Active Status Period:
+              </span>
+              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setValidityMode('date')}
+                  className={`px-3 py-1 rounded-md font-bold transition ${
+                    validityMode === 'date'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  Specific Date
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setValidityMode('month')}
+                  className={`px-3 py-1 rounded-md font-bold transition ${
+                    validityMode === 'month'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  Whole Month
+                </button>
+              </div>
+
+              {validityMode === 'date' ? (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="date"
+                    value={selectedDate}
+                    onChange={(e) => setSelectedDate(e.target.value)}
+                    className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
+                  />
+                  {todayDhaka && selectedDate !== todayDhaka && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDate(todayDhaka)}
+                      className="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+                    >
+                      Today ({todayDhaka})
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="month"
+                    value={selectedMonth}
+                    onChange={(e) => setSelectedMonth(e.target.value)}
+                    className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
+                  />
+                  <span className="text-[11px] text-emerald-800 font-semibold">
+                    Valid anytime in {getMonthBounds(selectedMonth).label}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-slate-400 font-semibold mr-1">Active by Portal:</span>
+              {portalBreakdown.map((pb) => (
+                <button
+                  key={pb.id}
+                  type="button"
+                  onClick={() => setPortalFilter(portalFilter === pb.id ? 'ALL' : pb.id)}
+                  className={`px-2.5 py-1 rounded-full font-bold border transition ${
+                    portalFilter === pb.id
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'
+                  }`}
+                >
+                  {pb.name}: {pb.active} Active / {pb.inactive} Inact.
+                </button>
+              ))}
+              {manualOnlyAll.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setPortalFilter(portalFilter === 'MANUAL' ? 'ALL' : 'MANUAL')}
+                  className={`px-2.5 py-1 rounded-full font-bold border transition ${
+                    portalFilter === 'MANUAL'
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                  }`}
+                >
+                  Manual: {manualOnlyActive} Active
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* TAB 1: CAMP / DP GROUPED REGISTRY + INTEGRATED SYNC HUB */}
         {activeWorkspaceTab === 'registry' && (
           <div className="space-y-4">
-            {/* INTEGRATED SYNC HUB (Multi-PC Target PC + 3 Sync Modes) */}
+            {/* INTEGRATED SYNC HUB */}
             <div className="bg-white border-2 border-indigo-200 rounded-xl p-4 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -1405,7 +1623,6 @@ export default function DpMasterManifestsPage() {
                   </p>
                 </div>
 
-                {/* Multi-PC Target Selector + Catalog Timestamp + Show Browser */}
                 <div className="flex flex-wrap items-center gap-2.5 text-xs">
                   <div className="flex items-center gap-1.5">
                     <span className="font-bold text-slate-600">Target PC:</span>
@@ -1443,7 +1660,6 @@ export default function DpMasterManifestsPage() {
                 </div>
               </div>
 
-              {/* 3 Sync Mode Selector Tabs */}
               <div className="flex flex-wrap gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200">
                 <button
                   type="button"
@@ -1480,7 +1696,6 @@ export default function DpMasterManifestsPage() {
                 </button>
               </div>
 
-              {/* Mode 1: Smart Sync Controls */}
               {syncModeTab === 'smart' && (
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <select
@@ -1538,7 +1753,6 @@ export default function DpMasterManifestsPage() {
                 </div>
               )}
 
-              {/* Mode 2: Manifest Validity Only Controls */}
               {syncModeTab === 'validity_only' && (
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <select
@@ -1615,7 +1829,6 @@ export default function DpMasterManifestsPage() {
                 </div>
               )}
 
-              {/* Mode 3: Whole Catalog HTML Only Controls */}
               {syncModeTab === 'catalog_only' && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1700,107 +1913,17 @@ export default function DpMasterManifestsPage() {
               )}
             </div>
 
-            {/* DYNAMIC DATE & WHOLE MONTH VALIDITY SWITCHER BAR */}
-            <div className="bg-white border border-emerald-200 rounded-xl p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="text-xs font-extrabold uppercase text-emerald-900">
-                  Active Status Period:
-                </span>
-                <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setValidityMode('date')}
-                    className={`px-3 py-1 rounded-md font-bold transition ${
-                      validityMode === 'date'
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : 'text-slate-700 hover:bg-white'
-                    }`}
-                  >
-                    Specific Date
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setValidityMode('month')}
-                    className={`px-3 py-1 rounded-md font-bold transition ${
-                      validityMode === 'month'
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : 'text-slate-700 hover:bg-white'
-                    }`}
-                  >
-                    Whole Month
-                  </button>
-                </div>
-
-                {validityMode === 'date' ? (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="date"
-                      value={selectedDate}
-                      onChange={(e) => setSelectedDate(e.target.value)}
-                      className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
-                    />
-                    {todayDhaka && selectedDate !== todayDhaka && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedDate(todayDhaka)}
-                        className="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
-                      >
-                        Today ({todayDhaka})
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="month"
-                      value={selectedMonth}
-                      onChange={(e) => setSelectedMonth(e.target.value)}
-                      className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
-                    />
-                    <span className="text-[11px] text-emerald-800 font-semibold">
-                      Valid anytime in {getMonthBounds(selectedMonth).label}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <span className="text-slate-400 font-semibold mr-1">Active by Portal:</span>
-                {portalBreakdown.map((pb) => (
-                  <button
-                    key={pb.id}
-                    type="button"
-                    onClick={() => setPortalFilter(portalFilter === pb.id ? 'ALL' : pb.id)}
-                    className={`px-2.5 py-1 rounded-full font-bold border transition ${
-                      portalFilter === pb.id
-                        ? 'bg-indigo-600 text-white border-indigo-600'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'
-                    }`}
-                  >
-                    {pb.name}: {pb.active} Active / {pb.inactive} Inact.
-                  </button>
-                ))}
-                {manualOnlyAll.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setPortalFilter(portalFilter === 'MANUAL' ? 'ALL' : 'MANUAL')}
-                    className={`px-2.5 py-1 rounded-full font-bold border transition ${
-                      portalFilter === 'MANUAL'
-                        ? 'bg-emerald-600 text-white border-emerald-600'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
-                    }`}
-                  >
-                    Manual: {manualOnlyActive} Active
-                  </button>
-                )}
-              </div>
-            </div>
-
             {/* KPI Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="bg-white border border-emerald-200 rounded-xl p-3.5 shadow-sm">
                 <span className="text-[11px] font-semibold text-emerald-700 uppercase">
-                  Active ({portalFilter === 'ALL' ? 'All Portals' : portalFilter === 'MANUAL' ? 'Manual' : siteNameById(portalFilter)} • {periodLabel})
+                  Active (
+                  {portalFilter === 'ALL'
+                    ? 'All Portals'
+                    : portalFilter === 'MANUAL'
+                    ? 'Manual'
+                    : siteNameById(portalFilter)}{' '}
+                  • {periodLabel})
                 </span>
                 <p className="text-2xl font-extrabold text-emerald-900 mt-1">{activeTotalCount}</p>
               </div>
@@ -2175,7 +2298,7 @@ export default function DpMasterManifestsPage() {
                                                 {m.report_category === 'column_mapped' &&
                                                 it.report_column_header
                                                   ? ` [Col: ${it.report_column_header}]`
-                                                  : ` (×${it.qty_per_hh})`}
+                                                  : ''}
                                               </span>
                                             );
                                           })
@@ -2284,16 +2407,16 @@ export default function DpMasterManifestsPage() {
           </div>
         )}
 
-        {/* TAB 2: UNIVERSAL AUTO-ROUTING SETTINGS & DEFAULT PRODUCTS */}
+        {/* TAB 2: UNIVERSAL AUTO-ROUTING SETTINGS, TYPE DEFAULTS & KEYWORD PRODUCT RULES */}
         {activeWorkspaceTab === 'routing' && (
-          <div className="space-y-5">
+          <div className="space-y-6">
             <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-sm font-bold text-indigo-950">
                   Universal Routing Engine (Rearranges Both Master Manifests &amp; DP Live Catalog)
                 </h2>
                 <p className="text-xs text-indigo-800 mt-0.5">
-                  Configure Camp → DP mapping and Manifest Type keywords + default warehouse products below, then apply globally.
+                  Configure Camp → DP mapping, Manifest Type rules, and Name-Keyword Auto-Product rules below, then apply globally.
                 </p>
               </div>
               <button
@@ -2493,7 +2616,7 @@ export default function DpMasterManifestsPage() {
                                     {t.default_report_category === 'column_mapped' &&
                                     dp.report_column_header
                                       ? ` [${dp.report_column_header}]`
-                                      : ` ×${dp.qty_per_hh}`}
+                                      : ''}
                                   </span>
                                 );
                               })
@@ -2692,6 +2815,7 @@ export default function DpMasterManifestsPage() {
                     </div>
                   )}
 
+                  {/* Default Warehouse Products (Product Name Only — No Default Qty) */}
                   <div className="space-y-2.5 pt-1">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-1">
                       <span className="text-xs font-extrabold uppercase text-slate-600">
@@ -2722,7 +2846,7 @@ export default function DpMasterManifestsPage() {
 
                     {typeDefaultProdRows.length === 0 ? (
                       <p className="text-[11px] text-slate-400 italic">
-                        No default products added yet. Add products here so every manifest of this type gets them automatically.
+                        No default products added yet. (For mixed types like General NFI, leave empty here and use Section C below!)
                       </p>
                     ) : (
                       <div className="space-y-2">
@@ -2731,7 +2855,13 @@ export default function DpMasterManifestsPage() {
                             key={idx}
                             className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
                           >
-                            <div className="sm:col-span-6">
+                            <div
+                              className={
+                                typeDefaultCatInput === 'column_mapped'
+                                  ? 'sm:col-span-6'
+                                  : 'sm:col-span-10'
+                              }
+                            >
                               <label className="block text-[10px] font-bold text-slate-500 mb-1">
                                 Warehouse Product
                               </label>
@@ -2764,7 +2894,7 @@ export default function DpMasterManifestsPage() {
                               </select>
                             </div>
 
-                            {typeDefaultCatInput === 'column_mapped' ? (
+                            {typeDefaultCatInput === 'column_mapped' && (
                               <div className="sm:col-span-4">
                                 <label className="block text-[10px] font-bold text-purple-700 mb-1">
                                   Report Column Header
@@ -2783,31 +2913,6 @@ export default function DpMasterManifestsPage() {
                                   }
                                   placeholder="e.g., 4.5L, 5L, 6L"
                                   className="w-full px-2 py-1.5 border border-purple-300 rounded-lg bg-white"
-                                />
-                              </div>
-                            ) : (
-                              <div className="sm:col-span-4">
-                                <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                                  Default Qty per HH
-                                </label>
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  min="0.5"
-                                  value={row.qty_per_hh}
-                                  onChange={(e) =>
-                                    setTypeDefaultProdRows((prev) =>
-                                      prev.map((r, i) =>
-                                        i === idx
-                                          ? {
-                                              ...r,
-                                              qty_per_hh: parseFloat(e.target.value || '1') || 1,
-                                            }
-                                          : r
-                                      )
-                                    )
-                                  }
-                                  className="w-full px-2 py-1.5 border border-slate-300 rounded-lg bg-white"
                                 />
                               </div>
                             )}
@@ -2854,7 +2959,58 @@ export default function DpMasterManifestsPage() {
                 </form>
               </div>
             </div>
+
+            {/* Section C: Manifest Name Keyword -> Auto-Route Category & Auto-Attach Warehouse Products */}
+            <ProductKeywordRulesPanel
+              rules={productKeywordRules}
+              manifests={manifests}
+              manifestTypes={manifestTypes}
+              products={products}
+              onSaveRule={handleSaveProductKeywordRule}
+              onDeleteRule={(id, ruleName) =>
+                openDeleteModal({ kind: 'product_keyword_rule', id, label: ruleName })
+              }
+              onApplyRules={handleApplyProductKeywordRules}
+            />
           </div>
+        )}
+
+        {/* TAB 3: AT-A-GLANCE CATEGORY BOARD WITH DRAG-AND-DROP & COLLAPSIBLE PRODUCTS */}
+        {activeWorkspaceTab === 'category_board' && (
+          <CategoryGlanceBoard
+            manifests={portalScopedManifests}
+            manifestTypes={manifestTypes}
+            products={products}
+            dps={dps}
+            sites={sites}
+            periodLabel={periodLabel}
+            onMoveCategory={handleMoveManifestCategory}
+            onQuickAddProduct={handleQuickAddManifestProduct}
+            onQuickRemoveProduct={handleQuickRemoveManifestProduct}
+            onOpenEditModal={(manifestId) => {
+              const found = manifests.find((x) => x.id === manifestId) || null;
+              if (found) openEditModal(found);
+            }}
+            onOpenDeleteModal={(manifestId, title) =>
+              openDeleteModal({ kind: 'manifest', id: manifestId, label: title })
+            }
+            onQuickApprove={(manifestId) => handleQuickApprove([manifestId])}
+          />
+        )}
+
+        {/* TAB 4: MANIFEST ALIGNMENT (MANUAL -> AUTO-SCANNED GDT MERGE & DIRECT LINK) */}
+        {activeWorkspaceTab === 'alignment' && (
+          <ManifestAlignmentPanel
+            manifests={manifests}
+            manifestItems={manifestItems}
+            sites={sites}
+            dps={dps}
+            products={products}
+            catalogReports={catalogReports}
+            onAligned={async () => {
+              await fetchData();
+            }}
+          />
         )}
       </div>
 
@@ -2874,7 +3030,7 @@ export default function DpMasterManifestsPage() {
                   Apply Universal Auto-Routing Rules Globally
                 </h3>
                 <p className="text-xs text-indigo-800 mt-0.5">
-                  Rearranges unassigned items across BOTH Master Manifests &amp; DP Live Catalog
+                  Applies Camp → DP, Manifest Types, Type Defaults &amp; Name-Keyword Product Rules globally
                 </p>
               </div>
               <button
@@ -2906,7 +3062,7 @@ export default function DpMasterManifestsPage() {
                       Safe Fill Missing Only (Recommended)
                     </div>
                     <p className="text-slate-600 mt-0.5">
-                      Fills empty Camp, DP, Manifest Type, adds Default Products to manifests with 0 products, and maps Unassigned links in DP Live Catalog. Never overwrites manual edits.
+                      Fills empty Camp, DP, Manifest Type, attaches Default &amp; Keyword-matched Products, and maps Unassigned links in DP Live Catalog.
                     </p>
                   </div>
                 </div>
@@ -2932,7 +3088,7 @@ export default function DpMasterManifestsPage() {
                       Re-Sync All Pending Review &amp; Live Catalog Links
                     </div>
                     <p className="text-slate-600 mt-0.5">
-                      Re-evaluates Camp, DP, Manifest Type &amp; Category on all unapproved manifests and refreshes all DP Live Catalog camp links using your latest rules. Approved manifests stay untouched.
+                      Re-evaluates Camp, DP, Manifest Type, Category &amp; Keyword Products on unapproved manifests. Approved manifests keep manual overrides.
                     </p>
                   </div>
                 </div>
@@ -2969,7 +3125,7 @@ export default function DpMasterManifestsPage() {
         </div>
       )}
 
-      {/* Modal 2: Review & Edit Manifest */}
+      {/* Modal 2: Review & Edit Manifest (Clean Product Selector without Default Qty) */}
       {editModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-4"
@@ -3240,7 +3396,8 @@ export default function DpMasterManifestsPage() {
                         }
                         className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
                       >
-                        Load &ldquo;{matchedFormTypeRow.name}&rdquo; Defaults ({matchedFormTypeDefaults.length})
+                        Load &ldquo;{matchedFormTypeRow.name}&rdquo; Defaults (
+                        {matchedFormTypeDefaults.length})
                       </button>
                     )}
                     <input
@@ -3259,7 +3416,7 @@ export default function DpMasterManifestsPage() {
                             product_id: '',
                             qty_per_hh: 1,
                             report_column_header: '',
-                            target_qty: formTargetTotal || 0,
+                            target_qty: 0,
                           },
                         ])
                       }
@@ -3281,7 +3438,13 @@ export default function DpMasterManifestsPage() {
                         key={idx}
                         className="p-3 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-12 gap-2 items-end text-xs"
                       >
-                        <div className="md:col-span-5">
+                        <div
+                          className={
+                            formReportCategory === 'column_mapped'
+                              ? 'md:col-span-6'
+                              : 'md:col-span-10'
+                          }
+                        >
                           <label className="block text-[10px] font-bold text-slate-500 mb-1">
                             Warehouse Product *
                           </label>
@@ -3314,8 +3477,8 @@ export default function DpMasterManifestsPage() {
                           </select>
                         </div>
 
-                        {formReportCategory === 'column_mapped' ? (
-                          <div className="md:col-span-3">
+                        {formReportCategory === 'column_mapped' && (
+                          <div className="md:col-span-4">
                             <label className="block text-[10px] font-bold text-purple-700 mb-1">
                               Report Column Header *
                             </label>
@@ -3333,56 +3496,7 @@ export default function DpMasterManifestsPage() {
                               className="w-full px-2.5 py-1.5 border border-purple-300 rounded-lg bg-white"
                             />
                           </div>
-                        ) : (
-                          <div className="md:col-span-2">
-                            <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                              Qty per HH
-                            </label>
-                            <input
-                              type="number"
-                              step="0.5"
-                              min="0.5"
-                              value={row.qty_per_hh}
-                              onChange={(e) =>
-                                setFormProductRules((prev) =>
-                                  prev.map((r, i) =>
-                                    i === idx
-                                      ? { ...r, qty_per_hh: parseFloat(e.target.value || '1') || 1 }
-                                      : r
-                                  )
-                                )
-                              }
-                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
-                            />
-                          </div>
                         )}
-
-                        <div
-                          className={
-                            formReportCategory === 'column_mapped'
-                              ? 'md:col-span-2'
-                              : 'md:col-span-3'
-                          }
-                        >
-                          <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                            Target Qty
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            value={row.target_qty}
-                            onChange={(e) =>
-                              setFormProductRules((prev) =>
-                                prev.map((r, i) =>
-                                  i === idx
-                                    ? { ...r, target_qty: parseInt(e.target.value || '0', 10) || 0 }
-                                    : r
-                                )
-                              )
-                            }
-                            className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
-                          />
-                        </div>
 
                         <div className="md:col-span-2 flex items-center justify-end gap-1">
                           <button
@@ -3488,7 +3602,12 @@ export default function DpMasterManifestsPage() {
                   {deleteStep === 1 ? 'Step 1: Master Password' : 'Step 2: Final Confirmation'}
                 </span>
                 <h3 className="text-base font-bold text-rose-950 mt-1">
-                  Delete {deleteTarget.kind === 'manifest_type' ? 'Manifest Type' : 'Manifest'}{' '}
+                  Delete{' '}
+                  {deleteTarget.kind === 'manifest_type'
+                    ? 'Manifest Type'
+                    : deleteTarget.kind === 'product_keyword_rule'
+                    ? 'Product Keyword Rule'
+                    : 'Manifest'}{' '}
                   Permanently
                 </h3>
                 <p className="text-xs text-rose-800 mt-0.5 [overflow-wrap:anywhere]">

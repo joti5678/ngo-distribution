@@ -2,6 +2,24 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import { createClient } from '@supabase/supabase-js';
+import DistributionHistorySection, {
+  HistoryDistributionRecord,
+  formatDisplayDate,
+  formatStoredWallTime,
+  getDisplayUserName,
+  getStreamBadgeClass,
+} from './components/DistributionHistorySection';
+import ReportSubmitModals, {
+  ActionSuccessInfo,
+  PendingSaveGroup,
+  StockShortageItem,
+} from './components/ReportSubmitModals';
+
+const supabaseClient = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
+);
 
 interface PortalItem {
   id: string;
@@ -26,6 +44,7 @@ interface ProductItem {
   unit_type: string | null;
   product_type: string | null;
   status: string | null;
+  is_open_stock?: boolean | null;
 }
 
 interface MasterManifest {
@@ -68,33 +87,6 @@ interface InventoryRow {
   product_id: string;
   quantity: number;
   last_updated: string | null;
-}
-
-interface SavedDistribution {
-  id: string;
-  distribution_point_id: string;
-  warehouse_id: string | null;
-  distribution_date: string;
-  distribution_type: string;
-  remarks: string | null;
-  created_by_name: string | null;
-  created_by_email: string | null;
-  updated_by_name: string | null;
-  updated_by_email: string | null;
-  submitted_at_gmt6: string | null;
-  last_edited_at_gmt6: string | null;
-  edit_count: number | null;
-  created_at: string;
-}
-
-interface SavedDistItem {
-  id: string;
-  distribution_id: string;
-  manifest_id: string | null;
-  product_id: string;
-  quantity: number;
-  total_hh: number;
-  manifest_total_hh?: number | null;
 }
 
 interface LiveResultRow {
@@ -155,7 +147,7 @@ interface DraftManifestBlock {
   valid_from: string | null;
   valid_to: string | null;
   effective_active: boolean;
-  total_hh: string; // Optional manual-only field (blank by default, never summed, never changes qty/item_hh)
+  total_hh: string;
   entry_mode: 'auto' | 'manual' | 'hybrid';
   fetch_status: 'not_fetched' | 'matched' | 'no_rows' | 'manual_only';
   last_fetched_at: string | null;
@@ -174,6 +166,13 @@ const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.preventDefault();
   }
 };
+
+function generateClientRequestId(prefix = 'dist'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function getTodayDhaka(): string {
   try {
@@ -202,6 +201,15 @@ function formatDhakaTime(iso: string | null): string {
   }
 }
 
+function computeManifestActiveOnDate(m: MasterManifest, targetDate: string): boolean {
+  if (m.status_override === 'force_active') return true;
+  if (m.status_override === 'force_inactive') return false;
+  if (m.valid_from && m.valid_to) return targetDate >= m.valid_from && targetDate <= m.valid_to;
+  if (m.valid_to) return targetDate <= m.valid_to;
+  if (m.valid_from) return targetDate >= m.valid_from;
+  return Boolean(m.is_active);
+}
+
 function parseNumberCell(val: string | undefined | null): number | null {
   if (val === undefined || val === null) return null;
   const cleaned = String(val).replace(/,/g, '').trim();
@@ -214,7 +222,6 @@ function normalizeHeader(h: string): string {
   return (h || '').toLowerCase().replace(/[^a-z0-9.]+/g, '');
 }
 
-// Detect Total / Grand Total rows even when the portal table has an empty leading column (r[0] === '')
 function isTotalSummaryRow(row: string[]): boolean {
   if (!Array.isArray(row)) return false;
   const firstNonEmpty = row
@@ -233,7 +240,6 @@ function isTotalSummaryRow(row: string[]): boolean {
   );
 }
 
-// Always pick the newest fetched live result for a given date + manifest (+ optional report name)
 function findLatestLiveResult(
   lrSource: LiveResultRow[],
   reportDate: string,
@@ -260,7 +266,6 @@ function findLatestLiveResult(
   return matches[0];
 }
 
-// Parse a live portal HTML result table according to the manifest's configured report_category
 function extractAutoQuantitiesFromLiveResult(
   liveRes: LiveResultRow,
   manifest: MasterManifest,
@@ -371,6 +376,11 @@ function extractAutoQuantitiesFromLiveResult(
 export default function DpDailyReportGeneratorPage() {
   const defaultWorkerInitialized = useRef(false);
 
+  // Auto-detected logged-in user (no manual Operator Name input)
+  const [authUserId, setAuthUserId] = useState<string | null>(null);
+  const [authUserName, setAuthUserName] = useState<string>('Unknown User');
+  const [authUserEmail, setAuthUserEmail] = useState<string>('');
+
   const [loading, setLoading] = useState(true);
   const [todayDhaka, setTodayDhaka] = useState<string>('');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
@@ -378,28 +388,29 @@ export default function DpDailyReportGeneratorPage() {
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
   const [targetWorkerId, setTargetWorkerId] = useState<string>('AUTO');
 
-  // Master data
+  // Master data & History
   const [sites, setSites] = useState<PortalItem[]>([]);
   const [dps, setDps] = useState<DpItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [manifests, setManifests] = useState<MasterManifest[]>([]);
   const [manifestItems, setManifestItems] = useState<ManifestItemRule[]>([]);
   const [inventoryRows, setInventoryRows] = useState<InventoryRow[]>([]);
-  const [savedDistributions, setSavedDistributions] = useState<SavedDistribution[]>([]);
-  const [savedDistItems, setSavedDistItems] = useState<SavedDistItem[]>([]);
+  const [historyDistributions, setHistoryDistributions] = useState<HistoryDistributionRecord[]>([]);
+  const [totalHistoryCount, setTotalHistoryCount] = useState<number>(0);
+  const [historyLimit, setHistoryLimit] = useState<number>(25);
+  const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState<boolean>(false);
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
 
-  // Workspace Selection (Unified ALL LPG + NFI by default, plus ALL_DPS mode)
+  // Workspace Selection
   const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
   const [includePendingManifests, setIncludePendingManifests] = useState<boolean>(true);
   const [includeInactiveManifests, setIncludeInactiveManifests] = useState<boolean>(false);
-
-  // Operator & Audit info
-  const [operatorName, setOperatorName] = useState<string>('Joti Golder');
-  const [operatorEmail, setOperatorEmail] = useState<string>('');
   const [remarks, setRemarks] = useState<string>('');
+
+  // Loaded Previous Report Editing Mode (null = New Report Mode)
+  const [loadedDist, setLoadedDist] = useState<HistoryDistributionRecord | null>(null);
 
   // Auto-Fetch Options & Polling
   const [downloadPdf, setDownloadPdf] = useState<boolean>(false);
@@ -408,49 +419,99 @@ export default function DpDailyReportGeneratorPage() {
   const [activeJobs, setActiveJobs] = useState<JobStatusItem[]>([]);
   const [triggeringFetch, setTriggeringFetch] = useState<boolean>(false);
 
-  // Unified Auto + Manual Draft State
+  // Unified Draft State + Ref for deterministic Auto-Fetch Summary
   const [draftBlocks, setDraftBlocks] = useState<DraftManifestBlock[]>([]);
+  const draftBlocksRef = useRef<DraftManifestBlock[]>([]);
   const [draftInitializedKey, setDraftInitializedKey] = useState<string>('');
   const [manualAddManifestId, setManualAddManifestId] = useState<string>('');
+
+  useEffect(() => {
+    draftBlocksRef.current = draftBlocks;
+  }, [draftBlocks]);
 
   // Notification banner
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Pre-Save Confirmation & Stock Mismatch Warning Modal
-  const [saveModalOpen, setSaveModalOpen] = useState<boolean>(false);
-  const [adjustInventoryOnSave, setAdjustInventoryOnSave] = useState<boolean>(false);
+  // Duplicate Warning, Review Modal, Safe Idempotent Retry & Big Green Tick Success Popup States
+  const [checkingDuplicate, setCheckingDuplicate] = useState<boolean>(false);
+  const [duplicateExistingReports, setDuplicateExistingReports] = useState<
+    HistoryDistributionRecord[]
+  >([]);
+  const [duplicateWarningOpen, setDuplicateWarningOpen] = useState<boolean>(false);
+  const [reviewModalOpen, setReviewModalOpen] = useState<boolean>(false);
+  const [isAdditionalConfirmed, setIsAdditionalConfirmed] = useState<boolean>(false);
   const [savingReport, setSavingReport] = useState<boolean>(false);
-
-  // Master-Password Protected Delete Modal for Saved Distributions
-  const [deletePassSession, setDeletePassSession] = useState<string>('');
-  const [deleteUnlocked, setDeleteUnlocked] = useState<boolean>(false);
-  const [deleteDistTarget, setDeleteDistTarget] = useState<SavedDistribution | null>(null);
-  const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
-  const [deletePassInput, setDeletePassInput] = useState<string>('');
-  const [deleteTyped, setDeleteTyped] = useState<string>('');
-  const [deleteRestoreInv, setDeleteRestoreInv] = useState<boolean>(false);
-  const [deleteError, setDeleteError] = useState<string>('');
-  const [deleteSubmitting, setDeleteSubmitting] = useState<boolean>(false);
+  const [submitStatusText, setSubmitStatusText] = useState<string>('');
+  const [submitErrorText, setSubmitErrorText] = useState<string>('');
+  const [successPopup, setSuccessPopup] = useState<ActionSuccessInfo | null>(null);
+  const activeRequestIdRef = useRef<string | null>(null);
 
   const showNotice = (type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
     setTimeout(() => setNotice(null), 6000);
   };
 
-  // Initialize Dhaka date on client mount (Next.js 16 Cache Components safe)
+  // Detect logged-in user automatically from Supabase Auth + profiles + localStorage
   useEffect(() => {
+    const loadLoggedInUser = async () => {
+      try {
+        const {
+          data: { user },
+        } = await supabaseClient.auth.getUser();
+        const sessionStr =
+          typeof window !== 'undefined' ? localStorage.getItem('user_session') : null;
+        const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
+
+        let profile: any = null;
+        if (user) {
+          setAuthUserId(user.id);
+          setAuthUserEmail(user.email || '');
+          const { data } = await supabaseClient
+            .from('profiles')
+            .select('full_name, name, email')
+            .eq('id', user.id)
+            .maybeSingle();
+          profile = data;
+        } else if (sessionUser?.email) {
+          setAuthUserEmail(sessionUser.email);
+        }
+
+        const resolvedName =
+          profile?.full_name ||
+          profile?.name ||
+          sessionUser?.full_name ||
+          sessionUser?.name ||
+          user?.user_metadata?.full_name ||
+          user?.user_metadata?.name ||
+          (user?.email ? user.email.split('@')[0] : sessionUser?.email?.split('@')[0]) ||
+          'Unknown User';
+        setAuthUserName(String(resolvedName).trim());
+      } catch {
+        // fallback stays 'Unknown User'
+      }
+    };
+
     const today = getTodayDhaka();
     setTodayDhaka(today);
     setReportDate((prev) => prev || today);
+    loadLoggedInUser();
   }, []);
 
-  const fetchData = async (dateOverride?: string, jobIdsOverride?: string[]) => {
+  const fetchData = async (
+    dateOverride?: string,
+    jobIdsOverride?: string[],
+    histLimitOverride?: number
+  ) => {
     const targetDate = dateOverride || reportDate;
     if (!targetDate) return;
 
     try {
       const targetJobs = jobIdsOverride !== undefined ? jobIdsOverride : activeJobIds;
-      const params = new URLSearchParams({ date: targetDate });
+      const targetHistLimit = histLimitOverride !== undefined ? histLimitOverride : historyLimit;
+      const params = new URLSearchParams({
+        date: targetDate,
+        historyLimit: String(targetHistLimit),
+      });
       if (targetJobs.length > 0) params.set('jobIds', targetJobs.join(','));
 
       const res = await fetch(`/api/dp/daily-report?${params.toString()}`, {
@@ -466,8 +527,8 @@ export default function DpDailyReportGeneratorPage() {
       setManifests(data.manifests || []);
       setManifestItems(data.manifest_items || []);
       setInventoryRows(data.inventory || []);
-      setSavedDistributions(data.distributions || []);
-      setSavedDistItems(data.distribution_items || []);
+      setHistoryDistributions(data.history_distributions || []);
+      setTotalHistoryCount(data.total_history_count || 0);
       setLiveResults(data.live_results || []);
       setWorkers(data.workers || []);
 
@@ -494,19 +555,27 @@ export default function DpDailyReportGeneratorPage() {
         if (allFinished) {
           setActiveJobIds([]);
           const hasErr = data.jobs.some((j: JobStatusItem) => j.status === 'error');
+          const summary = applyLiveResultsToDraft(
+            data.live_results || [],
+            data.manifests || [],
+            data.manifest_items || [],
+            targetDate
+          );
+
           if (hasErr) {
             showNotice('err', 'Auto-fetch finished with warnings. Check worker console below.');
           } else {
-            showNotice(
-              'ok',
-              'Portal data fetched (LPG → NFI)! Product quantities and Item HH updated below.'
-            );
+            setSuccessPopup({
+              kind: 'fetched',
+              title: 'Portal Data Extracted Successfully!',
+              subtitle:
+                summary.matchedManifests > 0
+                  ? `Auto-populated ${summary.matchedManifests} manifest(s) from LPG & NFI portals. Review quantities below before submitting.`
+                  : 'Portal fetch completed. No distribution rows were found for this date on the portal.',
+              reportDate: targetDate,
+              fetchSummary: summary,
+            });
           }
-          applyLiveResultsToDraft(
-            data.live_results || [],
-            data.manifests || [],
-            data.manifest_items || []
-          );
         }
       }
     } catch (err: any) {
@@ -518,28 +587,95 @@ export default function DpDailyReportGeneratorPage() {
 
   useEffect(() => {
     if (!reportDate) return;
-    fetchData(reportDate, activeJobIds);
+    fetchData(reportDate, activeJobIds, historyLimit);
   }, [reportDate]);
 
   useEffect(() => {
     if (!reportDate) return;
     const intervalMs = activeJobIds.length > 0 ? 2500 : 15000;
     const timer = setInterval(() => {
-      fetchData(reportDate, activeJobIds);
+      fetchData(reportDate, activeJobIds, historyLimit);
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [reportDate, activeJobIds, selectedDpId]);
+  }, [reportDate, activeJobIds, selectedDpId, historyLimit]);
 
-  const callApi = async (action: string, payload?: any, masterPassword?: string) => {
+  const callApi = async (action: string, payload?: any) => {
     const res = await fetch('/api/dp/daily-report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
-      body: JSON.stringify({ action, payload, masterPassword }),
+      body: JSON.stringify({ action, payload }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
+  };
+
+  // Safe Idempotent Auto-Retry helper (waits 2s -> 4s -> 8s on transient network/5xx errors)
+  const callApiWithRetry = async (
+    action: string,
+    payload: any,
+    onStatus?: (text: string) => void,
+    maxAttempts = 3
+  ) => {
+    const delaysMs = [2000, 4000, 8000];
+    let lastError: any = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        if (attempt === 1) {
+          onStatus?.('Submitting securely to database (Atomic Transaction)...');
+        } else {
+          onStatus?.(`Retrying safely (Attempt ${attempt} of ${maxAttempts})...`);
+        }
+
+        const res = await fetch('/api/dp/daily-report', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({ action, payload }),
+        });
+
+        let data: any = {};
+        try {
+          data = await res.json();
+        } catch {
+          data = {};
+        }
+
+        if (res.ok) {
+          return data;
+        }
+
+        const isRetryableStatus = res.status >= 500 || res.status === 408 || res.status === 429;
+        const err: any = new Error(data.error || `Server error (${res.status})`);
+        if (!isRetryableStatus) {
+          err.noRetry = true;
+        }
+        throw err;
+      } catch (err: any) {
+        lastError = err;
+        const msg = String(err?.message || '');
+        const isValidationErr =
+          Boolean(err?.noRetry) ||
+          msg.includes('required') ||
+          msg.includes('Enter at least one') ||
+          msg.includes('not found');
+        if (isValidationErr || attempt === maxAttempts) {
+          throw err;
+        }
+      }
+
+      const waitMs = delaysMs[attempt - 1] || 4000;
+      onStatus?.(
+        `Connection or server busy. Waiting ${waitMs / 1000}s before safe retry (${
+          attempt + 1
+        }/${maxAttempts})...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+
+    throw lastError || new Error('Submission failed after multiple attempts.');
   };
 
   // Helpers
@@ -573,18 +709,16 @@ export default function DpDailyReportGeneratorPage() {
     return looksLpg ? 'LPG' : 'NFI';
   };
 
-  const findSavedDist = (dpId: string, stream: 'LPG' | 'NFI'): SavedDistribution | null => {
-    return (
-      savedDistributions.find(
-        (d) =>
-          d.distribution_point_id === dpId &&
-          d.distribution_date === reportDate &&
-          d.distribution_type.toUpperCase() === stream
-      ) || null
-    );
-  };
+  const computeContextKey = (
+    dpId: string,
+    dt: string,
+    sf: 'ALL' | 'LPG' | 'NFI',
+    incPend: boolean,
+    incInact: boolean
+  ) => `${dpId}|${dt}|${sf}|${incPend}|${incInact}`;
 
-  const buildDraftBlocks = (overrideLiveResults?: LiveResultRow[]) => {
+  // Build fresh draft blocks (New Report Mode — auto-populated from Live Results if fetched today)
+  const buildFreshDraftBlocks = (overrideLiveResults?: LiveResultRow[]) => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
       return;
@@ -593,17 +727,6 @@ export default function DpDailyReportGeneratorPage() {
     const lrSource = overrideLiveResults || liveResults;
     const targetDpIds = isAllDpsMode ? dps.map((d) => d.id) : [selectedDpId];
     const targetDpSet = new Set(targetDpIds);
-
-    // Load remarks from single DP if editing an existing report
-    if (!isAllDpsMode) {
-      const existingRemark =
-        findSavedDist(selectedDpId, 'LPG')?.remarks ||
-        findSavedDist(selectedDpId, 'NFI')?.remarks ||
-        '';
-      setRemarks(existingRemark);
-    } else {
-      setRemarks('');
-    }
 
     const eligibleManifests = manifests.filter((m) => {
       if (!m.distribution_point_id || !targetDpSet.has(m.distribution_point_id)) return false;
@@ -614,28 +737,6 @@ export default function DpDailyReportGeneratorPage() {
       return true;
     });
 
-    // Include any manifests that already have saved items today for the target DP(s)
-    const includedIds = new Set(eligibleManifests.map((m) => m.id));
-    for (const dist of savedDistributions) {
-      if (dist.distribution_date !== reportDate) continue;
-      if (!targetDpSet.has(dist.distribution_point_id)) continue;
-      const dStream: 'LPG' | 'NFI' =
-        dist.distribution_type.toUpperCase() === 'NFI' ? 'NFI' : 'LPG';
-      if (streamFilter !== 'ALL' && dStream !== streamFilter) continue;
-
-      const itemsForThisDist = savedDistItems.filter((si) => si.distribution_id === dist.id);
-      for (const si of itemsForThisDist) {
-        if (si.manifest_id && !includedIds.has(si.manifest_id)) {
-          const extraM = manifests.find((m) => m.id === si.manifest_id);
-          if (extraM) {
-            eligibleManifests.push(extraM);
-            includedIds.add(extraM.id);
-          }
-        }
-      }
-    }
-
-    // Sort: DP sort_order -> LPG first, then NFI -> Manifest sort_order
     const dpOrderMap = new Map<string, number>();
     dps.forEach((d, idx) => dpOrderMap.set(d.id, idx));
 
@@ -654,12 +755,6 @@ export default function DpDailyReportGeneratorPage() {
       const dpId = m.distribution_point_id || selectedDpId;
       const stream = detectManifestStream(m);
       const rules = manifestItems.filter((it) => it.manifest_id === m.id);
-      const savedDist = findSavedDist(dpId, stream);
-      const savedForThisManifest = savedDist
-        ? savedDistItems.filter(
-            (si) => si.distribution_id === savedDist.id && si.manifest_id === m.id
-          )
-        : [];
 
       const matchedLive = findLatestLiveResult(
         lrSource,
@@ -667,52 +762,6 @@ export default function DpDailyReportGeneratorPage() {
         m.portal_manifest_name,
         m.source_daily_report_name
       );
-
-      if (savedForThisManifest.length > 0) {
-        const savedManifestHhRow = savedForThisManifest.find(
-          (r) => typeof r.manifest_total_hh === 'number' && r.manifest_total_hh !== null
-        );
-        const savedOptionalTotalHh = savedManifestHhRow
-          ? String(savedManifestHhRow.manifest_total_hh)
-          : '';
-
-        const prodLines: DraftProductLine[] = savedForThisManifest.map((si, idx) => {
-          const matchedRule = rules.find((r) => r.product_id === si.product_id);
-          const qty = si.quantity || 0;
-          const itemHh = si.total_hh ?? qty;
-          return {
-            key: `${m.id}_${si.product_id}_${idx}`,
-            product_id: si.product_id,
-            qty_per_hh: matchedRule?.qty_per_hh || 1,
-            report_column_header: matchedRule?.report_column_header || '',
-            quantity: qty,
-            item_hh: itemHh,
-            hh_manually_edited: itemHh !== qty,
-          };
-        });
-
-        return {
-          manifest_id: m.id,
-          distribution_point_id: dpId,
-          stream_type: stream,
-          title: m.title,
-          portal_site_id: m.portal_site_id,
-          portal_manifest_name: m.portal_manifest_name,
-          manifest_type: m.manifest_type,
-          report_category: m.report_category,
-          source_daily_report_name: m.source_daily_report_name,
-          valid_from: m.valid_from,
-          valid_to: m.valid_to,
-          effective_active: m.effective_active,
-          total_hh: savedOptionalTotalHh,
-          entry_mode: 'hybrid',
-          fetch_status: matchedLive ? 'matched' : 'not_fetched',
-          last_fetched_at: matchedLive?.updated_at || matchedLive?.created_at || null,
-          pdf_saved_path: matchedLive?.pdf_saved_path || null,
-          raw_preview: '',
-          products: prodLines,
-        };
-      }
 
       if (matchedLive && m.report_category !== 'manual_only') {
         const parsed = extractAutoQuantitiesFromLiveResult(matchedLive, m, rules);
@@ -742,7 +791,7 @@ export default function DpDailyReportGeneratorPage() {
           valid_from: m.valid_from,
           valid_to: m.valid_to,
           effective_active: m.effective_active,
-          total_hh: '', // Optional — stays blank by default
+          total_hh: '',
           entry_mode: 'auto',
           fetch_status: parsed.hasData ? 'matched' : 'no_rows',
           last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
@@ -775,7 +824,7 @@ export default function DpDailyReportGeneratorPage() {
         valid_from: m.valid_from,
         valid_to: m.valid_to,
         effective_active: m.effective_active,
-        total_hh: '', // Optional — stays blank by default
+        total_hh: '',
         entry_mode: m.report_category === 'manual_only' ? 'manual' : 'auto',
         fetch_status: m.report_category === 'manual_only' ? 'manual_only' : 'not_fetched',
         last_fetched_at: null,
@@ -788,77 +837,304 @@ export default function DpDailyReportGeneratorPage() {
     setDraftBlocks(blocks);
   };
 
-  const currentContextKey = `${selectedDpId}|${reportDate}|${streamFilter}|${includePendingManifests}|${includeInactiveManifests}|${savedDistributions.length}`;
+  // Load a saved previous report for FULL MANIFEST EDIT (includes ALL active LPG & NFI manifests for that DP + saved items so user can add new items/manifests into the SAME 1 transaction!)
+  const handleLoadPreviousReport = (dist: HistoryDistributionRecord) => {
+    const dpId = dist.distribution_points?.id || dist.distribution_point_id;
+    const distDateStr = String(dist.distribution_date || '').split('T')[0];
+
+    // Map saved items by manifest_id
+    const savedItemsByManifest = new Map<string, typeof dist.distribution_items>();
+    for (const it of dist.distribution_items || []) {
+      const mId = it.manifest_id || `unlinked_${it.id}`;
+      const list = savedItemsByManifest.get(mId) || [];
+      list.push(it);
+      savedItemsByManifest.set(mId, list);
+    }
+
+    // Include ALL active manifests for this DP on that date (both LPG & NFI) PLUS any manifest referenced in the saved report
+    const dpManifests = manifests.filter((m) => {
+      if (savedItemsByManifest.has(m.id)) return true;
+      if (m.distribution_point_id !== dpId) return false;
+      const activeOnThatDate = computeManifestActiveOnDate(m, distDateStr);
+      if (!includeInactiveManifests && !activeOnThatDate) return false;
+      if (!includePendingManifests && m.review_status === 'pending_review') return false;
+      return true;
+    });
+
+    // Sort: LPG first, then NFI, then sort_order
+    dpManifests.sort((a, b) => {
+      const sA = detectManifestStream(a) === 'LPG' ? 0 : 1;
+      const sB = detectManifestStream(b) === 'LPG' ? 0 : 1;
+      if (sA !== sB) return sA - sB;
+      return (a.sort_order ?? 999) - (b.sort_order ?? 999);
+    });
+
+    const loadedBlocks: DraftManifestBlock[] = [];
+    const handledManifestIds = new Set<string>();
+
+    for (const masterM of dpManifests) {
+      handledManifestIds.add(masterM.id);
+      const stream = detectManifestStream(masterM);
+      const rules = manifestItems.filter((r) => r.manifest_id === masterM.id);
+      const savedLines = savedItemsByManifest.get(masterM.id) || [];
+
+      const savedByProdId = new Map<string, (typeof savedLines)[number]>();
+      for (const sl of savedLines) {
+        savedByProdId.set(sl.product_id, sl);
+      }
+
+      const savedManifestHhRow = savedLines.find(
+        (x) => typeof x.manifest_total_hh === 'number' && x.manifest_total_hh !== null
+      );
+
+      const usedProdIds = new Set<string>();
+      const prodLines: DraftProductLine[] = rules.map((r, idx) => {
+        usedProdIds.add(r.product_id);
+        const saved = savedByProdId.get(r.product_id);
+        const qty = saved ? Number(saved.quantity) || 0 : 0;
+        const itemHh = saved ? Number(saved.total_hh) || 0 : 0;
+        return {
+          key: `${masterM.id}_${r.product_id}_${idx}`,
+          product_id: r.product_id,
+          qty_per_hh: Number(r.qty_per_hh) || 1,
+          report_column_header: r.report_column_header || '',
+          quantity: qty,
+          item_hh: itemHh,
+          hh_manually_edited: saved ? itemHh !== qty : false,
+        };
+      });
+
+      // Append any extra manually added product lines from the saved transaction
+      savedLines.forEach((sl, idx) => {
+        if (!usedProdIds.has(sl.product_id)) {
+          const qty = Number(sl.quantity) || 0;
+          const itemHh = Number(sl.total_hh) || 0;
+          prodLines.push({
+            key: `${masterM.id}_saved_${sl.product_id}_${idx}`,
+            product_id: sl.product_id,
+            qty_per_hh: 1,
+            report_column_header: '',
+            quantity: qty,
+            item_hh: itemHh,
+            hh_manually_edited: itemHh !== qty,
+          });
+        }
+      });
+
+      loadedBlocks.push({
+        manifest_id: masterM.id,
+        distribution_point_id: dpId,
+        stream_type: stream,
+        title: masterM.title,
+        portal_site_id: masterM.portal_site_id,
+        portal_manifest_name: masterM.portal_manifest_name,
+        manifest_type: masterM.manifest_type,
+        report_category: masterM.report_category,
+        source_daily_report_name: masterM.source_daily_report_name,
+        valid_from: masterM.valid_from,
+        valid_to: masterM.valid_to,
+        effective_active: computeManifestActiveOnDate(masterM, distDateStr),
+        total_hh: savedManifestHhRow ? String(savedManifestHhRow.manifest_total_hh) : '',
+        entry_mode: savedLines.length > 0 ? 'hybrid' : 'manual',
+        fetch_status: 'not_fetched',
+        last_fetched_at: null,
+        pdf_saved_path: null,
+        raw_preview: '',
+        products: prodLines,
+      });
+    }
+
+    // Fallback: any saved items whose manifest is no longer in master manifests table
+    for (const [mId, items] of savedItemsByManifest.entries()) {
+      if (handledManifestIds.has(mId)) continue;
+      const savedManifestHhRow = items.find(
+        (x) => typeof x.manifest_total_hh === 'number' && x.manifest_total_hh !== null
+      );
+      const firstProdType = String(items[0]?.products?.product_type || '').toLowerCase();
+      const stream: 'LPG' | 'NFI' = firstProdType.includes('lpg') ? 'LPG' : 'NFI';
+
+      loadedBlocks.push({
+        manifest_id: mId,
+        distribution_point_id: dpId,
+        stream_type: stream,
+        title: items[0]?.manifests?.title || 'Saved Manifest',
+        portal_site_id: null,
+        portal_manifest_name: null,
+        manifest_type: null,
+        report_category: 'manual_only',
+        source_daily_report_name: null,
+        valid_from: null,
+        valid_to: null,
+        effective_active: true,
+        total_hh: savedManifestHhRow ? String(savedManifestHhRow.manifest_total_hh) : '',
+        entry_mode: 'hybrid',
+        fetch_status: 'not_fetched',
+        last_fetched_at: null,
+        pdf_saved_path: null,
+        raw_preview: '',
+        products: items.map((si, idx) => {
+          const qty = Number(si.quantity) || 0;
+          const itemHh = Number(si.total_hh) || 0;
+          return {
+            key: `${mId}_${si.product_id}_${idx}`,
+            product_id: si.product_id,
+            qty_per_hh: 1,
+            report_column_header: '',
+            quantity: qty,
+            item_hh: itemHh,
+            hh_manually_edited: itemHh !== qty,
+          };
+        }),
+      });
+    }
+
+    const nextKey = computeContextKey(
+      dpId,
+      distDateStr,
+      'ALL',
+      includePendingManifests,
+      includeInactiveManifests
+    );
+    activeRequestIdRef.current = null;
+    setSubmitStatusText('');
+    setSubmitErrorText('');
+    setDuplicateWarningOpen(false);
+    setSelectedDpId(dpId);
+    setReportDate(distDateStr);
+    setStreamFilter('ALL');
+    setLoadedDist(dist);
+    setRemarks(dist.remarks || '');
+    setDraftBlocks(loadedBlocks);
+    setDraftInitializedKey(nextKey);
+
+    showNotice(
+      'ok',
+      `Full Manifest Edit Mode: Loaded DIST-${dist.id.split('-')[0].toUpperCase()} (${dpNameById(
+        dpId
+      )}) with all active LPG & NFI manifests. Add or adjust items and submit to update this transaction.`
+    );
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleExitLoadedEditMode = () => {
+    activeRequestIdRef.current = null;
+    setSubmitStatusText('');
+    setSubmitErrorText('');
+    setLoadedDist(null);
+    setRemarks('');
+    setDraftInitializedKey('');
+    showNotice('ok', 'Switched back to New Report Draft mode.');
+  };
+
+  const currentContextKey = computeContextKey(
+    selectedDpId,
+    reportDate,
+    streamFilter,
+    includePendingManifests,
+    includeInactiveManifests
+  );
+
   useEffect(() => {
     if (!loading && selectedDpId && reportDate && currentContextKey !== draftInitializedKey) {
-      buildDraftBlocks();
+      setLoadedDist(null);
+      setRemarks('');
+      buildFreshDraftBlocks();
       setDraftInitializedKey(currentContextKey);
     }
   }, [loading, currentContextKey]);
 
+  // Apply fetched live results to current draft and return extraction summary for the Green Tick popup
   const applyLiveResultsToDraft = (
     latestLiveResults: LiveResultRow[],
     allManifests: MasterManifest[],
-    allRules: ManifestItemRule[]
+    allRules: ManifestItemRule[],
+    targetDateOverride?: string
   ) => {
-    setDraftBlocks((prev) =>
-      prev.map((block) => {
-        if (block.report_category === 'manual_only' || !block.portal_manifest_name) {
-          return block;
-        }
-        const mObj = allManifests.find((m) => m.id === block.manifest_id);
-        if (!mObj) return block;
+    const activeDate = targetDateOverride || reportDate;
+    let matchedManifests = 0;
+    let zeroRowManifests = 0;
+    let totalProductsPopulated = 0;
+    let totalQtyExtracted = 0;
+    const details: { title: string; stream: 'LPG' | 'NFI'; preview: string }[] = [];
 
-        const rules = allRules.filter((r) => r.manifest_id === block.manifest_id);
-        const matchedLive = findLatestLiveResult(
-          latestLiveResults,
-          reportDate,
-          block.portal_manifest_name,
-          block.source_daily_report_name
-        );
+    const nextBlocks = draftBlocksRef.current.map((block) => {
+      if (block.report_category === 'manual_only' || !block.portal_manifest_name) {
+        return block;
+      }
+      const mObj = allManifests.find((m) => m.id === block.manifest_id);
+      if (!mObj) return block;
 
-        if (!matchedLive) return block;
+      const rules = allRules.filter((r) => r.manifest_id === block.manifest_id);
+      const matchedLive = findLatestLiveResult(
+        latestLiveResults,
+        activeDate,
+        block.portal_manifest_name,
+        block.source_daily_report_name
+      );
 
-        const parsed = extractAutoQuantitiesFromLiveResult(matchedLive, mObj, rules);
+      if (!matchedLive) return block;
 
-        const nextProducts: DraftProductLine[] =
-          block.products.length > 0
-            ? block.products.map((pl) => {
-                const nextQty = parsed.productQuantities[pl.product_id]?.qty ?? pl.quantity;
-                return {
-                  ...pl,
-                  quantity: nextQty,
-                  item_hh: pl.hh_manually_edited ? pl.item_hh : nextQty,
-                };
-              })
-            : rules.map((r, idx) => {
-                const qty = parsed.productQuantities[r.product_id]?.qty ?? 0;
-                return {
-                  key: `${block.manifest_id}_${r.product_id}_${idx}`,
-                  product_id: r.product_id,
-                  qty_per_hh: Number(r.qty_per_hh) || 1,
-                  report_column_header: r.report_column_header || '',
-                  quantity: qty,
-                  item_hh: qty,
-                  hh_manually_edited: false,
-                };
-              });
+      const parsed = extractAutoQuantitiesFromLiveResult(matchedLive, mObj, rules);
 
-        return {
-          ...block,
-          // Do NOT overwrite optional total_hh — keep whatever user typed (or blank)
-          entry_mode: 'auto',
-          fetch_status: parsed.hasData ? 'matched' : 'no_rows',
-          last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
-          pdf_saved_path: matchedLive.pdf_saved_path || null,
-          raw_preview: parsed.rawPreview,
-          products: nextProducts,
-        };
-      })
-    );
+      const nextProducts: DraftProductLine[] =
+        block.products.length > 0
+          ? block.products.map((pl) => {
+              const nextQty = parsed.productQuantities[pl.product_id]?.qty ?? pl.quantity;
+              return {
+                ...pl,
+                quantity: nextQty,
+                item_hh: pl.hh_manually_edited ? pl.item_hh : nextQty,
+              };
+            })
+          : rules.map((r, idx) => {
+              const qty = parsed.productQuantities[r.product_id]?.qty ?? 0;
+              return {
+                key: `${block.manifest_id}_${r.product_id}_${idx}`,
+                product_id: r.product_id,
+                qty_per_hh: Number(r.qty_per_hh) || 1,
+                report_column_header: r.report_column_header || '',
+                quantity: qty,
+                item_hh: qty,
+                hh_manually_edited: false,
+              };
+            });
+
+      if (parsed.hasData) {
+        matchedManifests += 1;
+        const blockQty = nextProducts.reduce((s, p) => s + (p.quantity || 0), 0);
+        totalQtyExtracted += blockQty;
+        totalProductsPopulated += nextProducts.filter((p) => p.quantity > 0).length;
+        details.push({
+          title: block.title,
+          stream: block.stream_type,
+          preview: parsed.rawPreview || `Qty: ${blockQty}`,
+        });
+      } else {
+        zeroRowManifests += 1;
+      }
+
+      return {
+        ...block,
+        entry_mode: 'auto' as const,
+        fetch_status: (parsed.hasData ? 'matched' : 'no_rows') as 'matched' | 'no_rows',
+        last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
+        pdf_saved_path: matchedLive.pdf_saved_path || null,
+        raw_preview: parsed.rawPreview,
+        products: nextProducts,
+      };
+    });
+
+    setDraftBlocks(nextBlocks);
+    return {
+      matchedManifests,
+      zeroRowManifests,
+      totalProductsPopulated,
+      totalQtyExtracted,
+      details,
+    };
   };
 
-  // Trigger Auto-Fetch (Runs LPG portal(s) FIRST, then NFI portal(s) SECOND)
+  // Trigger Auto-Fetch (LPG portal first, then NFI portal second)
   const handleAutoFetchDailyData = async () => {
     if (workerStatus === 'offline') {
       showNotice(
@@ -895,7 +1171,6 @@ export default function DpDailyReportGeneratorPage() {
       return;
     }
 
-    // Group by portal site, ordering LPG sites strictly BEFORE NFI sites
     const sortedFetchables = [...fetchableBlocks].sort((a, b) => {
       const pA = a.stream_type === 'LPG' ? 0 : 1;
       const pB = b.stream_type === 'LPG' ? 0 : 1;
@@ -1065,22 +1340,19 @@ export default function DpDailyReportGeneratorPage() {
     setManualAddManifestId('');
   };
 
-  // --- PER-WAREHOUSE STOCK LOOKUP (Supports Both LPG & NFI + All DPs at once) ---
+  // --- LIVE WAREHOUSE STOCK LOOKUP ---
   const stockByWhAndProduct = new Map<string, number>();
   for (const inv of inventoryRows) {
-    stockByWhAndProduct.set(`${inv.warehouse_id}::${inv.product_id}`, inv.quantity || 0);
+    stockByWhAndProduct.set(`${inv.warehouse_id}::${inv.product_id}`, Number(inv.quantity) || 0);
   }
 
-  const prevSavedQtyByDistAndProduct = new Map<string, number>();
-  for (const dist of savedDistributions) {
-    if (dist.distribution_date !== reportDate) continue;
-    const stream = dist.distribution_type.toUpperCase() === 'NFI' ? 'NFI' : 'LPG';
-    const itemsForDist = savedDistItems.filter((si) => si.distribution_id === dist.id);
-    for (const si of itemsForDist) {
-      const k = `${dist.distribution_point_id}::${stream}::${si.product_id}`;
-      prevSavedQtyByDistAndProduct.set(
-        k,
-        (prevSavedQtyByDistAndProduct.get(k) || 0) + (si.quantity || 0)
+  // Only add back previously deducted qty when explicitly editing a loaded report
+  const loadedPrevQtyByProduct = new Map<string, number>();
+  if (loadedDist) {
+    for (const si of loadedDist.distribution_items || []) {
+      loadedPrevQtyByProduct.set(
+        si.product_id,
+        (loadedPrevQtyByProduct.get(si.product_id) || 0) + (Number(si.quantity) || 0)
       );
     }
   }
@@ -1089,15 +1361,22 @@ export default function DpDailyReportGeneratorPage() {
     dpId: string,
     stream: 'LPG' | 'NFI',
     productId: string
-  ): { whId: string | null; available: number } => {
+  ): { whId: string | null; available: number; isOpenStock: boolean } => {
+    const prod = productById(productId);
+    if (prod?.is_open_stock) {
+      return { whId: null, available: 999999, isOpenStock: true };
+    }
     const whId = getWarehouseIdFor(dpId, stream);
-    if (!whId || !productId) return { whId, available: 0 };
+    if (!whId || !productId) return { whId, available: 0, isOpenStock: false };
     const currentStock = stockByWhAndProduct.get(`${whId}::${productId}`) ?? 0;
-    const prevSaved = prevSavedQtyByDistAndProduct.get(`${dpId}::${stream}::${productId}`) || 0;
-    return { whId, available: currentStock + prevSaved };
+    const prevAddedBack =
+      loadedDist && loadedDist.distribution_point_id === dpId
+        ? loadedPrevQtyByProduct.get(productId) || 0
+        : 0;
+    return { whId, available: currentStock + prevAddedBack, isOpenStock: false };
   };
 
-  // Product summary grouped by (DP + Stream + Product)
+  // Product summary grouped by (DP + Stream + Product) — Full list, no inner scroll
   const productSummaryList = (() => {
     const totals = new Map<
       string,
@@ -1129,7 +1408,11 @@ export default function DpDailyReportGeneratorPage() {
 
     return Array.from(totals.entries()).map(([key, val]) => {
       const prod = productById(val.product_id);
-      const { whId, available } = getAvailableStockFor(val.dp_id, val.stream, val.product_id);
+      const { whId, available, isOpenStock } = getAvailableStockFor(
+        val.dp_id,
+        val.stream,
+        val.product_id
+      );
       const remainingAfter = available - val.qty;
       return {
         key,
@@ -1139,22 +1422,31 @@ export default function DpDailyReportGeneratorPage() {
         product_id: val.product_id,
         product_name: prod?.name || 'Unknown Product',
         unit_type: prod?.unit_type || 'pcs',
+        is_open_stock: isOpenStock,
         draft_qty: val.qty,
         draft_hh: val.itemHh,
         warehouse_id: whId,
         effective_available: available,
         remaining_after: remainingAfter,
-        is_shortage: Boolean(whId) && remainingAfter < 0,
+        is_shortage: !isOpenStock && Boolean(whId) && remainingAfter < 0,
       };
     });
   })();
 
-  const totalItemHh = productSummaryList.reduce((acc, p) => acc + p.draft_hh, 0);
-  const totalDraftQty = productSummaryList.reduce((acc, p) => acc + p.draft_qty, 0);
-  const stockShortages = productSummaryList.filter((p) => p.is_shortage);
+  const stockShortages: StockShortageItem[] = productSummaryList
+    .filter((p) => p.is_shortage)
+    .map((p) => ({
+      key: p.key,
+      dp_name: p.dp_name,
+      stream: p.stream,
+      product_name: p.product_name,
+      draft_qty: p.draft_qty,
+      effective_available: p.effective_available,
+      remaining_after: p.remaining_after,
+    }));
 
-  // Build Save Groups: grouped by (distribution_point_id, stream_type)
-  const saveGroups = (() => {
+  // Build COMBINED Save Groups: ALWAYS 1 single transaction per DP (combining LPG & NFI together!)
+  const saveGroups: PendingSaveGroup[] = (() => {
     const groupMap = new Map<
       string,
       {
@@ -1162,14 +1454,9 @@ export default function DpDailyReportGeneratorPage() {
         distribution_point_id: string;
         dp_name: string;
         warehouse_id: string | null;
-        distribution_type: 'LPG' | 'NFI';
-        items: {
-          manifest_id: string;
-          product_id: string;
-          quantity: number;
-          total_hh: number;
-          manifest_total_hh: number | null;
-        }[];
+        hasLpg: boolean;
+        hasNfi: boolean;
+        items: PendingSaveGroup['items'];
       }
     >();
 
@@ -1179,41 +1466,70 @@ export default function DpDailyReportGeneratorPage() {
       );
       if (nonZeroLines.length === 0) continue;
 
-      const gk = `${b.distribution_point_id}::${b.stream_type}`;
+      const gk = b.distribution_point_id;
       if (!groupMap.has(gk)) {
-        const existing = findSavedDist(b.distribution_point_id, b.stream_type);
+        const dpObj = dpById(b.distribution_point_id);
+        const matchesLoaded =
+          loadedDist && loadedDist.distribution_point_id === b.distribution_point_id;
+
         groupMap.set(gk, {
-          distribution_id: existing?.id || null,
+          distribution_id: matchesLoaded ? loadedDist.id : null,
           distribution_point_id: b.distribution_point_id,
           dp_name: dpNameById(b.distribution_point_id),
-          warehouse_id: getWarehouseIdFor(b.distribution_point_id, b.stream_type),
-          distribution_type: b.stream_type,
+          warehouse_id: dpObj?.nfi_warehouse_id || dpObj?.lpg_warehouse_id || null,
+          hasLpg: false,
+          hasNfi: false,
           items: [],
         });
       }
 
       const parsedManifestHh = b.total_hh.trim() !== '' ? parseInt(b.total_hh.trim(), 10) : null;
       const grp = groupMap.get(gk)!;
+      if (b.stream_type === 'LPG') grp.hasLpg = true;
+      else grp.hasNfi = true;
+
       for (const pl of nonZeroLines) {
+        const prod = productById(pl.product_id);
         grp.items.push({
           manifest_id: b.manifest_id,
-          product_id: pl.product_id,
-          quantity: pl.quantity,
-          total_hh: pl.item_hh, // Saved to existing `total_hh` column
+          manifest_title: b.title,
+          stream_type: b.stream_type,
           manifest_total_hh: Number.isFinite(parsedManifestHh as number)
             ? parsedManifestHh
-            : null, // Optional new `manifest_total_hh` column
+            : null,
+          product_id: pl.product_id,
+          product_name: prod?.name || 'Unknown Product',
+          product_code: prod?.code || undefined,
+          unit_type: prod?.unit_type || 'pcs',
+          quantity: pl.quantity,
+          total_hh: pl.item_hh,
         });
       }
     }
 
-    return Array.from(groupMap.values());
+    return Array.from(groupMap.values()).map((g) => ({
+      distribution_id: g.distribution_id,
+      distribution_point_id: g.distribution_point_id,
+      dp_name: g.dp_name,
+      warehouse_id: g.warehouse_id,
+      distribution_type: g.hasLpg && g.hasNfi ? 'LPG & NFI' : g.hasLpg ? 'LPG' : 'NFI',
+      items: g.items,
+    }));
   })();
 
   const totalLinesToSave = saveGroups.reduce((acc, g) => acc + g.items.length, 0);
-  const anyGroupHasWarehouse = saveGroups.some((g) => Boolean(g.warehouse_id));
 
-  // Group Draft Blocks by DP for clean UI rendering
+  // Reports already submitted on the selected reportDate (for Static "Load Previous Report" card & Top Banner)
+  const reportsOnSelectedDate = historyDistributions.filter(
+    (h) => String(h.distribution_date || '').split('T')[0] === reportDate
+  );
+
+  const sameDateReportsForActiveDp = reportsOnSelectedDate.filter((h) => {
+    const dpId = h.distribution_points?.id || h.distribution_point_id;
+    return isAllDpsMode ? true : dpId === selectedDpId;
+  });
+
+  // Group Draft Blocks by DP
   const blocksByDp = (() => {
     const map = new Map<string, DraftManifestBlock[]>();
     for (const b of draftBlocks) {
@@ -1226,32 +1542,211 @@ export default function DpDailyReportGeneratorPage() {
       dpName: dpNameById(dpId),
       lpgCount: list.filter((x) => x.stream_type === 'LPG').length,
       nfiCount: list.filter((x) => x.stream_type === 'NFI').length,
-      lpgSaved: Boolean(findSavedDist(dpId, 'LPG')),
-      nfiSaved: Boolean(findSavedDist(dpId, 'NFI')),
       blocks: list,
     }));
   })();
 
-  const handleConfirmSaveReport = async () => {
+  // Step 1 on Submit Click: Check Same-Day Duplicates -> Duplicate Warning OR Review Popup
+  const handleInitiateSubmit = async () => {
+    if (saveGroups.length === 0 || !reportDate) {
+      showNotice('err', 'Enter at least one product quantity or HH before submitting.');
+      return;
+    }
+
+    setIsAdditionalConfirmed(false);
+    activeRequestIdRef.current = null;
+    setSubmitStatusText('');
+    setSubmitErrorText('');
+    setCheckingDuplicate(true);
+
+    try {
+      const dpIds = Array.from(new Set(saveGroups.map((g) => g.distribution_point_id)));
+      const res = await callApi('check_same_day_duplicates', {
+        distribution_date: reportDate,
+        dp_ids: dpIds,
+        exclude_distribution_id: loadedDist?.id || null,
+      });
+
+      const existingList: HistoryDistributionRecord[] = res.existing_reports || [];
+      if (existingList.length > 0 && !loadedDist) {
+        setDuplicateExistingReports(existingList);
+        setDuplicateWarningOpen(true);
+      } else {
+        setDuplicateExistingReports([]);
+        setReviewModalOpen(true);
+      }
+    } catch {
+      setReviewModalOpen(true);
+    } finally {
+      setCheckingDuplicate(false);
+    }
+  };
+
+  const handleProceedFromDuplicateWarning = () => {
+    setDuplicateWarningOpen(false);
+    setIsAdditionalConfirmed(true);
+    setReviewModalOpen(true);
+  };
+
+  // Step 2: Confirm & Submit Combined Report(s) with Atomic RPC + Idempotent Auto-Retry + Big Green Tick Popup
+  const handleConfirmSubmitReport = async () => {
     if (saveGroups.length === 0 || !reportDate) return;
     setSavingReport(true);
+    setSubmitErrorText('');
+    setSubmitStatusText('Submitting securely to database (Atomic Transaction)...');
+
+    if (!activeRequestIdRef.current) {
+      activeRequestIdRef.current = generateClientRequestId('batch');
+    }
+    const reqId = activeRequestIdRef.current;
+    const wasUpdatingLoaded = saveGroups.some((g) => Boolean(g.distribution_id));
+    const submittedDateCopy = reportDate;
+
     try {
-      const res = await callApi('save_distribution_batch', {
-        distribution_date: reportDate,
-        remarks,
-        operator_name: operatorName,
-        operator_email: operatorEmail,
-        adjust_inventory: adjustInventoryOnSave,
-        groups: saveGroups,
-      });
-      setSaveModalOpen(false);
-      await fetchData(reportDate);
+      const res = await callApiWithRetry(
+        'save_distribution_batch',
+        {
+          distribution_date: reportDate,
+          remarks,
+          operator_id: authUserId,
+          operator_name: authUserName,
+          operator_email: authUserEmail,
+          client_request_id: reqId,
+          groups: saveGroups.map((g) => ({
+            distribution_id: g.distribution_id,
+            distribution_point_id: g.distribution_point_id,
+            warehouse_id: g.warehouse_id,
+            distribution_type: g.distribution_type,
+            items: g.items.map((it) => ({
+              manifest_id: it.manifest_id,
+              product_id: it.product_id,
+              quantity: it.quantity,
+              total_hh: it.total_hh,
+              manifest_total_hh: it.manifest_total_hh,
+            })),
+          })),
+        },
+        (statusMsg) => setSubmitStatusText(statusMsg)
+      );
+
+      activeRequestIdRef.current = null;
+      setSubmitStatusText('');
+      setSubmitErrorText('');
+      setReviewModalOpen(false);
+      setDuplicateWarningOpen(false);
+      setDuplicateExistingReports([]);
+      setIsAdditionalConfirmed(false);
+      setLoadedDist(null);
+      setRemarks('');
+
+      await fetchData(reportDate, activeJobIds, historyLimit);
       setDraftInitializedKey('');
-      showNotice('ok', res.message || 'Distribution report(s) saved.');
+
+      const savedTxns = Array.isArray(res.saved_transactions) ? res.saved_transactions : [];
+      setSuccessPopup({
+        kind: wasUpdatingLoaded ? 'updated' : 'submitted',
+        title: wasUpdatingLoaded
+          ? 'Report Updated Successfully!'
+          : 'Report Submitted Successfully!',
+        subtitle:
+          res.message ||
+          'All LPG & NFI items, warehouse stocks, and inventory ledger records have been saved atomically.',
+        reportDate: submittedDateCopy,
+        transactions: savedTxns,
+      });
     } catch (err: any) {
-      showNotice('err', err.message);
+      const errMsg = err?.message || 'Network or database error.';
+      setSubmitStatusText('');
+      setSubmitErrorText(errMsg);
+      showNotice('err', `Submit failed safely (no broken data saved): ${errMsg}`);
     } finally {
       setSavingReport(false);
+    }
+  };
+
+  // History Section Handlers (Atomic RPC + Safe Auto-Retry + Big Green Tick Confirmation Popup)
+  const handleLoadMoreHistory = async () => {
+    setIsLoadingMoreHistory(true);
+    const nextLimit = historyLimit + 25;
+    setHistoryLimit(nextLimit);
+    await fetchData(reportDate, activeJobIds, nextLimit);
+    setIsLoadingMoreHistory(false);
+  };
+
+  const handleHistoryEditSave = async (payload: {
+    distribution_id: string;
+    distribution_date: string;
+    remarks: string;
+    items: {
+      id: string;
+      manifest_id: string | null;
+      product_id: string;
+      quantity: number;
+      total_hh: number;
+    }[];
+  }) => {
+    try {
+      const res = await callApiWithRetry('edit_distribution', {
+        ...payload,
+        operator_id: authUserId,
+        operator_name: authUserName,
+        operator_email: authUserEmail,
+        client_request_id: generateClientRequestId('edit'),
+      });
+      await fetchData(reportDate, activeJobIds, historyLimit);
+
+      const totalQty = payload.items.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+      setSuccessPopup({
+        kind: 'updated',
+        title: 'Transaction Updated Successfully!',
+        subtitle:
+          res.message ||
+          'Changes saved and warehouse stock & inventory ledger balances adjusted atomically.',
+        reportDate: res.distribution_date || payload.distribution_date,
+        transactions: [
+          {
+            txn_code:
+              res.txn_code || `DIST-${payload.distribution_id.split('-')[0].toUpperCase()}`,
+            dp_name: res.dp_name || 'Distribution Point',
+            item_count: payload.items.length,
+            total_qty: totalQty,
+          },
+        ],
+      });
+    } catch (err: any) {
+      showNotice('err', err.message || 'Edit failed safely.');
+      throw err;
+    }
+  };
+
+  const handleHistoryDeleteConfirm = async (distributionId: string) => {
+    try {
+      const res = await callApiWithRetry('delete_distribution', {
+        distribution_id: distributionId,
+      });
+      if (loadedDist?.id === distributionId) {
+        setLoadedDist(null);
+        setDraftInitializedKey('');
+      }
+      await fetchData(reportDate, activeJobIds, historyLimit);
+
+      setSuccessPopup({
+        kind: 'deleted',
+        title: 'Transaction Deleted Successfully!',
+        subtitle:
+          res.message ||
+          'The transaction has been permanently removed and all deducted stock has been restored to warehouse inventory.',
+        reportDate: res.distribution_date || undefined,
+        transactions: [
+          {
+            txn_code: res.txn_code || `DIST-${distributionId.split('-')[0].toUpperCase()}`,
+            dp_name: res.dp_name || 'Distribution Point',
+          },
+        ],
+      });
+    } catch (err: any) {
+      showNotice('err', err.message || 'Delete failed safely.');
+      throw err;
     }
   };
 
@@ -1262,8 +1757,7 @@ export default function DpDailyReportGeneratorPage() {
     const lines: string[] = [
       `*Daily Distribution Report (${streamFilter === 'ALL' ? 'LPG & NFI' : streamFilter})*`,
       `DP: ${headerTitle}`,
-      `Date: ${reportDate} (GMT+6)`,
-      `Total Items HH: ${totalItemHh} | Total Units: ${totalDraftQty}`,
+      `Date: ${formatDisplayDate(reportDate)} (GMT+6)`,
       '',
     ];
 
@@ -1302,54 +1796,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Protected Delete Handlers
-  const openDeleteDistModal = (dist: SavedDistribution) => {
-    setDeleteDistTarget(dist);
-    setDeleteError('');
-    setDeleteTyped('');
-    setDeleteRestoreInv(false);
-    setDeletePassInput(deleteUnlocked ? deletePassSession : '');
-    setDeleteStep(deleteUnlocked ? 2 : 1);
-    setDeleteSubmitting(false);
-  };
-
-  const handleVerifyDeletePass = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setDeleteError('');
-    setDeleteSubmitting(true);
-    try {
-      await callApi('verify_master_password', {}, deletePassInput);
-      setDeletePassSession(deletePassInput);
-      setDeleteUnlocked(true);
-      setDeleteStep(2);
-    } catch (err: any) {
-      setDeleteError(err.message || 'Invalid master password.');
-    } finally {
-      setDeleteSubmitting(false);
-    }
-  };
-
-  const handleConfirmDeleteDist = async () => {
-    if (!deleteDistTarget) return;
-    setDeleteError('');
-    setDeleteSubmitting(true);
-    try {
-      const res = await callApi(
-        'delete_distribution',
-        { distribution_id: deleteDistTarget.id, restore_inventory: deleteRestoreInv },
-        deletePassSession || deletePassInput
-      );
-      setDeleteDistTarget(null);
-      await fetchData(reportDate);
-      setDraftInitializedKey('');
-      showNotice('ok', res.message);
-    } catch (err: any) {
-      setDeleteError(err.message || 'Delete failed.');
-    } finally {
-      setDeleteSubmitting(false);
-    }
-  };
-
   const allConsoleLogs = activeJobs.flatMap((j) =>
     (j.logs || []).map((l) => ({
       jobId: j.id,
@@ -1374,7 +1820,7 @@ export default function DpDailyReportGeneratorPage() {
 
   return (
     <div className="min-h-screen bg-slate-50 p-3 sm:p-4 md:p-6 text-slate-800">
-      <div className="w-full max-w-[1680px] mx-auto space-y-4">
+      <div className="w-full max-w-[1680px] mx-auto space-y-5 pb-10">
         {/* Top Navigation Bar */}
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
           <div>
@@ -1382,7 +1828,8 @@ export default function DpDailyReportGeneratorPage() {
               DP Daily Distribution Report Generator (Auto + Manual)
             </h1>
             <p className="text-xs text-slate-500">
-              Unified LPG &amp; NFI daily reporting, All-DP batch fetch (LPG → NFI sequence), stock check &amp; direct save
+              Combined LPG &amp; NFI single transaction per DP, All-DP batch fetch (LPG → NFI),
+              stock check &amp; atomic ledger save
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1437,10 +1884,10 @@ export default function DpDailyReportGeneratorPage() {
           </div>
         )}
 
-        {/* Control & Auto-Fetch Bar */}
+        {/* Control & Auto-Fetch Bar (Operator Name Removed — Logged-in User Auto-Tracked) */}
         <div className="bg-white border border-indigo-200 rounded-xl p-4 shadow-sm space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end text-xs">
-            <div className="lg:col-span-3">
+            <div className="lg:col-span-4">
               <div className="flex items-center justify-between mb-1">
                 <label className="font-bold text-slate-700">Distribution Point (DP) *</label>
                 <button
@@ -1524,18 +1971,7 @@ export default function DpDailyReportGeneratorPage() {
               />
             </div>
 
-            <div className="lg:col-span-2">
-              <label className="block font-bold text-slate-700 mb-1">Operator Name (Audit)</label>
-              <input
-                type="text"
-                value={operatorName}
-                onChange={(e) => setOperatorName(e.target.value)}
-                placeholder="Your name"
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg"
-              />
-            </div>
-
-            <div className="lg:col-span-3 flex flex-wrap gap-2">
+            <div className="lg:col-span-4 flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={handleAutoFetchDailyData}
@@ -1551,8 +1987,25 @@ export default function DpDailyReportGeneratorPage() {
               <button
                 type="button"
                 onClick={() => {
-                  applyLiveResultsToDraft(liveResults, manifests, manifestItems);
-                  showNotice('ok', 'Re-applied latest portal results for this date.');
+                  const summary = applyLiveResultsToDraft(
+                    liveResults,
+                    manifests,
+                    manifestItems,
+                    reportDate
+                  );
+                  if (summary.matchedManifests > 0) {
+                    setSuccessPopup({
+                      kind: 'fetched',
+                      title: 'Portal Data Applied Successfully!',
+                      subtitle: `Applied cached portal results to ${summary.matchedManifests} manifest(s) for ${formatDisplayDate(
+                        reportDate
+                      )}.`,
+                      reportDate,
+                      fetchSummary: summary,
+                    });
+                  } else {
+                    showNotice('ok', 'No cached portal rows found for this date.');
+                  }
                 }}
                 title="Re-calculate quantities from live results already fetched today"
                 className="py-2 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold"
@@ -1623,7 +2076,7 @@ export default function DpDailyReportGeneratorPage() {
                 NFI: {nfiInDraftCount}
               </span>
               <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold border border-slate-200">
-                Date: {reportDate || todayDhaka}
+                Date: {formatDisplayDate(reportDate || todayDhaka)}
               </span>
             </div>
           </div>
@@ -1657,6 +2110,53 @@ export default function DpDailyReportGeneratorPage() {
           )}
         </div>
 
+        {/* Editing Loaded Report Banner OR Same-Day Existing Report Warning Banner */}
+        {loadedDist ? (
+          <div className="bg-amber-50 border-2 border-amber-300 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-amber-950 font-bold">
+              <span className="text-base">✏️</span>
+              <span>
+                Full Manifest Edit Mode — Updating{' '}
+                <code className="px-1.5 py-0.5 rounded bg-white border border-amber-300 font-mono">
+                  DIST-{loadedDist.id.split('-')[0].toUpperCase()}
+                </code>{' '}
+                ({dpNameById(loadedDist.distribution_point_id)} •{' '}
+                {formatDisplayDate(loadedDist.distribution_date)}). Any newly added products or
+                manifests will be saved into this same transaction.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleExitLoadedEditMode}
+              className="px-3 py-1.5 rounded-lg bg-white border border-amber-400 text-amber-900 font-bold hover:bg-amber-100 shrink-0"
+            >
+              Cancel Edit / New Report Mode
+            </button>
+          </div>
+        ) : (
+          sameDateReportsForActiveDp.length > 0 && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-amber-900 font-bold">
+                <span className="text-base">⚠️</span>
+                <span>
+                  Notice: <strong>{sameDateReportsForActiveDp.length}</strong> report(s) already
+                  submitted for <strong>{formatDisplayDate(reportDate)}</strong>
+                  {!isAllDpsMode && selectedDp ? ` at ${selectedDp.name}` : ''}. Click{' '}
+                  <strong>Load to Edit / Add Items</strong> to add new products into the same
+                  transaction, or confirm double warning for an emergency separate report.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleLoadPreviousReport(sameDateReportsForActiveDp[0])}
+                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100 shrink-0"
+              >
+                Load to Edit / Add Items
+              </button>
+            </div>
+          )
+        )}
+
         {/* Main 2-Column Workspace */}
         {loading ? (
           <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
@@ -1664,14 +2164,14 @@ export default function DpDailyReportGeneratorPage() {
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-            {/* LEFT (8 cols): Unified LPG + NFI Manifest Draft Blocks (Single DP or All DPs Grouped) */}
+            {/* LEFT (8 cols): Unified LPG + NFI Manifest Draft Blocks */}
             <div className="xl:col-span-8 space-y-4">
               {/* Add Extra Manual Manifest Bar */}
               <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 shadow-sm">
                 <span className="text-xs font-bold text-slate-800">
                   Manifests in Draft ({draftBlocks.length}) —{' '}
                   {isAllDpsMode ? `All DPs (${blocksByDp.length})` : selectedDp?.name || 'Select DP'}{' '}
-                  ({streamFilter === 'ALL' ? 'LPG + NFI' : streamFilter})
+                  ({streamFilter === 'ALL' ? 'LPG + NFI Combined' : streamFilter})
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <select
@@ -1720,7 +2220,6 @@ export default function DpDailyReportGeneratorPage() {
               ) : (
                 blocksByDp.map((dpGroup) => (
                   <div key={dpGroup.dpId} className="space-y-3">
-                    {/* DP Section Header (Always shown in All-DPs mode, or cleanly shown as summary bar) */}
                     {isAllDpsMode && (
                       <div className="bg-slate-900 text-white rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
                         <div className="flex items-center gap-2">
@@ -1731,18 +2230,6 @@ export default function DpDailyReportGeneratorPage() {
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/30 text-emerald-100 border border-emerald-400/40">
                             {dpGroup.nfiCount} NFI
                           </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-[10px]">
-                          {dpGroup.lpgSaved && (
-                            <span className="px-2 py-0.5 rounded bg-amber-400/20 text-amber-200 font-bold">
-                              LPG Saved
-                            </span>
-                          )}
-                          {dpGroup.nfiSaved && (
-                            <span className="px-2 py-0.5 rounded bg-amber-400/20 text-amber-200 font-bold">
-                              NFI Saved
-                            </span>
-                          )}
                         </div>
                       </div>
                     )}
@@ -1770,7 +2257,6 @@ export default function DpDailyReportGeneratorPage() {
                           >
                             <div className="space-y-1 min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                {/* Prominent LPG / NFI Stream Badge */}
                                 <span
                                   className={`text-[10px] font-extrabold uppercase px-2.5 py-0.5 rounded-full text-white ${
                                     isLpg ? 'bg-indigo-600' : 'bg-emerald-600'
@@ -1820,7 +2306,7 @@ export default function DpDailyReportGeneratorPage() {
                               )}
                             </div>
 
-                            {/* Optional Independent Total HH (Blank by default, never changes Qty/Item HH) */}
+                            {/* Optional Independent Total HH */}
                             <div
                               className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-lg px-3 py-1.5"
                               title="Optional manifest-level Total HH (for CRI / unique HH tracking). Does not change product quantities."
@@ -1844,12 +2330,13 @@ export default function DpDailyReportGeneratorPage() {
                             </div>
                           </div>
 
-                          {/* Product Lines Table (No Rule/Source column, No Delete icon) */}
+                          {/* Product Lines Table */}
                           <div className="p-3.5 space-y-2">
                             {block.products.length === 0 ? (
                               <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
                                 <span>
-                                  No warehouse products mapped to this manifest yet. Add one manually below or configure default products in Master Manifests.
+                                  No warehouse products mapped to this manifest yet. Add one manually
+                                  below or configure default products in Master Manifests.
                                 </span>
                                 <button
                                   type="button"
@@ -1877,12 +2364,14 @@ export default function DpDailyReportGeneratorPage() {
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
                                       {block.products.map((pl) => {
-                                        const { whId, available } = getAvailableStockFor(
-                                          block.distribution_point_id,
-                                          block.stream_type,
-                                          pl.product_id
-                                        );
-                                        const isOver = Boolean(whId) && pl.quantity > available;
+                                        const { whId, available, isOpenStock } =
+                                          getAvailableStockFor(
+                                            block.distribution_point_id,
+                                            block.stream_type,
+                                            pl.product_id
+                                          );
+                                        const isOver =
+                                          !isOpenStock && Boolean(whId) && pl.quantity > available;
 
                                         return (
                                           <tr key={pl.key} className="hover:bg-slate-50/70">
@@ -1905,7 +2394,9 @@ export default function DpDailyReportGeneratorPage() {
                                               </select>
                                             </td>
                                             <td className="py-2 px-2 text-right font-mono">
-                                              {whId && pl.product_id ? (
+                                              {isOpenStock ? (
+                                                <span className="font-bold text-amber-600">∞</span>
+                                              ) : whId && pl.product_id ? (
                                                 <span
                                                   className={`font-bold ${
                                                     isOver ? 'text-rose-600' : 'text-slate-700'
@@ -1993,7 +2484,7 @@ export default function DpDailyReportGeneratorPage() {
               {/* Remarks Box */}
               <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-2">
                 <label className="block text-xs font-bold text-slate-700">
-                  Distribution Remarks / Audit Notes (optional)
+                  Distribution Remarks / Daily Note (optional)
                 </label>
                 <textarea
                   rows={2}
@@ -2005,44 +2496,28 @@ export default function DpDailyReportGeneratorPage() {
               </div>
             </div>
 
-            {/* RIGHT (4 cols): Warehouse Stock Check, Submit Actions & Saved Reports */}
+            {/* RIGHT (4 cols): STATIC Stock Check & Product Summary + STATIC Load Previous Report */}
             <div className="xl:col-span-4 space-y-4">
-              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm sticky top-4">
+              {/* Static Product Totals vs Warehouse Stock Card */}
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
                 <div className="p-4 bg-slate-900 text-white space-y-1">
                   <h2 className="text-sm font-bold">Stock Check &amp; Final Report Summary</h2>
                   <p className="text-[11px] text-slate-300">
                     {isAllDpsMode ? 'All Distribution Points' : selectedDp?.name || 'DP'} •{' '}
-                    {streamFilter === 'ALL' ? 'LPG & NFI' : streamFilter} • {reportDate}
+                    {streamFilter === 'ALL' ? 'LPG & NFI Combined' : streamFilter} •{' '}
+                    {formatDisplayDate(reportDate)}
                   </p>
                 </div>
 
                 <div className="p-4 space-y-4">
-                  <div className="grid grid-cols-2 gap-2.5 text-center">
-                    <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-100">
-                      <span className="text-[10px] font-bold text-indigo-700 uppercase block">
-                        Total Items HH
-                      </span>
-                      <span className="text-xl font-extrabold text-indigo-950">
-                        {totalItemHh}
-                      </span>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-100">
-                      <span className="text-[10px] font-bold text-emerald-700 uppercase block">
-                        Total Units
-                      </span>
-                      <span className="text-xl font-extrabold text-emerald-950">
-                        {totalDraftQty}
-                      </span>
-                    </div>
-                  </div>
-
                   {stockShortages.length > 0 && (
                     <div className="p-3 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
                       <p className="font-extrabold">
                         ⚠ Stock Mismatch Warning ({stockShortages.length} product(s))
                       </p>
                       <p className="text-[11px]">
-                        Distributed quantity exceeds available warehouse inventory for highlighted items below. Review before saving!
+                        Distributed quantity exceeds available warehouse inventory for highlighted
+                        items below. Review before submitting!
                       </p>
                     </div>
                   )}
@@ -2056,15 +2531,15 @@ export default function DpDailyReportGeneratorPage() {
                         No non-zero product quantities in draft yet.
                       </p>
                     ) : (
-                      <div className="border border-slate-200 rounded-lg overflow-hidden max-h-64 overflow-y-auto">
+                      <div className="border border-slate-200 rounded-lg overflow-x-auto">
                         <table className="w-full text-[11px] text-left border-collapse">
-                          <thead className="bg-slate-100 text-slate-600 sticky top-0">
+                          <thead className="bg-slate-100 text-slate-600">
                             <tr>
-                              <th className="px-2.5 py-1.5">Product</th>
-                              <th className="px-2 py-1.5 text-right">HH</th>
-                              <th className="px-2 py-1.5 text-right">Qty</th>
-                              <th className="px-2 py-1.5 text-right">Stock</th>
-                              <th className="px-2.5 py-1.5 text-right">Rem.</th>
+                              <th className="px-2.5 py-2">Product</th>
+                              <th className="px-2 py-2 text-right">Qty</th>
+                              <th className="px-2 py-2 text-right">HH</th>
+                              <th className="px-2 py-2 text-right">Stock</th>
+                              <th className="px-2.5 py-2 text-right">Rem.</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
@@ -2073,7 +2548,7 @@ export default function DpDailyReportGeneratorPage() {
                                 key={ps.key}
                                 className={ps.is_shortage ? 'bg-rose-50 text-rose-900' : ''}
                               >
-                                <td className="px-2.5 py-1.5 font-semibold break-words">
+                                <td className="px-2.5 py-2 font-semibold break-words">
                                   <span
                                     className={`inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded mr-1 text-white ${
                                       ps.stream === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
@@ -2088,21 +2563,29 @@ export default function DpDailyReportGeneratorPage() {
                                     </span>
                                   )}
                                 </td>
-                                <td className="px-2 py-1.5 text-right font-bold text-indigo-700">
-                                  {ps.draft_hh}
-                                </td>
-                                <td className="px-2 py-1.5 text-right font-bold">
+                                <td className="px-2 py-2 text-right font-black text-slate-900">
                                   {ps.draft_qty}
                                 </td>
-                                <td className="px-2 py-1.5 text-right font-mono">
-                                  {ps.warehouse_id ? ps.effective_available : '-'}
+                                <td className="px-2 py-2 text-right font-bold text-indigo-700">
+                                  {ps.draft_hh}
+                                </td>
+                                <td className="px-2 py-2 text-right font-mono">
+                                  {ps.is_open_stock
+                                    ? '∞'
+                                    : ps.warehouse_id
+                                    ? ps.effective_available
+                                    : '-'}
                                 </td>
                                 <td
-                                  className={`px-2.5 py-1.5 text-right font-mono font-bold ${
+                                  className={`px-2.5 py-2 text-right font-mono font-bold ${
                                     ps.is_shortage ? 'text-rose-700' : 'text-emerald-700'
                                   }`}
                                 >
-                                  {ps.warehouse_id ? ps.remaining_after : '-'}
+                                  {ps.is_open_stock
+                                    ? '∞'
+                                    : ps.warehouse_id
+                                    ? ps.remaining_after
+                                    : '-'}
                                 </td>
                               </tr>
                             ))}
@@ -2115,15 +2598,17 @@ export default function DpDailyReportGeneratorPage() {
                   <div className="space-y-2 pt-2 border-t border-slate-100">
                     <button
                       type="button"
-                      onClick={() => setSaveModalOpen(true)}
-                      disabled={saveGroups.length === 0}
+                      onClick={handleInitiateSubmit}
+                      disabled={saveGroups.length === 0 || checkingDuplicate || savingReport}
                       className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-40 shadow-sm"
                     >
-                      {saveGroups.length > 1
-                        ? `Review & Save ${saveGroups.length} Reports (${totalLinesToSave} Lines)`
-                        : saveGroups[0]?.distribution_id
-                        ? 'Review & Update Saved Report'
-                        : 'Review & Save Distribution Report'}
+                      {checkingDuplicate
+                        ? 'Checking Same-Day Reports...'
+                        : loadedDist
+                        ? `Review & Update DIST-${loadedDist.id.split('-')[0].toUpperCase()}`
+                        : saveGroups.length > 1
+                        ? `Review & Submit ${saveGroups.length} DP Reports (${totalLinesToSave} Lines)`
+                        : `Review & Submit Combined Report (${totalLinesToSave} Lines)`}
                     </button>
 
                     <button
@@ -2138,82 +2623,82 @@ export default function DpDailyReportGeneratorPage() {
                 </div>
               </div>
 
-              {/* Saved Distribution Reports for Selected Date */}
+              {/* STATIC Load Previous Report Card */}
               <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-                <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
+                <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-800">
-                    Saved Reports on {reportDate} ({savedDistributions.length})
+                    Load Previous Report ({formatDisplayDate(reportDate)}) •{' '}
+                    {reportsOnSelectedDate.length}
                   </span>
                   <button
                     type="button"
-                    onClick={() => fetchData(reportDate)}
-                    className="text-[11px] font-semibold text-indigo-600 hover:underline"
+                    onClick={() => fetchData(reportDate, activeJobIds, historyLimit)}
+                    className="text-[11px] font-semibold text-indigo-600 hover:underline shrink-0"
                   >
                     Refresh
                   </button>
                 </div>
 
-                {savedDistributions.length === 0 ? (
+                {reportsOnSelectedDate.length === 0 ? (
                   <div className="p-5 text-center text-xs text-slate-400">
-                    No distribution reports saved yet for {reportDate}.
+                    No distribution reports submitted yet for {formatDisplayDate(reportDate)}.
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-100 max-h-[380px] overflow-y-auto">
-                    {savedDistributions.map((dist) => {
-                      const dItems = savedDistItems.filter(
-                        (it) => it.distribution_id === dist.id
-                      );
-                      const sumQty = dItems.reduce((a, b) => a + (b.quantity || 0), 0);
-                      const isLpg = dist.distribution_type.toUpperCase() !== 'NFI';
+                  <div className="divide-y divide-slate-100">
+                    {reportsOnSelectedDate.map((dist) => {
+                      const dItems = dist.distribution_items || [];
+                      const sumQty = dItems.reduce((a, b) => a + (Number(b.quantity) || 0), 0);
+                      const streamLbl = (dist.distribution_type || '').trim().toUpperCase();
+                      const isLoaded = loadedDist?.id === dist.id;
+                      const dpLabel =
+                        dist.distribution_points?.name || dpNameById(dist.distribution_point_id);
 
                       return (
-                        <div key={dist.id} className="p-3 space-y-1.5 text-xs hover:bg-slate-50">
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="flex items-center gap-1.5">
+                        <div
+                          key={dist.id}
+                          className={`p-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                            isLoaded ? 'bg-amber-50/70' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {streamLbl && (
                                 <span
-                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded text-white ${
-                                    isLpg ? 'bg-indigo-600' : 'bg-emerald-600'
-                                  }`}
+                                  className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getStreamBadgeClass(
+                                    streamLbl
+                                  )}`}
                                 >
-                                  {dist.distribution_type}
+                                  {streamLbl}
                                 </span>
-                                <span className="font-bold text-slate-900">
-                                  {dpNameById(dist.distribution_point_id)}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-slate-500 mt-0.5">
-                                {dItems.length} line(s) • Total Units: <strong>{sumQty}</strong>
-                              </p>
-                              <p className="text-[10px] text-slate-400">
-                                {dist.submitted_at_gmt6 || formatDhakaTime(dist.created_at)}
-                                {(dist.edit_count || 0) > 0 && ` • Edits: ${dist.edit_count}`}
-                              </p>
+                              )}
+                              <span className="font-bold text-slate-900 truncate">{dpLabel}</span>
                             </div>
-                            <div className="flex items-center gap-1 shrink-0">
+                            <p className="text-[11px] text-slate-500">
+                              <span className="font-mono font-bold text-indigo-600">
+                                DIST-{dist.id.split('-')[0].toUpperCase()}
+                              </span>{' '}
+                              • {dItems.length} line(s) • Qty: <strong>{sumQty}</strong>
+                            </p>
+                            <p className="text-[10px] text-slate-400">
+                              By {getDisplayUserName(dist.created_by_name, dist.created_by_email)} •{' '}
+                              {dist.submitted_at_gmt6 || formatStoredWallTime(dist.created_at)}
+                            </p>
+                          </div>
+
+                          <div className="shrink-0">
+                            {isLoaded ? (
+                              <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-amber-200 text-amber-950">
+                                Loaded
+                              </span>
+                            ) : (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setSelectedDpId(dist.distribution_point_id);
-                                  setStreamFilter('ALL');
-                                  setDraftInitializedKey('');
-                                  showNotice(
-                                    'ok',
-                                    `Loaded ${dpNameById(dist.distribution_point_id)} into editor.`
-                                  );
-                                }}
-                                className="text-[11px] font-semibold px-2 py-1 rounded bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                                onClick={() => handleLoadPreviousReport(dist)}
+                                className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
                               >
                                 Load
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => openDeleteDistModal(dist)}
-                                className="text-[11px] font-semibold px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100"
-                              >
-                                Del
-                              </button>
-                            </div>
+                            )}
                           </div>
                         </div>
                       );
@@ -2224,304 +2709,50 @@ export default function DpDailyReportGeneratorPage() {
             </div>
           </div>
         )}
+
+        {/* FULL-WIDTH BOTTOM SECTION: LAST TRANSACTIONS (5 DISTINCT COLOR PATTERNS PER PAGE, FULL MANIFEST EDIT, EXCEL/PDF) */}
+        <DistributionHistorySection
+          historyItems={historyDistributions}
+          totalDbCount={totalHistoryCount}
+          distributionPoints={dps}
+          inventoryRows={inventoryRows}
+          isLoading={loading}
+          isLoadingMore={isLoadingMoreHistory}
+          onLoadMore={handleLoadMoreHistory}
+          onRefresh={() => fetchData(reportDate, activeJobIds, historyLimit)}
+          onLoadForFullEdit={handleLoadPreviousReport}
+          onEditSave={handleHistoryEditSave}
+          onDeleteConfirm={handleHistoryDeleteConfirm}
+        />
       </div>
 
-      {/* Interactive Pre-Save Confirmation & Stock Mismatch Warning Modal */}
-      {saveModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
-          onClick={() => !savingReport && setSaveModalOpen(false)}
-        >
-          <div
-            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              className={`px-5 py-4 border-b flex items-start justify-between gap-2 ${
-                stockShortages.length > 0
-                  ? 'bg-rose-50 border-rose-200'
-                  : 'bg-emerald-50 border-emerald-200'
-              }`}
-            >
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  Confirm Save Daily Distribution Report ({saveGroups.length} Batch
-                  {saveGroups.length > 1 ? 'es' : ''})
-                </h3>
-                <p className="text-xs text-slate-600 mt-0.5">
-                  {isAllDpsMode ? 'All Distribution Points' : selectedDp?.name} • {reportDate}{' '}
-                  (GMT+6)
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => !savingReport && setSaveModalOpen(false)}
-                className="font-bold text-slate-600 px-2 py-1"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
-              {stockShortages.length > 0 && (
-                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 space-y-1.5">
-                  <p className="font-extrabold text-sm">⚠ Pre-Save Stock Shortage Warning</p>
-                  <p>
-                    The following product(s) exceed available warehouse inventory. Verify numbers before proceeding:
-                  </p>
-                  <ul className="list-disc pl-5 space-y-0.5 font-semibold">
-                    {stockShortages.map((s) => (
-                      <li key={s.key}>
-                        [{s.stream}] {s.product_name} ({s.dp_name}): Draft {s.draft_qty} vs
-                        Available {s.effective_available} (Short by {Math.abs(s.remaining_after)})
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
-                <div>
-                  <span className="text-slate-500">Operator (Audit):</span>{' '}
-                  <strong className="text-slate-900">{operatorName || 'Operator'}</strong>
-                </div>
-                <div>
-                  <span className="text-slate-500">Reports to Save:</span>{' '}
-                  <strong className="text-slate-900">
-                    {saveGroups.length} ({totalLinesToSave} lines)
-                  </strong>
-                </div>
-                <div>
-                  <span className="text-slate-500">Total Items HH:</span>{' '}
-                  <strong className="text-indigo-700">{totalItemHh}</strong>
-                </div>
-                <div>
-                  <span className="text-slate-500">Total Units:</span>{' '}
-                  <strong className="text-emerald-700">{totalDraftQty}</strong>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <p className="font-bold text-slate-700">Reports included in this Save:</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {saveGroups.map((g) => (
-                    <span
-                      key={`${g.distribution_point_id}_${g.distribution_type}`}
-                      className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-slate-800"
-                    >
-                      <span
-                        className={`mr-1.5 px-1.5 py-0.5 rounded text-[9px] text-white ${
-                          g.distribution_type === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
-                        }`}
-                      >
-                        {g.distribution_type}
-                      </span>
-                      {g.dp_name} ({g.items.length} line{g.items.length > 1 ? 's' : ''})
-                      {g.distribution_id ? ' • Update' : ' • New'}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <table className="w-full text-xs text-left border-collapse">
-                  <thead className="bg-slate-100 text-slate-600">
-                    <tr>
-                      <th className="px-3 py-2">Product</th>
-                      <th className="px-3 py-2 text-right">Item HH</th>
-                      <th className="px-3 py-2 text-right">Distributed Qty</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {productSummaryList.map((ps) => (
-                      <tr key={ps.key}>
-                        <td className="px-3 py-1.5 font-semibold">
-                          <span
-                            className={`inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded mr-1 text-white ${
-                              ps.stream === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
-                            }`}
-                          >
-                            {ps.stream}
-                          </span>
-                          {ps.product_name}
-                          {isAllDpsMode && (
-                            <span className="text-[10px] text-slate-400 ml-1">({ps.dp_name})</span>
-                          )}
-                        </td>
-                        <td className="px-3 py-1.5 text-right font-bold text-indigo-700">
-                          {ps.draft_hh}
-                        </td>
-                        <td className="px-3 py-1.5 text-right font-bold">{ps.draft_qty}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {anyGroupHasWarehouse && (
-                <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50/70 border border-amber-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={adjustInventoryOnSave}
-                    onChange={(e) => setAdjustInventoryOnSave(e.target.checked)}
-                    className="mt-0.5"
-                  />
-                  <div>
-                    <span className="font-bold text-amber-950 block">
-                      Also deduct/adjust warehouse inventory stock automatically
-                    </span>
-                    <span className="text-[11px] text-amber-800">
-                      Leave unchecked if a database trigger or separate stock workflow already deducts inventory.
-                    </span>
-                  </div>
-                </label>
-              )}
-            </div>
-
-            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSaveModalOpen(false)}
-                disabled={savingReport}
-                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmSaveReport}
-                disabled={savingReport}
-                className={`text-xs font-bold px-4 py-2 rounded-lg text-white disabled:opacity-50 ${
-                  stockShortages.length > 0
-                    ? 'bg-rose-600 hover:bg-rose-700'
-                    : 'bg-emerald-600 hover:bg-emerald-700'
-                }`}
-              >
-                {savingReport
-                  ? 'Saving...'
-                  : stockShortages.length > 0
-                  ? 'Save Anyway (Acknowledge Shortage)'
-                  : `Confirm & Save (${saveGroups.length})`}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Master-Password Protected Delete Modal for Saved Distribution */}
-      {deleteDistTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
-          onClick={() => !deleteSubmitting && setDeleteDistTarget(null)}
-        >
-          <div
-            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 bg-rose-50 border-b border-rose-100 flex items-start justify-between gap-2">
-              <div>
-                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-rose-600 text-white">
-                  {deleteStep === 1 ? 'Step 1: Master Password' : 'Step 2: Final Confirmation'}
-                </span>
-                <h3 className="text-base font-bold text-rose-950 mt-1">
-                  Delete Saved Distribution Report
-                </h3>
-                <p className="text-xs text-rose-800 mt-0.5">
-                  {dpNameById(deleteDistTarget.distribution_point_id)} (
-                  {deleteDistTarget.distribution_type}) • {deleteDistTarget.distribution_date}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => !deleteSubmitting && setDeleteDistTarget(null)}
-                className="text-rose-700 font-bold px-2 py-1"
-              >
-                ✕
-              </button>
-            </div>
-
-            {deleteStep === 1 ? (
-              <form onSubmit={handleVerifyDeletePass} className="p-5 space-y-3">
-                <input
-                  type="password"
-                  value={deletePassInput}
-                  onChange={(e) => setDeletePassInput(e.target.value)}
-                  placeholder="Enter master password..."
-                  autoFocus
-                  required
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-                {deleteError && <p className="text-xs text-rose-600 font-semibold">{deleteError}</p>}
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDeleteDistTarget(null)}
-                    className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={deleteSubmitting}
-                    className="text-xs font-bold px-4 py-2 rounded-lg bg-slate-900 text-white disabled:opacity-50"
-                  >
-                    {deleteSubmitting ? 'Verifying...' : 'Verify & Continue ->'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="p-5 space-y-3 text-xs">
-                {deleteDistTarget.warehouse_id && (
-                  <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={deleteRestoreInv}
-                      onChange={(e) => setDeleteRestoreInv(e.target.checked)}
-                    />
-                    Also restore deleted quantities back to warehouse inventory
-                  </label>
-                )}
-                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 space-y-2">
-                  <p>
-                    Type{' '}
-                    <code className="px-1.5 py-0.5 rounded bg-white border border-rose-300">
-                      DELETE
-                    </code>{' '}
-                    below to confirm:
-                  </p>
-                  <input
-                    type="text"
-                    value={deleteTyped}
-                    onChange={(e) => setDeleteTyped(e.target.value)}
-                    placeholder="Type DELETE..."
-                    autoFocus
-                    className="w-full px-3 py-1.5 text-sm border border-rose-300 rounded-lg bg-white"
-                  />
-                </div>
-                {deleteError && <p className="text-xs text-rose-600 font-semibold">{deleteError}</p>}
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDeleteDistTarget(null)}
-                    disabled={deleteSubmitting}
-                    className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleConfirmDeleteDist}
-                    disabled={deleteSubmitting || deleteTyped.trim().toUpperCase() !== 'DELETE'}
-                    className="text-xs font-bold px-4 py-2 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-40"
-                  >
-                    {deleteSubmitting ? 'Deleting...' : 'Delete Permanently'}
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {/* DUPLICATE WARNING + AT-A-GLANCE REVIEW + BIG GREEN TICK SUCCESS POPUP */}
+      <ReportSubmitModals
+        reportDate={reportDate}
+        submitterName={authUserName}
+        remarks={remarks}
+        saveGroups={saveGroups}
+        stockShortages={stockShortages}
+        duplicateExistingReports={duplicateExistingReports}
+        duplicateWarningOpen={duplicateWarningOpen}
+        reviewModalOpen={reviewModalOpen}
+        isAdditionalConfirmed={isAdditionalConfirmed}
+        isSubmitting={savingReport}
+        submitStatusText={submitStatusText}
+        submitErrorText={submitErrorText}
+        successPopup={successPopup}
+        onCloseDuplicateWarning={() => setDuplicateWarningOpen(false)}
+        onProceedFromDuplicateWarning={handleProceedFromDuplicateWarning}
+        onLoadExistingFromDuplicate={handleLoadPreviousReport}
+        onCloseReviewModal={() => {
+          setReviewModalOpen(false);
+          setSubmitStatusText('');
+          setSubmitErrorText('');
+          activeRequestIdRef.current = null;
+        }}
+        onConfirmSubmit={handleConfirmSubmitReport}
+        onCloseSuccessPopup={() => setSuccessPopup(null)}
+      />
     </div>
   );
 }
