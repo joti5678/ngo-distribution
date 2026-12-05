@@ -1,183 +1,278 @@
-"use client";
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import React, { useState, useEffect, useRef } from 'react';
-import { Icons } from './../../components/Icons';
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Icons } from '../../components/Icons';
 import { createClient } from '@supabase/supabase-js';
 import * as XLSX from 'xlsx';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+  StyledExcelColumn,
+  exportStyledExcelWorkbook,
+} from '@/lib/styledExcel';
 
 const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '', 
+  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
 );
 
-// ডেট ফরম্যাট করার জন্য হেল্পার ফাংশন
-const formatDisplayDate = (dateString: string) => {
-  if (!dateString) return '';
-  const datePart = dateString.split('T')[0]; 
-  const [year, month, day] = datePart.split('-');
-  return `${day}/${month}/${year}`;
-};
+interface WarehouseLite {
+  id: string;
+  name: string;
+  code: string | null;
+}
 
-// সিলেক্ট করা তারিখের সাথে বর্তমান সময় যুক্ত করার ফাংশন (সঠিক সর্টিংয়ের জন্য)
-const getSortableDateString = (selectedDateStr: string) => {
-  if (!selectedDateStr) return '';
-  const now = new Date();
-  const hours = String(now.getHours()).padStart(2, '0');
-  const minutes = String(now.getMinutes()).padStart(2, '0');
-  const seconds = String(now.getSeconds()).padStart(2, '0');
-  return `${selectedDateStr}T${hours}:${minutes}:${seconds}.000Z`;
-};
+interface ProductLite {
+  id: string;
+  name: string;
+  code: string;
+  unit_type: string;
+  product_type: string;
+  sort_order: number;
+}
+
+interface PartnerLite {
+  id: string;
+  name: string;
+  type: string | null;
+}
+
+interface BagItem extends ProductLite {
+  product_id: string;
+  qty: number | '';
+}
+
+interface EntryTxn {
+  id: string;
+  warehouse_id: string;
+  product_id: string;
+  partner_id: string | null;
+  quantity: number;
+  reference_no: string | null;
+  remarks: string | null;
+  created_at: string;
+  created_by_email?: string | null;
+  updated_at?: string | null;
+  updated_by_email?: string | null;
+  warehouses?: { name: string; code: string | null } | null;
+  products?: {
+    name: string;
+    code: string | null;
+    unit_type: string | null;
+    product_type: string | null;
+  } | null;
+  partners?: { name: string } | null;
+}
+
+const NO_SPINNER_CLS =
+  '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
+
+function preventArrowStep(e: React.KeyboardEvent<HTMLInputElement>) {
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();
+}
+
+function getTodayGmt6(): string {
+  const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const yyyy = nowGmt6.getUTCFullYear();
+  const mm = String(nowGmt6.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(nowGmt6.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function toGmt6DateKey(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return String(iso).split('T')[0] || '';
+  const shifted = new Date(dt.getTime() + 6 * 60 * 60 * 1000);
+  const yyyy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatGmt6DisplayDate(iso?: string | null): string {
+  const key = toGmt6DateKey(iso);
+  if (!key) return '-';
+  const [y, m, d] = key.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+function formatGmt6DisplayTime(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return '';
+  return dt.toLocaleTimeString('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function generateClientRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `wh-entry-${crypto.randomUUID()}`;
+  }
+  return `wh-entry-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`;
+    }
+    if (session?.user?.id) {
+      headers['x-user-id'] = session.user.id;
+    } else if (typeof window !== 'undefined') {
+      const raw = localStorage.getItem('user_session');
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.id) headers['x-user-id'] = String(parsed.id);
+    }
+  } catch {
+    // Handled on server
+  }
+  return headers;
+}
 
 export default function BulkEntryPage() {
-  const [warehouses, setWarehouses] = useState<any[]>([]);
-  const [products, setProducts] = useState<any[]>([]);
-  const [partners, setPartners] = useState<any[]>([]);
-  const [transactions, setTransactions] = useState<any[]>([]);
-  const [currentUser, setCurrentUser] = useState<any>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [msg, setMsg] = useState({ text: '', type: '' });
+  const [warehouses, setWarehouses] = useState<WarehouseLite[]>([]);
+  const [products, setProducts] = useState<ProductLite[]>([]);
+  const [partners, setPartners] = useState<PartnerLite[]>([]);
+  const [transactions, setTransactions] = useState<EntryTxn[]>([]);
+  const [noWhAssigned, setNoWhAssigned] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [msg, setMsg] = useState<{ text: string; type: 'success' | 'error' | '' }>({
+    text: '',
+    type: '',
+  });
 
   // Form Settings
-  const [entryDate, setEntryDate] = useState('');
-  const [receiveSourceType, setReceiveSourceType] = useState('DONOR_PARTNER'); 
-  const [bulkPartnerId, setBulkPartnerId] = useState('');
-  const [bulkWarehouseId, setBulkWarehouseId] = useState('');
-  const [bulkRefNo, setBulkRefNo] = useState(''); 
-  const [bulkRemarks, setBulkRemarks] = useState('');
-  
-  // Interactive Builder States
-  const [bagItems, setBagItems] = useState<any[]>([]);
-  const [productSearch, setProductSearch] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [entryDate, setEntryDate] = useState<string>('');
+  const [receiveSourceType, setReceiveSourceType] = useState<string>('DONOR_PARTNER');
+  const [bulkPartnerId, setBulkPartnerId] = useState<string>('');
+  const [bulkWarehouseId, setBulkWarehouseId] = useState<string>('');
+  const [bulkRefNo, setBulkRefNo] = useState<string>('');
+  const [bulkRemarks, setBulkRemarks] = useState<string>('');
 
-  // Filters for Table
-  const [searchTable, setSearchTable] = useState('');
-  const [historyWhFilter, setHistoryWhFilter] = useState('ALL');
-  const [historyDateFilter, setHistoryDateFilter] = useState('');
+  // Builder States
+  const [bagItems, setBagItems] = useState<BagItem[]>([]);
+  const [productSearch, setProductSearch] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+
+  // Confirm & Success Popups (Idempotency Key bound to confirmation)
+  const [confirmSaveOpen, setConfirmSaveOpen] = useState<boolean>(false);
+  const [pendingClientReqId, setPendingClientReqId] = useState<string>('');
+  const [successPopup, setSuccessPopup] = useState<{
+    warehouseName: string;
+    itemCount: number;
+    totalQty: number;
+    dateStr: string;
+  } | null>(null);
+
+  // History Table Filters
+  const [searchTable, setSearchTable] = useState<string>('');
+  const [historyWhFilter, setHistoryWhFilter] = useState<string>('ALL');
+  const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [exportingExcel, setExportingExcel] = useState<boolean>(false);
 
   // Pagination States
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageChunk, setPageChunk] = useState(0); 
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageChunk, setPageChunk] = useState<number>(0);
   const itemsPerPage = 5;
 
-  // Modals
-  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
-  const [editingTxn, setEditingTxn] = useState<any>(null);
+  // Edit & Revert Modals
+  const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
+  const [editingTxn, setEditingTxn] = useState<EntryTxn | null>(null);
   const [editQty, setEditQty] = useState<number | ''>('');
-  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [editRemarks, setEditRemarks] = useState<string>('');
+  const [editRefNo, setEditRefNo] = useState<string>('');
+  const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
 
-  const [revertModalOpen, setRevertModalOpen] = useState(false);
-  const [txnToRevert, setTxnToRevert] = useState<any>(null);
+  const [revertModalOpen, setRevertModalOpen] = useState<boolean>(false);
+  const [txnToRevert, setTxnToRevert] = useState<EntryTxn | null>(null);
 
   // Excel Bulk Upload States
-  const [isExcelPreviewOpen, setIsExcelPreviewOpen] = useState(false);
-  const [excelPreviewData, setExcelPreviewData] = useState<any[]>([]);
-  const [invalidExcelRows, setInvalidExcelRows] = useState<any[]>([]);
+  const [isExcelPreviewOpen, setIsExcelPreviewOpen] = useState<boolean>(false);
+  const [excelPreviewData, setExcelPreviewData] = useState<BagItem[]>([]);
+  const [invalidExcelRows, setInvalidExcelRows] = useState<
+    { row: number; code: string; error: string }[]
+  >([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
     setMsg({ text, type });
-    setTimeout(() => setMsg({ text: '', type: '' }), 4000);
+    setTimeout(() => setMsg({ text: '', type: '' }), 4500);
   };
 
-  useEffect(() => {
-    const today = new Date();
-    const dateStr = new Date(today.getTime() - (today.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
-    setEntryDate(dateStr);
-    
-    fetchInitialData();
+  const fetchEntryData = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/entry', {
+        headers,
+        cache: 'no-store',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load stock entry data.');
+
+      const allowedWhs: WarehouseLite[] = data.warehouses || [];
+      setWarehouses(allowedWhs);
+      setProducts(data.products || []);
+      setPartners(data.partners || []);
+      setTransactions(data.transactions || []);
+      setNoWhAssigned(Boolean(data.no_wh_assigned));
+
+      if (data.today_gmt6) {
+        setEntryDate((prev) => prev || data.today_gmt6);
+      }
+
+      if (allowedWhs.length === 1) {
+        setBulkWarehouseId((prev) => prev || allowedWhs[0].id);
+      }
+    } catch (err: any) {
+      showMessage(err?.message || 'Error loading stock entry module.', 'error');
+    } finally {
+      setIsLoading(false);
+    }
   }, []);
 
-  // Reset pagination when filters change
+  useEffect(() => {
+    setEntryDate(getTodayGmt6());
+    fetchEntryData();
+  }, [fetchEntryData]);
+
   useEffect(() => {
     setCurrentPage(1);
     setPageChunk(0);
   }, [searchTable, historyWhFilter, historyDateFilter]);
 
-  const fetchInitialData = async () => {
-    setIsLoading(true);
-    
-    try {
-        const { data: { user } } = await supabase.auth.getUser();
-        if (user) setCurrentUser(user);
-
-        const sessionStr = localStorage.getItem('user_session');
-        const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-        
-        let profile = null;
-        if (user) {
-            const { data } = await supabase.from('profiles').select('*, user_roles(role_name)').eq('id', user.id).single();
-            profile = data;
-        }
-
-        const dbRoleName = String(profile?.user_roles?.role_name || profile?.role || sessionUser?.role || '').toUpperCase();
-        const isSuperAdmin = dbRoleName.includes('SUPER ADMIN') || dbRoleName === 'ADMIN' || dbRoleName.includes('WEB ADMIN');
-
-        const sessionWhIds = sessionUser?.assigned_wh_ids || [];
-
-        const [whRes, prodRes, partRes] = await Promise.all([
-          supabase.from('warehouses').select('id, name, code').order('name'),
-          supabase.from('products').select('id, name, code, unit_type, product_type').order('name'),
-          supabase.from('partners').select('id, name, type').order('name')
-        ]);
-
-        if (prodRes.data) setProducts(prodRes.data);
-        if (partRes.data) setPartners(partRes.data);
-
-        const allWhs = whRes.data || [];
-        const myWhs = isSuperAdmin ? allWhs : allWhs.filter(w => sessionWhIds.includes(w.id));
-        setWarehouses(myWhs);
-
-        await loadTransactions(isSuperAdmin, sessionWhIds);
-    } catch (err) {
-        console.error("Error fetching data:", err);
+  const handleAddToBag = (product: ProductLite) => {
+    if (bagItems.some((item) => item.product_id === product.id)) {
+      showMessage('Product is already in the Entry Bag.', 'error');
+      return;
     }
-    
-    setIsLoading(false);
-  };
-
-  const loadTransactions = async (isSuperAdmin: boolean, assignedIds: string[]) => {
-    let tQuery = supabase
-      .from('inventory_transactions')
-      .select(`
-        *,
-        warehouses (name, code),
-        products (name, code, unit_type, product_type),
-        partners (name)
-      `)
-      .eq('transaction_type', 'IN')
-      .is('transfer_id', null) 
-      .not('remarks', 'ilike', '%Transfer%') 
-      .order('created_at', { ascending: false })
-      .limit(500); 
-
-      if (!isSuperAdmin) {
-        if (assignedIds.length > 0) {
-            tQuery = tQuery.in('warehouse_id', assignedIds);
-        } else {
-            tQuery = tQuery.eq('id', '00000000-0000-0000-0000-000000000000'); 
-        }
-      }
-
-    const { data } = await tQuery;
-    if (data) setTransactions(data);
-  };
-
-  const handleAddToBag = (product: any) => {
-    if (bagItems.find(item => item.product_id === product.id)) return;
-    setBagItems(prev => [...prev, { product_id: product.id, qty: '', ...product }]);
+    setBagItems((prev) => [...prev, { ...product, product_id: product.id, qty: '' }]);
   };
 
   const handleRemoveFromBag = (productId: string) => {
-    setBagItems(bagItems.filter(i => i.product_id !== productId));
+    setBagItems((prev) => prev.filter((i) => i.product_id !== productId));
   };
 
   const handleUpdateQty = (productId: string, val: string) => {
-    setBagItems(bagItems.map(item => item.product_id === productId ? { ...item, qty: val === '' ? '' : Number(val) } : item));
+    setBagItems((prev) =>
+      prev.map((item) =>
+        item.product_id === productId
+          ? { ...item, qty: val === '' ? '' : Math.max(0, parseInt(val, 10) || 0) }
+          : item
+      )
+    );
   };
 
-  const handleDragStart = (e: React.DragEvent, product: any) => {
+  const handleDragStart = (e: React.DragEvent, product: ProductLite) => {
     e.dataTransfer.setData('text/plain', JSON.stringify(product));
   };
 
@@ -185,82 +280,111 @@ export default function BulkEntryPage() {
     e.preventDefault();
     try {
       const product = JSON.parse(e.dataTransfer.getData('text/plain'));
-      handleAddToBag(product);
-    } catch(err) { }
+      if (product?.id) handleAddToBag(product);
+    } catch {
+      // ignore invalid drag payload
+    }
   };
 
-  const handleStockEntry = async (e: React.FormEvent) => {
+  const handleInitiateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!entryDate) {
+      showMessage('Please select an entry date.', 'error');
+      return;
+    }
     if (!bulkWarehouseId || bagItems.length === 0) {
-      showMessage("Please select a warehouse and add at least one product.", "error");
+      showMessage('Please select a receiving warehouse and add at least one product.', 'error');
       return;
     }
-    
-    const invalidItems = bagItems.filter(i => !i.qty || i.qty <= 0);
-    if(invalidItems.length > 0) {
-      showMessage("Please enter a valid quantity for all items in the bag.", "error");
+    const invalidItems = bagItems.filter((i) => !i.qty || Number(i.qty) <= 0);
+    if (invalidItems.length > 0) {
+      showMessage('Please enter a valid quantity greater than 0 for all items in the bag.', 'error');
       return;
     }
+    setPendingClientReqId(generateClientRequestId());
+    setConfirmSaveOpen(true);
+  };
 
+  const handleConfirmStockEntry = async () => {
+    if (isSubmitting) return;
     setIsSubmitting(true);
-
     try {
-      const sourceName = receiveSourceType === 'CONTINGENCY' ? 'Contingency Stock' : 
-                         receiveSourceType === 'BULK_ENTRY' ? 'Initial Bulk Entry' : 'Donor/Partner';
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/entry', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'create',
+          payload: {
+            client_request_id: pendingClientReqId || generateClientRequestId(),
+            entry_date: entryDate,
+            source_type: receiveSourceType,
+            partner_id: receiveSourceType === 'DONOR_PARTNER' ? bulkPartnerId || null : null,
+            warehouse_id: bulkWarehouseId,
+            reference_no: bulkRefNo.trim() || null,
+            remarks: bulkRemarks.trim() || null,
+            items: bagItems.map((i) => ({
+              product_id: i.product_id,
+              quantity: Number(i.qty),
+            })),
+          },
+        }),
+      });
 
-      // 🚀 FIXED: Generating exact timestamp based on selected date to ensure proper sorting
-      const exactDateTimeStr = getSortableDateString(entryDate);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save stock entry.');
 
-      for (const item of bagItems) {
-        const { data: invData } = await supabase.from('inventory')
-          .select('*').eq('warehouse_id', bulkWarehouseId).eq('product_id', item.product_id).single();
+      const whName =
+        warehouses.find((w) => w.id === bulkWarehouseId)?.name || 'Selected Warehouse';
+      const totalQty = bagItems.reduce((s, i) => s + (Number(i.qty) || 0), 0);
 
-        if (invData) {
-          await supabase.from('inventory')
-            .update({ quantity: invData.quantity + item.qty, last_updated: new Date().toISOString() })
-            .eq('id', invData.id);
-        } else {
-          await supabase.from('inventory')
-            .insert([{ warehouse_id: bulkWarehouseId, product_id: item.product_id, quantity: item.qty }]);
-        }
+      setConfirmSaveOpen(false);
+      setSuccessPopup({
+        warehouseName: whName,
+        itemCount: bagItems.length,
+        totalQty,
+        dateStr: formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`),
+      });
 
-        await supabase.from('inventory_transactions').insert([{
-          warehouse_id: bulkWarehouseId,
-          product_id: item.product_id,
-          partner_id: receiveSourceType === 'DONOR_PARTNER' ? (bulkPartnerId || null) : null,
-          transaction_type: 'IN',
-          quantity: item.qty,
-          reference_no: bulkRefNo || null,
-          remarks: bulkRemarks || `Received via ${sourceName}`,
-          created_by: currentUser?.id || null,
-          created_by_email: currentUser?.email || null,
-          created_at: exactDateTimeStr // 👈 Time included for sorting, but exact date maintained
-        }]);
-      }
+      setBagItems([]);
+      setBulkRemarks('');
+      setBulkRefNo('');
+      setPendingClientReqId('');
 
-      showMessage("Bulk stock entry recorded successfully!", "success");
-      setBagItems([]); setBulkRemarks(''); setBulkRefNo('');
-      
-      const sessionStr = localStorage.getItem('user_session');
-      const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-      const roleName = String(sessionUser?.user_roles?.role_name || sessionUser?.role || '').toUpperCase();
-      const isSuperAdmin = roleName.includes('SUPER ADMIN') || roleName === 'ADMIN' || roleName.includes('WEB ADMIN');
-      await loadTransactions(isSuperAdmin, sessionUser?.assigned_wh_ids || []);
-
-    } catch (err) {
-      showMessage("Failed to process entry. Please try again.", "error");
+      await fetchEntryData();
+    } catch (err: any) {
+      setConfirmSaveOpen(false);
+      showMessage(err?.message || 'Failed to process entry.', 'error');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const downloadDemoExcel = () => {
-    const ws = XLSX.utils.json_to_sheet([{ "Product Code": "LPG-001", "Quantity": 50 }]);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Bulk_Upload_Template");
-    XLSX.writeFile(wb, "Bulk_Upload_Template.xlsx");
+  // Styled Demo Template Download
+  const downloadDemoExcel = async () => {
+    const sample1 = products[0] || { code: 'LPG-001', name: 'LPG Refill 12kg' };
+    const sample2 = products[1] || { code: 'NFI-001', name: 'Sample NFI Item' };
+    await exportStyledExcelWorkbook('Bulk_Entry_Upload_Template.xlsx', [
+      {
+        sheetName: 'Bulk_Upload_Template',
+        title: 'Warehouse Bulk Stock Entry — Upload Template',
+        subtitle:
+          'Fill Product Code (must match DB Product Code) and Quantity (> 0). Product Name column is optional for reference.',
+        columns: [
+          { key: 'Product Code', header: 'Product Code', width: 20, align: 'center' },
+          { key: 'Product Name', header: 'Product Name (Optional)', width: 34, align: 'left' },
+          { key: 'Quantity', header: 'Quantity', width: 14, align: 'right', numFmt: '#,##0' },
+        ],
+        rows: [
+          { 'Product Code': sample1.code || 'LPG-001', 'Product Name': sample1.name, Quantity: 50 },
+          { 'Product Code': sample2.code || 'NFI-001', 'Product Name': sample2.name, Quantity: 25 },
+        ],
+      },
+    ]);
   };
 
+  // Smart Excel Reader (supports both Styled Template and plain Excel)
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -270,151 +394,208 @@ export default function BulkEntryPage() {
       try {
         const data = new Uint8Array(event.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
-        const sheetName = workbook.SheetNames[0];
-        const sheet = workbook.Sheets[sheetName];
-        const rows: any[] = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        const matrix = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' }) as any[][];
 
-        const validItems: any[] = [];
-        const invalidItems: any[] = [];
+        const headerIdx = matrix.findIndex(
+          (row) =>
+            Array.isArray(row) &&
+            row.some((cell) => {
+              const txt = String(cell || '').trim().toLowerCase();
+              return txt === 'product code' || txt === 'product_code' || txt === 'productcode';
+            })
+        );
 
-        rows.forEach((row: any, index: number) => {
-          let codeStr = row["Product Code"] || row["product_code"] || row["ProductCode"] || "";
-          codeStr = String(codeStr).trim();
-          const qtyStr = row["Quantity"] || row["quantity"] || row["Qty"] || "";
-          const qty = Number(qtyStr);
+        const startIdx = headerIdx >= 0 ? headerIdx : 0;
+        const headers = (matrix[startIdx] || []).map((h) => String(h || '').trim().toLowerCase());
+        const codeCol = headers.findIndex(
+          (h) => h === 'product code' || h === 'product_code' || h === 'productcode' || h === 'code'
+        );
+        const qtyCol = headers.findIndex(
+          (h) => h === 'quantity' || h === 'qty' || h.includes('quantity')
+        );
 
+        const validItems: BagItem[] = [];
+        const invalidItems: { row: number; code: string; error: string }[] = [];
+
+        matrix.slice(startIdx + 1).forEach((row, idx) => {
+          if (!Array.isArray(row)) return;
+          const codeStr = String(row[codeCol >= 0 ? codeCol : 0] ?? '').trim();
+          const qtyRaw = row[qtyCol >= 0 ? qtyCol : 1];
+          const qty = Math.floor(Number(qtyRaw));
+
+          // Skip blank rows or GRAND TOTAL footer row
+          if (!codeStr && !qtyRaw) return;
+          if (codeStr.toLowerCase().includes('total')) return;
+
+          const excelRowNum = startIdx + idx + 2;
           if (!codeStr || isNaN(qty) || qty <= 0) {
-              invalidItems.push({ row: index + 2, code: codeStr, error: "Missing code or invalid quantity" });
-              return;
+            invalidItems.push({
+              row: excelRowNum,
+              code: codeStr || '(blank)',
+              error: 'Missing code or invalid quantity',
+            });
+            return;
           }
 
-          const product = products.find(p => p.code.toLowerCase() === codeStr.toLowerCase());
+          const product = products.find(
+            (p) => String(p.code || '').trim().toLowerCase() === codeStr.toLowerCase()
+          );
           if (product) {
-              validItems.push({ product_id: product.id, qty: qty, ...product });
+            validItems.push({ ...product, product_id: product.id, qty });
           } else {
-              invalidItems.push({ row: index + 2, code: codeStr, error: "Product code not found in DB" });
+            invalidItems.push({
+              row: excelRowNum,
+              code: codeStr,
+              error: 'Product code not found in database',
+            });
           }
         });
 
         setExcelPreviewData(validItems);
         setInvalidExcelRows(invalidItems);
         setIsExcelPreviewOpen(true);
-
-      } catch (err) {
-        showMessage("Failed to read Excel file. Please use the demo format.", "error");
+      } catch {
+        showMessage('Failed to read Excel file. Please use the Demo Format.', 'error');
       }
     };
     reader.readAsArrayBuffer(file);
-    if (fileInputRef.current) fileInputRef.current.value = ''; 
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const confirmExcelImport = () => {
-    const newBag = [...bagItems];
-    excelPreviewData.forEach(excelItem => {
-        const existingIndex = newBag.findIndex(b => b.product_id === excelItem.product_id);
-        if (existingIndex >= 0) {
-            newBag[existingIndex].qty = Number(newBag[existingIndex].qty || 0) + excelItem.qty;
+    setBagItems((prev) => {
+      const next = [...prev];
+      excelPreviewData.forEach((excelItem) => {
+        const existingIdx = next.findIndex((b) => b.product_id === excelItem.product_id);
+        if (existingIdx >= 0) {
+          next[existingIdx] = {
+            ...next[existingIdx],
+            qty: Number(next[existingIdx].qty || 0) + Number(excelItem.qty || 0),
+          };
         } else {
-            newBag.push(excelItem);
+          next.push(excelItem);
         }
+      });
+      return next;
     });
-    setBagItems(newBag);
     setIsExcelPreviewOpen(false);
-    showMessage(`${excelPreviewData.length} products added to Entry Bag!`, "success");
+    showMessage(`${excelPreviewData.length} product(s) added to Entry Bag!`, 'success');
   };
 
-  const openEditModal = (txn: any) => { setEditingTxn(txn); setEditQty(txn.quantity); setIsEditModalOpen(true); };
-  
+  const openEditModal = (txn: EntryTxn) => {
+    setEditingTxn(txn);
+    setEditQty(txn.quantity);
+    setEditRemarks(txn.remarks || '');
+    setEditRefNo(txn.reference_no || '');
+    setIsEditModalOpen(true);
+  };
+
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTxn) return;
-    const newQty = Number(editQty);
-    if (isNaN(newQty) || newQty <= 0) { showMessage("Invalid quantity entered.", "error"); return; }
-    const qtyDiff = newQty - editingTxn.quantity;
-    if (qtyDiff === 0) { setIsEditModalOpen(false); return; }
+    const newQty = Math.floor(Number(editQty));
+    if (isNaN(newQty) || newQty <= 0) {
+      showMessage('Please enter a valid quantity greater than 0.', 'error');
+      return;
+    }
+
     setIsSavingEdit(true);
     try {
-      const { data: invRecord } = await supabase.from('inventory').select('id, quantity').eq('warehouse_id', editingTxn.warehouse_id).eq('product_id', editingTxn.product_id).single();
-      if (invRecord) {
-        const updatedQty = invRecord.quantity + qtyDiff;
-        if(updatedQty < 0) { showMessage("Error: Not enough stock to reduce this amount!", "error"); setIsSavingEdit(false); return; }
-        await supabase.from('inventory').update({ quantity: updatedQty }).eq('id', invRecord.id);
-      } else if (qtyDiff > 0) {
-         await supabase.from('inventory').insert([{ warehouse_id: editingTxn.warehouse_id, product_id: editingTxn.product_id, quantity: qtyDiff }]);
-      }
-      
-      await supabase.from('inventory_transactions').update({ 
-        quantity: newQty, 
-        updated_by: currentUser?.id || null, 
-        updated_by_email: currentUser?.email || null, 
-        updated_at: new Date().toISOString() 
-      }).eq('id', editingTxn.id);
-      
-      showMessage("Transaction updated.", "success");
-      const sessionStr = localStorage.getItem('user_session');
-      const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-      const roleName = String(sessionUser?.user_roles?.role_name || sessionUser?.role || '').toUpperCase();
-      const isSuperAdmin = roleName.includes('SUPER ADMIN') || roleName === 'ADMIN' || roleName.includes('WEB ADMIN');
-      await loadTransactions(isSuperAdmin, sessionUser?.assigned_wh_ids || []);
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/entry', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'edit',
+          payload: {
+            transaction_id: editingTxn.id,
+            quantity: newQty,
+            remarks: editRemarks.trim() || null,
+            reference_no: editRefNo.trim() || null,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update transaction.');
+
+      showMessage(data.message || 'Entry updated atomically.', 'success');
       setIsEditModalOpen(false);
-    } catch (error) { showMessage("Failed to edit.", "error"); } finally { setIsSavingEdit(false); }
+      await fetchEntryData();
+    } catch (err: any) {
+      showMessage(err?.message || 'Failed to edit entry.', 'error');
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
   const confirmRevertTransaction = async () => {
     if (!txnToRevert) return;
     setIsSavingEdit(true);
     try {
-      const { data: invRecord } = await supabase.from('inventory').select('id, quantity').eq('warehouse_id', txnToRevert.warehouse_id).eq('product_id', txnToRevert.product_id).single();
-      if (invRecord) {
-        const newQty = invRecord.quantity - txnToRevert.quantity;
-        await supabase.from('inventory').update({ quantity: newQty < 0 ? 0 : newQty }).eq('id', invRecord.id);
-      }
-      await supabase.from('inventory_transactions').delete().eq('id', txnToRevert.id);
-      showMessage("Entry reverted.", "success");
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/entry', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'revert',
+          payload: { transaction_id: txnToRevert.id },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to revert transaction.');
+
+      showMessage(data.message || 'Entry deleted and stock reverted safely.', 'success');
       setRevertModalOpen(false);
-      const sessionStr = localStorage.getItem('user_session');
-      const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-      const roleName = String(sessionUser?.user_roles?.role_name || sessionUser?.role || '').toUpperCase();
-      const isSuperAdmin = roleName.includes('SUPER ADMIN') || roleName === 'ADMIN' || roleName.includes('WEB ADMIN');
-      await loadTransactions(isSuperAdmin, sessionUser?.assigned_wh_ids || []);
-    } catch (error) { showMessage("Failed to revert.", "error"); } finally { setIsSavingEdit(false); }
+      setTxnToRevert(null);
+      await fetchEntryData();
+    } catch (err: any) {
+      showMessage(err?.message || 'Revert failed.', 'error');
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
-  const preventScroll = (e: React.WheelEvent<HTMLInputElement>) => {
-    (e.target as HTMLInputElement).blur();
-  };
+  // --- FILTERING & PAGINATION ---
+  const filteredProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return products;
+    return products.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        String(p.code || '').toLowerCase().includes(q) ||
+        String(p.product_type || '').toLowerCase().includes(q)
+    );
+  }, [products, productSearch]);
 
-  // --- UI FILTERING LOGIC ---
-  const filteredProducts = products.filter(p => p.name.toLowerCase().includes(productSearch.toLowerCase()) || p.code.toLowerCase().includes(productSearch.toLowerCase()));
-  
-  const filteredTransactions = transactions.filter(t => {
-    const query = searchTable.toLowerCase();
-    const txnId = `txn-${t.id.split('-')[0]}`.toLowerCase();
-    
-    // Product code added in search match
-    const searchMatch = txnId.includes(query) || 
-           (t.reference_no || '').toLowerCase().includes(query) || 
-           (t.products?.name || '').toLowerCase().includes(query) || 
-           (t.products?.code || '').toLowerCase().includes(query) || 
-           (t.warehouses?.name || '').toLowerCase().includes(query);
+  const filteredTransactions = useMemo(() => {
+    const q = searchTable.trim().toLowerCase();
+    return transactions.filter((t) => {
+      const txnId = `txn-${t.id.split('-')[0]}`.toLowerCase();
+      const searchMatch =
+        !q ||
+        txnId.includes(q) ||
+        (t.reference_no || '').toLowerCase().includes(q) ||
+        (t.products?.name || '').toLowerCase().includes(q) ||
+        (t.products?.code || '').toLowerCase().includes(q) ||
+        (t.warehouses?.name || '').toLowerCase().includes(q) ||
+        (t.remarks || '').toLowerCase().includes(q);
 
-    const filterWhMatch = historyWhFilter === 'ALL' || t.warehouse_id === historyWhFilter;
-    
-    const tDateStr = t.created_at.split('T')[0];
-    const filterDateMatch = !historyDateFilter || tDateStr === historyDateFilter;
+      const whMatch = historyWhFilter === 'ALL' || t.warehouse_id === historyWhFilter;
+      const dateMatch = !historyDateFilter || toGmt6DateKey(t.created_at) === historyDateFilter;
+      return searchMatch && whMatch && dateMatch;
+    });
+  }, [transactions, searchTable, historyWhFilter, historyDateFilter]);
 
-    return searchMatch && filterWhMatch && filterDateMatch;
-  });
-
-  // --- PAGINATION LOGIC ---
   const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage);
   const currentChunkStartPage = pageChunk * 5 + 1;
   const currentChunkEndPage = Math.min(currentChunkStartPage + 4, totalPages);
-  
-  const displayedPages = [];
-  for (let i = currentChunkStartPage; i <= currentChunkEndPage; i++) {
-    displayedPages.push(i);
-  }
+  const displayedPages = Array.from(
+    { length: Math.max(0, currentChunkEndPage - currentChunkStartPage + 1) },
+    (_, i) => currentChunkStartPage + i
+  );
 
   const paginatedTransactions = filteredTransactions.slice(
     (currentPage - 1) * itemsPerPage,
@@ -423,475 +604,1029 @@ export default function BulkEntryPage() {
 
   const handleNextPage = () => {
     if (currentPage < totalPages) {
-        const nextPage = currentPage + 1;
-        setCurrentPage(nextPage);
-        if (nextPage > currentChunkEndPage) setPageChunk(pageChunk + 1);
+      const next = currentPage + 1;
+      setCurrentPage(next);
+      if (next > currentChunkEndPage) setPageChunk(pageChunk + 1);
     }
   };
 
   const handlePrevPage = () => {
     if (currentPage > 1) {
-        const prevPage = currentPage - 1;
-        setCurrentPage(prevPage);
-        if (prevPage < currentChunkStartPage) setPageChunk(pageChunk - 1);
+      const prev = currentPage - 1;
+      setCurrentPage(prev);
+      if (prev < currentChunkStartPage) setPageChunk(pageChunk - 1);
     }
   };
 
   const handleLoadMoreChunk = () => {
-      if (currentChunkEndPage < totalPages) {
-          setPageChunk(pageChunk + 1);
-          setCurrentPage(currentChunkEndPage + 1);
-      }
+    if (currentChunkEndPage < totalPages) {
+      setPageChunk(pageChunk + 1);
+      setCurrentPage(currentChunkEndPage + 1);
+    }
   };
 
+  // --- STYLED EXCEL & PDF EXPORTS ---
+  const handleExportExcel = async () => {
+    if (filteredTransactions.length === 0) return;
+    setExportingExcel(true);
+    try {
+      const cols: StyledExcelColumn[] = [
+        { key: 'sl', header: 'SL', width: 7, align: 'center' },
+        { key: 'date', header: 'Entry Date (GMT+6)', width: 16, align: 'center' },
+        { key: 'txn_id', header: 'System TXN ID', width: 16, align: 'center' },
+        { key: 'ref_no', header: 'PO / Ref No', width: 16, align: 'center' },
+        { key: 'warehouse', header: 'Target Warehouse', width: 26, align: 'left' },
+        { key: 'prod_code', header: 'Product Code', width: 15, align: 'center' },
+        { key: 'product', header: 'Product Name', width: 32, align: 'left' },
+        { key: 'qty', header: 'Quantity Added (IN)', width: 16, align: 'right', numFmt: '#,##0' },
+        { key: 'unit', header: 'Unit', width: 10, align: 'center' },
+        { key: 'remarks', header: 'Source / Remarks', width: 30, align: 'left' },
+        { key: 'logged_by', header: 'Logged By', width: 24, align: 'left' },
+      ];
 
-  // EXCEL & PDF EXPORT
-  const handleExportExcel = () => {
-    const exportData = filteredTransactions.map(t => ({
-      "Date": formatDisplayDate(t.created_at),
-      "System TXN ID": `TXN-${t.id.split('-')[0].toUpperCase()}`,
-      "Target Warehouse": t.warehouses?.name || 'Unknown',
-      "Product Name": t.products?.name || 'Unknown',
-      "Quantity Added (IN)": t.quantity,
-      "Unit": t.products?.unit_type || '',
-      "Source/Remarks": t.remarks || 'N/A'
-    }));
-    const ws = XLSX.utils.json_to_sheet(exportData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Bulk_Entries");
-    XLSX.writeFile(wb, `Bulk_Entry_Report.xlsx`);
+      const firstDataRow = 5;
+      const rows = filteredTransactions.map((t, idx) => ({
+        sl: idx + 1,
+        date: formatGmt6DisplayDate(t.created_at),
+        txn_id: `TXN-${t.id.split('-')[0].toUpperCase()}`,
+        ref_no: t.reference_no || '-',
+        warehouse: t.warehouses?.name || 'Unknown',
+        prod_code: t.products?.code || '-',
+        product: t.products?.name || 'Unknown',
+        qty: t.quantity,
+        unit: t.products?.unit_type || 'pcs',
+        remarks: t.remarks || '-',
+        logged_by: t.created_by_email || 'System',
+      }));
+      const lastRow = firstDataRow + rows.length - 1;
+
+      await exportStyledExcelWorkbook(`Bulk_Entry_Report_${getTodayGmt6()}.xlsx`, [
+        {
+          sheetName: 'Bulk Stock Entries',
+          title: 'Warehouse Direct Stock Entry (Bulk) — Audit Report',
+          subtitle: `Filter: ${
+            historyWhFilter === 'ALL'
+              ? 'All Assigned Warehouses'
+              : warehouses.find((w) => w.id === historyWhFilter)?.name || 'Selected WH'
+          }  |  Date Filter: ${historyDateFilter || 'All Dates'}  |  Records: ${rows.length}`,
+          columns: cols,
+          rows,
+          totalsRow: {
+            sl: '',
+            date: 'GRAND TOTAL',
+            txn_id: `${rows.length} Entries`,
+            ref_no: '',
+            warehouse: '',
+            prod_code: '',
+            product: '',
+            qty: { formula: `SUM(H${firstDataRow}:H${lastRow})` },
+            unit: '',
+            remarks: '',
+            logged_by: '',
+          },
+        },
+      ]);
+    } finally {
+      setExportingExcel(false);
+    }
   };
 
   const handleExportPDF = () => {
+    if (filteredTransactions.length === 0) return;
     const doc = new jsPDF('landscape');
-    doc.setFontSize(14); doc.text("Bulk Stock Entry - History", 14, 15);
-    const tableColumn = ["Date & TXN", "Warehouse", "Product", "Qty (IN)", "Status"];
-    const tableRows = filteredTransactions.map(t => [
-      `${formatDisplayDate(t.created_at)}
-TXN-${t.id.split('-')[0].toUpperCase()}`,
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(14);
+    doc.setTextColor(15, 23, 42);
+    doc.text('Direct Stock Entry (Bulk) — History Report', 14, 15);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Records: ${filteredTransactions.length} | Date Filter: ${
+        historyDateFilter || 'All Dates'
+      } | Generated (GMT+6): ${formatGmt6DisplayDate(new Date().toISOString())}`,
+      14,
+      21
+    );
+
+    const tableRows = filteredTransactions.map((t, idx) => [
+      idx + 1,
+      `${formatGmt6DisplayDate(t.created_at)}\nTXN-${t.id.split('-')[0].toUpperCase()}`,
       t.warehouses?.name || 'Unknown',
-      t.products?.name || 'Unknown',
-      `+${t.quantity} ${t.products?.unit_type || ''}`,
-      'Completed'
+      `${t.products?.name || 'Unknown'}\n[${t.products?.code || '-'}]`,
+      `+${t.quantity.toLocaleString()} ${t.products?.unit_type || ''}`,
+      t.remarks || '-',
+      t.created_by_email || 'System',
     ]);
-    autoTable(doc, { 
-      head: [tableColumn], body: tableRows, startY: 25, 
-      styles: { fontSize: 8, cellPadding: 3, overflow: 'linebreak' },
-      headStyles: { fillColor: [16, 185, 129], textColor: [255, 255, 255] }
+
+    autoTable(doc, {
+      head: [['SL', 'Date & TXN', 'Warehouse', 'Product', 'Qty (IN)', 'Source / Remarks', 'Logged By']],
+      body: tableRows,
+      startY: 26,
+      theme: 'grid',
+      styles: { fontSize: 7.5, cellPadding: 2.5, overflow: 'linebreak', textColor: [15, 23, 42] },
+      headStyles: { fillColor: [5, 150, 105], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 12 },
+        4: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105] },
+      },
     });
-    doc.save(`Bulk_Entry_Report.pdf`);
+    doc.save(`Bulk_Entry_Report_${getTodayGmt6()}.pdf`);
   };
+
+  const bagTotalQty = useMemo(
+    () => bagItems.reduce((sum, item) => sum + (Number(item.qty) || 0), 0),
+    [bagItems]
+  );
+
+  const selectedWhObj = warehouses.find((w) => w.id === bulkWarehouseId);
+  const selectedPartnerObj = partners.find((p) => p.id === bulkPartnerId);
 
   return (
     <div className="flex flex-col h-full bg-slate-50 w-full animate-in fade-in duration-500 relative">
-      
-      <style dangerouslySetInnerHTML={{__html: `
-        input[type="number"]::-webkit-inner-spin-button,
-        input[type="number"]::-webkit-outer-spin-button {
-          -webkit-appearance: none;
-          margin: 0;
-        }
-        input[type="number"] {
-          -moz-appearance: textfield;
-        }
-      `}} />
-
-      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 shrink-0 shadow-sm justify-between">
-        <div className="flex items-center">
-            <button onClick={() => window.history.back()} className="mr-4 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors flex items-center justify-center">
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" /></svg>
-            </button>
-            <div>
-            <h2 className="text-xl md:text-2xl font-bold text-slate-900">Direct Stock Entry (Bulk)</h2>
-            <p className="text-sm text-slate-500 hidden md:block">Record goods directly from external Suppliers or Donors</p>
-            </div>
+      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 pr-16 md:pr-20 shrink-0 shadow-xs justify-between">
+        <div className="flex items-center min-w-0">
+          <button
+            type="button"
+            onClick={() => window.history.back()}
+            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors shrink-0"
+            title="Go Back"
+          >
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M10 19l-7-7m0 0l7-7m-7 7h18"
+              />
+            </svg>
+          </button>
+          <div className="min-w-0">
+            <h2 className="text-lg md:text-2xl font-black text-slate-900 truncate">
+              Direct Stock Entry (Bulk)
+            </h2>
+            <p className="text-xs text-slate-500 font-semibold hidden md:block truncate">
+              Atomic inbound stock receipts from Donor, Partner or Contingency
+            </p>
+          </div>
         </div>
-        
-        <div className="flex space-x-2">
-            <button onClick={downloadDemoExcel} className="hidden sm:flex bg-white border border-slate-300 text-slate-600 hover:bg-slate-50 font-bold py-2 px-3 rounded-lg text-xs shadow-sm items-center transition-colors">
-                <Icons.Download /> <span className="ml-1">Demo Format</span>
-            </button>
-            <button onClick={() => fileInputRef.current?.click()} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-lg text-xs shadow-sm flex items-center transition-colors">
-                <span className="mr-1 text-base">📊</span> Excel Upload
-            </button>
-            <input type="file" ref={fileInputRef} onChange={handleFileUpload} accept=".xlsx, .xls" className="hidden" />
+
+        <div className="flex space-x-2 shrink-0">
+          <button
+            type="button"
+            onClick={downloadDemoExcel}
+            className="hidden sm:flex bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-extrabold py-2 px-3 rounded-xl text-xs shadow-2xs items-center transition-colors"
+          >
+            <Icons.Download /> <span className="ml-1">Demo Format</span>
+          </button>
+          <button
+            type="button"
+            disabled={noWhAssigned}
+            onClick={() => fileInputRef.current?.click()}
+            className="bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold py-2 px-4 rounded-xl text-xs shadow-sm flex items-center transition-colors disabled:opacity-40"
+          >
+            <span className="mr-1.5 text-sm">📊</span> Excel Upload
+          </button>
+          <input
+            type="file"
+            ref={fileInputRef}
+            onChange={handleFileUpload}
+            accept=".xlsx, .xls"
+            className="hidden"
+          />
         </div>
       </header>
 
       <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6 custom-scrollbar">
-        
         {msg.text && (
-          <div className={`p-4 rounded-xl shadow-md border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-24 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-md ${msg.type === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
-            <span className="flex items-center"><span className="mr-2 text-lg">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}</span>
-            <button onClick={() => setMsg({text:'', type:''})} className="p-1 rounded-md hover:bg-black/5"><Icons.Close /></button>
+          <div
+            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-24 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
+              msg.type === 'error'
+                ? 'bg-rose-50 text-rose-800 border-rose-300'
+                : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+            }`}
+          >
+            <span className="flex items-center">
+              <span className="mr-2 text-lg">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMsg({ text: '', type: '' })}
+              className="p-1 rounded-md hover:bg-black/5"
+            >
+              <Icons.Close />
+            </button>
           </div>
         )}
 
-        {/* Compact Settings Card */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="md:col-span-1">
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5">Entry Date</label>
-              <input type="date" value={entryDate} onChange={(e) => setEntryDate(e.target.value)} required className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500" />
-            </div>
+        {!isLoading && noWhAssigned ? (
+          <div className="bg-white border-2 border-dashed border-rose-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
+            <p className="text-3xl">🔒</p>
+            <h3 className="text-base font-black text-slate-900">
+              No Warehouse Assigned to Your Account
+            </h3>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Contact your administrator to assign warehouse permissions before recording stock
+              entries.
+            </p>
+          </div>
+        ) : (
+          <>
+            {/* Compact Settings Card */}
+            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div className="md:col-span-1">
+                  <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
+                    Entry Date (GMT+6)
+                  </label>
+                  <input
+                    type="date"
+                    value={entryDate}
+                    onChange={(e) => setEntryDate(e.target.value)}
+                    required
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white"
+                  />
+                </div>
 
-            <div className="md:col-span-1">
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5">Source Type</label>
-              <select value={receiveSourceType} onChange={(e) => {setReceiveSourceType(e.target.value); setBulkPartnerId('');}} className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500">
-                <option value="DONOR_PARTNER">Donor / Partner</option>
-                <option value="CONTINGENCY">Contingency Stock</option>
-                <option value="BULK_ENTRY">Initial Bulk Entry</option>
-              </select>
-            </div>
+                <div className="md:col-span-1">
+                  <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
+                    Source Type
+                  </label>
+                  <select
+                    value={receiveSourceType}
+                    onChange={(e) => {
+                      setReceiveSourceType(e.target.value);
+                      setBulkPartnerId('');
+                    }}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white"
+                  >
+                    <option value="DONOR_PARTNER">Donor / Partner</option>
+                    <option value="CONTINGENCY">Contingency Stock</option>
+                    <option value="BULK_ENTRY">Initial Bulk Entry</option>
+                  </select>
+                </div>
 
-            {receiveSourceType === 'DONOR_PARTNER' && (
-              <div className="md:col-span-1 animate-in fade-in">
-                <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5">Select Partner</label>
-                <select value={bulkPartnerId} onChange={(e) => setBulkPartnerId(e.target.value)} className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500">
-                  <option value="">-- Internal / Direct --</option>
-                  {partners.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                </select>
-              </div>
-            )}
-
-            <div className={receiveSourceType === 'DONOR_PARTNER' ? "md:col-span-1" : "md:col-span-2"}>
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5">Receiving Warehouse</label>
-              <select value={bulkWarehouseId} onChange={(e) => setBulkWarehouseId(e.target.value)} className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 border-emerald-300">
-                {warehouses.length === 0 ? (
-                    <option value="">-- No Warehouses Assigned --</option>
-                ) : (
-                    <option value="">-- Select Destination --</option>
+                {receiveSourceType === 'DONOR_PARTNER' && (
+                  <div className="md:col-span-1 animate-in fade-in">
+                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
+                      Select Partner
+                    </label>
+                    <select
+                      value={bulkPartnerId}
+                      onChange={(e) => setBulkPartnerId(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white"
+                    >
+                      <option value="">-- Internal / Direct --</option>
+                      {partners.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 )}
-                {warehouses.map(w => <option key={w.id} value={w.id}>[{w.code}] {w.name}</option>)}
-              </select>
-            </div>
-          </div>
-        </div>
 
-        {/* 2-Column Builder */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row min-h-[500px] overflow-hidden">
-          
-          {/* Left: Products */}
-          <div className="w-full md:w-1/2 flex flex-col border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 min-h-[350px]">
-            <div className="p-4 border-b border-slate-200 bg-white shrink-0">
-               <h4 className="font-bold text-slate-800 text-xs uppercase tracking-wide mb-3">Available Products</h4>
-               <input 
-                 type="text" 
-                 placeholder="Search by name or code..." 
-                 value={productSearch}
-                 onChange={(e) => setProductSearch(e.target.value)}
-                 className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
-               />
-            </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[400px] md:max-h-none custom-scrollbar">
-               {filteredProducts.map(product => (
-                 <div key={product.id} draggable onDragStart={(e) => handleDragStart(e, product)} className="flex items-center justify-between p-3 border border-slate-200 rounded-xl bg-white shadow-sm cursor-grab active:cursor-grabbing hover:border-emerald-300 transition-colors">
-                   <div className="flex items-center space-x-2 truncate pr-2">
-                     <span className={`text-[8px] font-bold px-1.5 py-0.5 rounded uppercase ${product.product_type === 'LPG' ? 'bg-orange-100 text-orange-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                       {product.product_type}
-                     </span>
-                     <div className="truncate">
-                       <p className="font-bold text-slate-900 text-xs truncate">{product.name}</p>
-                       <p className="text-[9px] text-slate-500 font-mono mt-0.5">Code: {product.code} | Unit: {product.unit_type}</p>
-                     </div>
-                   </div>
-                   <button onClick={() => handleAddToBag(product)} className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-100 text-emerald-600 flex items-center justify-center shrink-0 hover:bg-emerald-600 hover:text-white transition-colors shadow-sm">
-                     <Icons.Plus />
-                   </button>
-                 </div>
-               ))}
-            </div>
-          </div>
-
-          {/* Right: Entry Bag + Bottom Fields */}
-          <div className="w-full md:w-1/2 flex flex-col bg-white min-h-[400px]" onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
-            <div className="p-4 border-b border-emerald-100 bg-emerald-50 shrink-0 flex justify-between items-center">
-               <h4 className="font-bold text-emerald-900 text-xs uppercase tracking-wide flex items-center">
-                 <span className="mr-2 text-base">📥</span> Entry Bag
-               </h4>
-               <span className="bg-emerald-600 text-white text-[10px] font-bold px-2 py-1 rounded-full">{bagItems.length} Added</span>
-            </div>
-            
-            <div className="flex-1 overflow-y-auto p-3 space-y-3 max-h-[400px] md:max-h-none custom-scrollbar relative">
-               {bagItems.length === 0 ? (
-                 <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 text-center p-4">
-                   <span className="text-4xl mb-3 opacity-50">📦</span>
-                   <p className="text-xs font-bold text-slate-500">Drag & Drop products here</p>
-                   <p className="text-[10px] mt-1">Or use Excel Upload</p>
-                 </div>
-               ) : (
-                 bagItems.map(item => (
-                   <div key={item.product_id} className="bg-slate-50 p-3 rounded-xl border border-emerald-100 shadow-sm relative">
-                     <div className="flex justify-between items-start mb-2 pr-6 border-b border-slate-100 pb-2">
-                       <p className="font-bold text-slate-900 text-xs leading-tight">{item.name}</p>
-                       <button onClick={() => handleRemoveFromBag(item.product_id)} className="text-rose-400 hover:text-rose-600 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2 right-2">
-                         <Icons.Trash />
-                       </button>
-                     </div>
-                     <div className="flex items-center justify-between mt-2">
-                       <span className="text-[10px] font-bold text-slate-600 uppercase">Received Qty:</span>
-                       <div className="flex items-center space-x-2">
-                         <input 
-                           type="number" min="1"
-                           value={item.qty} 
-                           onChange={(e) => handleUpdateQty(item.product_id, e.target.value)}
-                           onWheel={preventScroll}
-                           className="w-20 text-right px-2 py-1 bg-white border border-slate-300 rounded-md text-xs font-bold text-emerald-700 outline-none focus:border-emerald-500"
-                           placeholder="0"
-                         />
-                         <span className="text-[9px] font-bold text-slate-500 uppercase w-8">{item.unit_type}</span>
-                       </div>
-                     </div>
-                   </div>
-                 ))
-               )}
-            </div>
-
-            {/* Bottom Section */}
-            <div className="p-4 border-t border-slate-200 bg-slate-50 shrink-0 space-y-3 mt-auto">
-               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                 <div>
-                   <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1">Remarks / Details</label>
-                   <input type="text" value={bulkRemarks} onChange={(e) => setBulkRemarks(e.target.value)} placeholder="e.g. Received via Truck" className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 font-bold outline-none focus:border-emerald-500" />
-                 </div>
-                 <div>
-                   <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1">PO / Reference No (Optional)</label>
-                   <input type="text" value={bulkRefNo} onChange={(e) => setBulkRefNo(e.target.value)} placeholder="Leave blank if N/A" className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 font-bold outline-none focus:border-emerald-500" />
-                 </div>
-               </div>
-               <button onClick={handleStockEntry} disabled={isSubmitting || bagItems.length === 0} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-50">
-                 {isSubmitting ? <><Icons.Spinner /> Processing...</> : 'Confirm & Save Stock'}
-               </button>
-            </div>
-          </div>
-        </div>
-
-        {/* --- BOTTOM SECTION: Bulk Entry History --- */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col shrink-0 mt-4">
-           <div className="p-4 border-b border-slate-100 flex flex-col lg:flex-row justify-between items-center bg-slate-50/50 gap-4">
-              <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wide">Recent Bulk Entries</h3>
-              <div className="flex flex-col sm:flex-row items-center space-y-3 sm:space-y-0 sm:space-x-3 w-full lg:w-auto">
-                 
-                 {/* New Date Filter */}
-                 <div className="w-full sm:w-auto">
-                   <input 
-                     type="date" 
-                     value={historyDateFilter} 
-                     onChange={(e) => setHistoryDateFilter(e.target.value)}
-                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500" 
-                     title="Filter by Entry Date"
-                   />
-                 </div>
-
-                 <div className="w-full sm:w-auto">
-                   <select value={historyWhFilter} onChange={(e) => setHistoryWhFilter(e.target.value)} className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500">
-                     <option value="ALL">All My Warehouses</option>
-                     {warehouses.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
-                   </select>
-                 </div>
-
-                 <div className="relative w-full sm:w-64">
-                   <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><Icons.Search /></div>
-                   <input type="text" placeholder="Search TXN, Product, Code..." value={searchTable} onChange={(e) => setSearchTable(e.target.value)} className="w-full pl-10 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500" />
-                 </div>
-                 
-                 <div className="flex space-x-2 shrink-0">
-                   <button onClick={handleExportExcel} className="flex px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold rounded-xl hover:bg-emerald-100 transition-colors shadow-sm">
-                     <Icons.Download /> <span className="ml-1 hidden sm:inline">Excel</span>
-                   </button>
-                   <button onClick={handleExportPDF} className="flex px-4 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl hover:bg-rose-100 transition-colors shadow-sm">
-                     <Icons.Download /> <span className="ml-1 hidden sm:inline">PDF</span>
-                   </button>
-                 </div>
+                <div className={receiveSourceType === 'DONOR_PARTNER' ? 'md:col-span-1' : 'md:col-span-2'}>
+                  <label className="block text-[11px] font-extrabold text-emerald-700 uppercase tracking-wide mb-1.5">
+                    Receiving Warehouse *
+                  </label>
+                  <select
+                    value={bulkWarehouseId}
+                    onChange={(e) => setBulkWarehouseId(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-emerald-50/40 border-2 border-emerald-300 rounded-xl text-sm text-slate-900 font-extrabold outline-none focus:border-emerald-600"
+                  >
+                    {warehouses.length > 1 && <option value="">-- Select Destination --</option>}
+                    {warehouses.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.code ? `[${w.code}] ` : ''}
+                        {w.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
-           </div>
-           
-           <div className="overflow-x-auto w-full custom-scrollbar">
-             <table className="w-full text-left border-collapse table-auto min-w-[900px]">
-                <thead className="bg-slate-50 border-b border-slate-200">
-                  <tr>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase w-32">Date & TXN</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase">Target Warehouse</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase">Product</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase text-right">Added Qty</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase text-center w-28">Status</th>
-                    <th className="px-4 py-4 text-xs font-bold text-slate-500 uppercase text-right w-40">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {isLoading ? (
-                    <tr><td colSpan={6} className="p-10 text-center"><Icons.Spinner /></td></tr>
-                  ) : paginatedTransactions.length === 0 ? (
-                    <tr><td colSpan={6} className="p-10 text-center text-sm text-slate-500 font-medium">No recent bulk entries found.</td></tr>
-                  ) : (
-                    paginatedTransactions.map((t) => {
-                      const txnId = `TXN-${t.id.split('-')[0].toUpperCase()}`;
-                      
-                      return (
-                        <tr key={t.id} className="hover:bg-slate-50 group transition-colors">
-                          <td className="px-4 py-3 align-top">
-                            <p className="font-bold text-slate-900 text-sm">{formatDisplayDate(t.created_at)}</p>
-                            <p className="text-[10px] text-emerald-600 font-mono mt-0.5 font-bold">{txnId}</p>
-                            {t.reference_no && <p className="text-[9px] text-slate-400 mt-0.5">Ref: {t.reference_no}</p>}
-                          </td>
-                          
-                          <td className="px-4 py-3 align-top">
-                             <p className="font-bold text-slate-900 text-sm">{t.warehouses?.name || 'Unknown'}</p>
-                             <p className="text-[10px] text-slate-500 mt-0.5">Code: {t.warehouses?.code || 'N/A'}</p>
-                          </td>
-                          
-                          <td className="px-4 py-3 align-top">
-                             <span className={`text-[8px] font-bold px-1.5 py-0.5 rounded border mb-1 inline-block uppercase ${t.products?.product_type === 'LPG' ? 'bg-orange-50 text-orange-700 border-orange-100' : 'bg-emerald-50 text-emerald-700 border-emerald-100'}`}>
-                               {t.products?.product_type}
-                             </span>
-                             <p className="font-bold text-slate-900 text-sm">{t.products?.name}</p>
-                             <p className="text-[10px] text-slate-500 mt-0.5">Code: {t.products?.code}</p>
-                          </td>
-                          
-                          <td className="px-4 py-3 text-right align-top">
-                             <div className="flex flex-col items-end justify-start">
-                               <div className="flex items-baseline space-x-1">
-                                 <span className="font-black text-emerald-600 text-lg">+{t.quantity}</span>
-                                 <span className="text-[10px] text-slate-500 uppercase">{t.products?.unit_type}</span>
-                               </div>
-                               <span className="text-[8px] font-bold bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-100 mt-1 inline-block uppercase">STORE/IN</span>
-                             </div>
-                          </td>
+            </div>
 
-                          <td className="px-4 py-3 align-top text-center">
-                             <span className="text-[10px] font-bold px-2 py-1 rounded-full border inline-block mt-1 bg-emerald-50 text-emerald-700 border-emerald-200">
-                               Completed
-                             </span>
-                          </td>
-                          
-                          <td className="px-4 py-3 align-top text-right">
-                             <div className="flex justify-end items-center">
-                               <button onClick={() => openEditModal(t)} className="p-1.5 rounded-lg transition-colors border mr-1 text-emerald-500 hover:text-emerald-700 hover:bg-emerald-50 border-transparent hover:border-emerald-100" title="Edit Quantity">
-                                 <Icons.Edit />
-                               </button>
-                               <button onClick={() => { setTxnToRevert(t); setRevertModalOpen(true); }} className="p-1.5 rounded-lg transition-colors border text-rose-400 hover:text-rose-600 hover:bg-rose-50 border-transparent hover:border-rose-100" title="Delete & Revert Stock">
-                                 <Icons.Trash />
-                               </button>
-                             </div>
-                          </td>
-                        </tr>
+            {/* 2-Column Interactive Builder */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row min-h-[520px] overflow-hidden">
+              {/* Left: Catalog-Ordered Available Products */}
+              <div className="w-full md:w-1/2 flex flex-col border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 min-h-[360px]">
+                <div className="p-4 border-b border-slate-200 bg-white shrink-0">
+                  <div className="flex items-center justify-between mb-2.5">
+                    <h4 className="font-black text-slate-800 text-xs uppercase tracking-wide">
+                      Available Products ({filteredProducts.length})
+                    </h4>
+                    <span className="text-[10px] font-bold text-slate-400">
+                      Drag or click + to add
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Search by name, code or type..."
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                  />
+                </div>
+                <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[480px] custom-scrollbar">
+                  {isLoading ? (
+                    <div className="p-8 text-center">
+                      <Icons.Spinner />
+                    </div>
+                  ) : filteredProducts.length === 0 ? (
+                    <div className="p-8 text-center text-xs font-bold text-slate-400">
+                      No matching products found.
+                    </div>
+                  ) : (
+                    filteredProducts.map((product) => {
+                      const alreadyInBag = bagItems.some((b) => b.product_id === product.id);
+                      const isLpg = String(product.product_type || '')
+                        .toUpperCase()
+                        .includes('LPG');
+                      return (
+                        <div
+                          key={product.id}
+                          draggable
+                          onDragStart={(e) => handleDragStart(e, product)}
+                          className={`flex items-center justify-between p-3 border rounded-xl bg-white shadow-2xs cursor-grab active:cursor-grabbing transition-colors ${
+                            alreadyInBag
+                              ? 'border-emerald-300 bg-emerald-50/30'
+                              : 'border-slate-200 hover:border-emerald-400'
+                          }`}
+                        >
+                          <div className="flex items-center space-x-2.5 truncate pr-2">
+                            <span
+                              className={`text-[8.5px] font-black px-1.5 py-0.5 rounded uppercase shrink-0 ${
+                                isLpg
+                                  ? 'bg-orange-100 text-orange-700'
+                                  : 'bg-emerald-100 text-emerald-700'
+                              }`}
+                            >
+                              {product.product_type}
+                            </span>
+                            <div className="truncate">
+                              <p className="font-extrabold text-slate-900 text-xs truncate">
+                                {product.name}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                Code: {product.code || '-'} | Unit: {product.unit_type}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={alreadyInBag}
+                            onClick={() => handleAddToBag(product)}
+                            className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors shadow-2xs ${
+                              alreadyInBag
+                                ? 'bg-emerald-600 text-white border-emerald-600 cursor-default'
+                                : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white'
+                            }`}
+                            title={alreadyInBag ? 'Already in bag' : 'Add to Entry Bag'}
+                          >
+                            {alreadyInBag ? <span className="text-xs font-black">✓</span> : <Icons.Plus />}
+                          </button>
+                        </div>
                       );
                     })
                   )}
-                </tbody>
-             </table>
-           </div>
-
-           {/* --- PAGINATION CONTROLS --- */}
-           {totalPages > 1 && (
-             <div className="p-4 border-t border-slate-100 bg-slate-50 flex items-center justify-between">
-                <p className="text-xs text-slate-500 font-medium">
-                  Showing <span className="font-bold text-slate-900">{(currentPage - 1) * itemsPerPage + 1}</span> to <span className="font-bold text-slate-900">{Math.min(currentPage * itemsPerPage, filteredTransactions.length)}</span> of <span className="font-bold text-slate-900">{filteredTransactions.length}</span> entries
-                </p>
-                
-                <div className="flex items-center space-x-1">
-                  <button 
-                    onClick={handlePrevPage} 
-                    disabled={currentPage === 1}
-                    className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-600 disabled:opacity-50 hover:bg-slate-100 transition-colors"
-                  >
-                    Prev
-                  </button>
-                  
-                  {displayedPages.map(page => (
-                    <button 
-                      key={page} 
-                      onClick={() => setCurrentPage(page)}
-                      className={`w-8 h-8 rounded-lg text-xs font-bold transition-colors ${currentPage === page ? 'bg-emerald-600 text-white shadow-sm' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'}`}
-                    >
-                      {page}
-                    </button>
-                  ))}
-
-                  {currentChunkEndPage < totalPages && (
-                    <button onClick={handleLoadMoreChunk} className="px-3 py-1.5 bg-indigo-50 text-indigo-600 text-xs font-bold rounded-lg hover:bg-indigo-100 transition-colors ml-1">
-                      See More...
-                    </button>
-                  )}
-
-                  <button 
-                    onClick={handleNextPage} 
-                    disabled={currentPage === totalPages}
-                    className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-600 disabled:opacity-50 hover:bg-slate-100 transition-colors ml-1"
-                  >
-                    Next
-                  </button>
                 </div>
-             </div>
-           )}
+              </div>
 
-        </div>
+              {/* Right: Entry Bag + Submit */}
+              <div
+                className="w-full md:w-1/2 flex flex-col bg-white min-h-[400px]"
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={handleDrop}
+              >
+                <div className="p-4 border-b border-emerald-200 bg-emerald-50 shrink-0 flex justify-between items-center">
+                  <h4 className="font-black text-emerald-950 text-xs uppercase tracking-wide flex items-center">
+                    <span className="mr-2 text-base">📥</span> Entry Bag
+                  </h4>
+                  <div className="flex items-center gap-2">
+                    {bagTotalQty > 0 && (
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200">
+                        Total: +{bagTotalQty.toLocaleString()}
+                      </span>
+                    )}
+                    <span className="bg-emerald-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full">
+                      {bagItems.length} Added
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-3 space-y-2.5 max-h-[400px] md:max-h-[420px] custom-scrollbar relative">
+                  {bagItems.length === 0 ? (
+                    <div className="h-full min-h-[240px] flex flex-col items-center justify-center text-slate-400 text-center p-4">
+                      <span className="text-4xl mb-3 opacity-50">📦</span>
+                      <p className="text-xs font-extrabold text-slate-600">
+                        Drag &amp; Drop products here
+                      </p>
+                      <p className="text-[11px] mt-1">Or click + / use Excel Upload above</p>
+                    </div>
+                  ) : (
+                    bagItems.map((item) => (
+                      <div
+                        key={item.product_id}
+                        className="bg-slate-50 p-3 rounded-xl border border-emerald-200/80 shadow-2xs relative"
+                      >
+                        <div className="flex justify-between items-start mb-2 pr-8 border-b border-slate-200/70 pb-2">
+                          <div>
+                            <p className="font-extrabold text-slate-900 text-xs leading-tight">
+                              {item.name}
+                            </p>
+                            <p className="text-[10px] font-mono text-slate-500 mt-0.5">
+                              {item.code || '-'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFromBag(item.product_id)}
+                            className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5"
+                            title="Remove"
+                          >
+                            <Icons.Trash />
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between mt-2">
+                          <span className="text-[10px] font-extrabold text-slate-600 uppercase">
+                            Received Qty:
+                          </span>
+                          <div className="flex items-center space-x-2">
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={1}
+                              value={item.qty}
+                              onChange={(e) => handleUpdateQty(item.product_id, e.target.value)}
+                              onWheel={(e) => e.currentTarget.blur()}
+                              onKeyDown={preventArrowStep}
+                              className={`w-24 text-right px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-black text-emerald-700 outline-none focus:border-emerald-600 ${NO_SPINNER_CLS}`}
+                              placeholder="0"
+                            />
+                            <span className="text-[10px] font-bold text-slate-500 uppercase w-10">
+                              {item.unit_type}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Bottom Fields & Action */}
+                <form
+                  onSubmit={handleInitiateSubmit}
+                  className="p-4 border-t border-slate-200 bg-slate-50 shrink-0 space-y-3 mt-auto"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-wide mb-1">
+                        Remarks / Details
+                      </label>
+                      <input
+                        type="text"
+                        value={bulkRemarks}
+                        onChange={(e) => setBulkRemarks(e.target.value)}
+                        placeholder="e.g. Received via Truck"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-bold outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-wide mb-1">
+                        PO / Reference No (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={bulkRefNo}
+                        onChange={(e) => setBulkRefNo(e.target.value)}
+                        placeholder="Leave blank if N/A"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-bold outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || bagItems.length === 0 || !bulkWarehouseId}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45"
+                  >
+                    Review &amp; Save Stock ({bagItems.length} Item{bagItems.length === 1 ? '' : 's'})
+                  </button>
+                </form>
+              </div>
+            </div>
+
+            {/* --- BOTTOM SECTION: Recent Bulk Entries History --- */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col shrink-0">
+              <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row justify-between items-start lg:items-center bg-slate-50/70 gap-3">
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide">
+                    Recent Bulk Entries ({filteredTransactions.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-semibold">
+                    Edits and reverts update warehouse inventory atomically with stock protection
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
+                  <input
+                    type="date"
+                    value={historyDateFilter}
+                    onChange={(e) => setHistoryDateFilter(e.target.value)}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                    title="Filter by GMT+6 Entry Date"
+                  />
+
+                  <select
+                    value={historyWhFilter}
+                    onChange={(e) => setHistoryWhFilter(e.target.value)}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                  >
+                    <option value="ALL">All Assigned Warehouses</option>
+                    {warehouses.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="relative sm:w-56">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                      <Icons.Search />
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Search TXN, Product, Code..."
+                      value={searchTable}
+                      onChange={(e) => setSearchTable(e.target.value)}
+                      className="w-full pl-10 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div className="flex gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleExportExcel}
+                      disabled={filteredTransactions.length === 0 || exportingExcel}
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40"
+                    >
+                      <Icons.Download />{' '}
+                      <span className="ml-1">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportPDF}
+                      disabled={filteredTransactions.length === 0}
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40"
+                    >
+                      <Icons.Download /> <span className="ml-1">PDF</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto w-full custom-scrollbar">
+                <table className="w-full text-left border-collapse table-auto min-w-[900px]">
+                  <thead className="bg-slate-100 border-b border-slate-200">
+                    <tr>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase w-36">
+                        Date &amp; TXN
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase">
+                        Target Warehouse
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase">
+                        Product
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase">
+                        Source / Remarks
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right">
+                        Added Qty
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right w-28">
+                        Actions
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {isLoading ? (
+                      <tr>
+                        <td colSpan={6} className="p-10 text-center">
+                          <Icons.Spinner />
+                        </td>
+                      </tr>
+                    ) : paginatedTransactions.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="p-10 text-center text-sm text-slate-500 font-semibold">
+                          No recent bulk entries found.
+                        </td>
+                      </tr>
+                    ) : (
+                      paginatedTransactions.map((t) => {
+                        const txnId = `TXN-${t.id.split('-')[0].toUpperCase()}`;
+                        const isLpg = String(t.products?.product_type || '')
+                          .toUpperCase()
+                          .includes('LPG');
+
+                        return (
+                          <tr key={t.id} className="hover:bg-slate-50 group transition-colors">
+                            <td className="px-4 py-3 align-top">
+                              <p className="font-extrabold text-slate-900 text-sm">
+                                {formatGmt6DisplayDate(t.created_at)}
+                              </p>
+                              <p className="text-[10px] text-slate-400 font-semibold">
+                                {formatGmt6DisplayTime(t.created_at)}
+                              </p>
+                              <p className="text-[10px] text-emerald-600 font-mono mt-0.5 font-bold">
+                                {txnId}
+                              </p>
+                              {t.reference_no && (
+                                <p className="text-[9.5px] text-slate-500 mt-0.5 font-semibold">
+                                  Ref: {t.reference_no}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="px-4 py-3 align-top">
+                              <p className="font-bold text-slate-900 text-sm">
+                                {t.warehouses?.name || 'Unknown'}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                Code: {t.warehouses?.code || 'N/A'}
+                              </p>
+                            </td>
+
+                            <td className="px-4 py-3 align-top">
+                              <span
+                                className={`text-[8.5px] font-black px-1.5 py-0.5 rounded border mb-1 inline-block uppercase ${
+                                  isLpg
+                                    ? 'bg-orange-50 text-orange-700 border-orange-200'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                              >
+                                {t.products?.product_type || 'NFI'}
+                              </span>
+                              <p className="font-extrabold text-slate-900 text-sm">
+                                {t.products?.name || 'Unknown'}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                Code: {t.products?.code || 'N/A'}
+                              </p>
+                            </td>
+
+                            <td className="px-4 py-3 align-top max-w-[240px]">
+                              {t.partners?.name && (
+                                <span className="text-[9.5px] font-extrabold px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 inline-block mb-1">
+                                  {t.partners.name}
+                                </span>
+                              )}
+                              <p className="text-xs font-semibold text-slate-700 [overflow-wrap:anywhere]">
+                                {t.remarks || '-'}
+                              </p>
+                              {t.created_by_email && (
+                                <p className="text-[9.5px] text-slate-400 font-mono mt-1 truncate">
+                                  By: {t.created_by_email}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="px-4 py-3 text-right align-top">
+                              <div className="flex flex-col items-end justify-start">
+                                <div className="flex items-baseline space-x-1">
+                                  <span className="font-black text-emerald-600 text-lg tabular-nums">
+                                    +{t.quantity.toLocaleString()}
+                                  </span>
+                                  <span className="text-[10px] text-slate-500 uppercase font-bold">
+                                    {t.products?.unit_type || 'pcs'}
+                                  </span>
+                                </div>
+                                <span className="text-[8.5px] font-black bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-200 mt-1 inline-block uppercase">
+                                  STORE / IN
+                                </span>
+                              </div>
+                            </td>
+
+                            <td className="px-4 py-3 align-top text-right">
+                              <div className="flex justify-end items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(t)}
+                                  className="p-1.5 rounded-lg transition-colors border text-emerald-600 hover:bg-emerald-50 border-transparent hover:border-emerald-200"
+                                  title="Edit Entry"
+                                >
+                                  <Icons.Edit />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTxnToRevert(t);
+                                    setRevertModalOpen(true);
+                                  }}
+                                  className="p-1.5 rounded-lg transition-colors border text-rose-500 hover:bg-rose-50 border-transparent hover:border-rose-200"
+                                  title="Delete & Revert Stock"
+                                >
+                                  <Icons.Trash />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {totalPages > 1 && (
+                <div className="p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-slate-500 font-semibold">
+                    Showing{' '}
+                    <span className="font-black text-slate-900">
+                      {(currentPage - 1) * itemsPerPage + 1}
+                    </span>{' '}
+                    to{' '}
+                    <span className="font-black text-slate-900">
+                      {Math.min(currentPage * itemsPerPage, filteredTransactions.length)}
+                    </span>{' '}
+                    of{' '}
+                    <span className="font-black text-slate-900">{filteredTransactions.length}</span>{' '}
+                    entries
+                  </p>
+
+                  <div className="flex items-center space-x-1">
+                    <button
+                      type="button"
+                      onClick={handlePrevPage}
+                      disabled={currentPage === 1}
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100"
+                    >
+                      Prev
+                    </button>
+                    {displayedPages.map((page) => (
+                      <button
+                        key={page}
+                        type="button"
+                        onClick={() => setCurrentPage(page)}
+                        className={`w-8 h-8 rounded-lg text-xs font-black transition-colors ${
+                          currentPage === page
+                            ? 'bg-emerald-600 text-white shadow-xs'
+                            : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {page}
+                      </button>
+                    ))}
+                    {currentChunkEndPage < totalPages && (
+                      <button
+                        type="button"
+                        onClick={handleLoadMoreChunk}
+                        className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-lg hover:bg-indigo-100 ml-1"
+                      >
+                        See More...
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleNextPage}
+                      disabled={currentPage === totalPages}
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 ml-1"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </div>
+
+      {/* --- CONFIRM SAVE MODAL --- */}
+      {confirmSaveOpen && (
+        <div
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4"
+          onClick={() => !isSubmitting && setConfirmSaveOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-emerald-200 flex flex-col max-h-[88vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 bg-emerald-50 border-b border-emerald-200 flex justify-between items-center shrink-0">
+              <div>
+                <h3 className="font-black text-emerald-950 text-base">
+                  Confirm Bulk Stock Entry
+                </h3>
+                <p className="text-xs font-bold text-emerald-700 mt-0.5">
+                  {selectedWhObj?.name || 'Warehouse'} • {formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`)}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setConfirmSaveOpen(false)}
+                className="p-1.5 bg-white border border-emerald-200 rounded-lg text-emerald-700"
+              >
+                <Icons.Close />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                <div>
+                  <span className="text-[10px] font-bold text-slate-500 uppercase block">Source</span>
+                  <span className="font-extrabold text-slate-900">
+                    {receiveSourceType === 'DONOR_PARTNER'
+                      ? selectedPartnerObj?.name || 'Donor / Partner'
+                      : receiveSourceType === 'CONTINGENCY'
+                      ? 'Contingency Stock'
+                      : 'Initial Bulk Entry'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold text-slate-500 uppercase block">Ref / PO</span>
+                  <span className="font-extrabold text-slate-900">{bulkRefNo || 'N/A'}</span>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 flex justify-between text-[10px] font-black uppercase text-slate-600">
+                  <span>Items to Add ({bagItems.length})</span>
+                  <span>Total: +{bagTotalQty.toLocaleString()}</span>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                  {bagItems.map((item) => (
+                    <div
+                      key={item.product_id}
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-900 truncate">{item.name}</p>
+                        <p className="text-[10px] font-mono text-slate-500">{item.code || '-'}</p>
+                      </div>
+                      <span className="font-black text-emerald-700 shrink-0 tabular-nums">
+                        +{Number(item.qty).toLocaleString()} {item.unit_type}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={handleConfirmStockEntry}
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50"
+              >
+                {isSubmitting ? (
+                  <>
+                    <Icons.Spinner /> <span className="ml-2">Saving Atomically...</span>
+                  </>
+                ) : (
+                  '✓ Yes, Confirm & Add to Stock'
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setConfirmSaveOpen(false)}
+                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs"
+              >
+                Back to Edit
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- BIG GREEN TICK SUCCESS POPUP --- */}
+      {successPopup && (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-900/75 backdrop-blur-sm p-4"
+          onClick={() => setSuccessPopup(null)}
+        >
+          <div
+            className="bg-white w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden border border-emerald-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="pt-7 pb-5 px-6 bg-gradient-to-b from-emerald-50 to-white flex flex-col items-center text-center">
+              <div className="w-20 h-20 rounded-full bg-emerald-100 flex items-center justify-center ring-8 ring-emerald-50 mb-4">
+                <div className="w-14 h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center text-3xl font-black shadow-lg">
+                  ✓
+                </div>
+              </div>
+              <h3 className="text-xl font-black text-slate-900">Stock Added Successfully!</h3>
+              <p className="text-xs font-semibold text-slate-600 mt-1.5">
+                Recorded <strong>{successPopup.itemCount}</strong> product(s) totaling{' '}
+                <strong className="text-emerald-700">
+                  +{successPopup.totalQty.toLocaleString()} units
+                </strong>{' '}
+                into <strong>{successPopup.warehouseName}</strong> ({successPopup.dateStr}).
+              </p>
+            </div>
+            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setSuccessPopup(null)}
+                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* --- EXCEL PREVIEW MODAL --- */}
       {isExcelPreviewOpen && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4">
-          <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden flex flex-col h-[80vh] animate-in zoom-in-95 duration-200">
+        <div className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4">
+          <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
             <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center shrink-0">
               <div>
                 <h3 className="font-black text-slate-900 text-lg">Excel Import Validation</h3>
-                <p className="text-[10px] text-slate-500 font-bold mt-1 uppercase tracking-widest">{excelPreviewData.length} Valid | {invalidExcelRows.length} Invalid</p>
+                <p className="text-[10px] text-slate-500 font-bold mt-1 uppercase tracking-widest">
+                  {excelPreviewData.length} Valid | {invalidExcelRows.length} Invalid
+                </p>
               </div>
-              <button onClick={() => setIsExcelPreviewOpen(false)} className="text-slate-400 hover:text-slate-700 bg-white p-2 rounded-lg border border-slate-200 shadow-sm"><Icons.Close /></button>
-            </div>
-            
-            <div className="flex-1 overflow-y-auto p-6 bg-slate-50 custom-scrollbar space-y-6">
-                
-                {invalidExcelRows.length > 0 && (
-                    <div className="bg-rose-50 border border-rose-200 rounded-xl overflow-hidden">
-                        <div className="bg-rose-100 px-4 py-2 font-bold text-xs text-rose-800 uppercase border-b border-emerald-100 flex justify-between">Errors Found (Will be ignored)</div>
-                        <ul className="p-4 space-y-2 text-xs font-medium text-rose-600">
-                            {invalidExcelRows.map((err, i) => (
-                                <li key={i} className="flex space-x-2">
-                                    <span>Row {err.row}:</span>
-                                    <span className="font-mono text-black">{err.code}</span>
-                                    <span>- {err.error}</span>
-                                </li>
-                            ))}
-                        </ul>
-                    </div>
-                )}
-
-                {excelPreviewData.length > 0 ? (
-                    <div className="border border-emerald-200 rounded-xl overflow-hidden bg-white shadow-sm">
-                        <div className="bg-emerald-50 px-4 py-2 font-bold text-xs text-emerald-800 uppercase border-b border-emerald-100 flex justify-between">
-                            <span>Valid Products Ready for Entry</span>
-                            <span>{excelPreviewData.length} Items</span>
-                        </div>
-                        <table className="w-full text-left border-collapse">
-                            <thead className="bg-slate-50 text-[10px] uppercase font-bold text-slate-500 border-b border-slate-200">
-                                <tr>
-                                    <th className="px-4 py-2">Code</th>
-                                    <th className="px-4 py-2">Product Name</th>
-                                    <th className="px-4 py-2 text-right">Quantity</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                                {excelPreviewData.map((item, idx) => (
-                                    <tr key={idx} className="hover:bg-slate-50">
-                                        <td className="px-4 py-2 font-mono text-xs text-slate-500">{item.code}</td>
-                                        <td className="px-4 py-2 text-xs font-bold text-slate-800">{item.name}</td>
-                                        <td className="px-4 py-2 text-xs font-black text-emerald-600 text-right">+{item.qty} {item.unit_type}</td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                ) : (
-                    <div className="text-center p-10 text-slate-400 font-bold">No valid products found in the file.</div>
-                )}
+              <button
+                type="button"
+                onClick={() => setIsExcelPreviewOpen(false)}
+                className="text-slate-500 hover:text-slate-800 bg-white p-2 rounded-lg border border-slate-200"
+              >
+                <Icons.Close />
+              </button>
             </div>
 
-            <div className="p-5 border-t border-slate-200 bg-white shrink-0 flex justify-end space-x-3">
-                <button onClick={() => setIsExcelPreviewOpen(false)} className="px-6 py-2.5 rounded-xl border border-slate-300 text-slate-600 font-bold hover:bg-slate-50 transition-colors text-sm">Cancel</button>
-                <button onClick={confirmExcelImport} disabled={excelPreviewData.length === 0} className="px-6 py-2.5 rounded-xl bg-indigo-600 text-white font-bold hover:bg-indigo-700 shadow-md transition-colors text-sm disabled:opacity-50 flex items-center">
-                    Add {excelPreviewData.length} Valid Items to Bag
-                </button>
+            <div className="flex-1 overflow-y-auto p-5 bg-slate-50 custom-scrollbar space-y-5">
+              {invalidExcelRows.length > 0 && (
+                <div className="bg-rose-50 border border-rose-200 rounded-xl overflow-hidden">
+                  <div className="bg-rose-100 px-4 py-2 font-black text-xs text-rose-800 uppercase">
+                    Errors Found (Will be skipped)
+                  </div>
+                  <ul className="p-4 space-y-1.5 text-xs font-semibold text-rose-700">
+                    {invalidExcelRows.map((err, i) => (
+                      <li key={i}>
+                        Row {err.row}: <span className="font-mono text-slate-900">{err.code}</span> —{' '}
+                        {err.error}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {excelPreviewData.length > 0 ? (
+                <div className="border border-emerald-200 rounded-xl overflow-hidden bg-white shadow-2xs">
+                  <div className="bg-emerald-50 px-4 py-2 font-black text-xs text-emerald-900 uppercase border-b border-emerald-100 flex justify-between">
+                    <span>Valid Products Ready for Entry</span>
+                    <span>{excelPreviewData.length} Items</span>
+                  </div>
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-slate-50 text-[10px] uppercase font-black text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="px-4 py-2">Code</th>
+                        <th className="px-4 py-2">Product Name</th>
+                        <th className="px-4 py-2 text-right">Quantity</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {excelPreviewData.map((item, idx) => (
+                        <tr key={idx} className="hover:bg-slate-50">
+                          <td className="px-4 py-2 font-mono text-xs text-slate-600">{item.code}</td>
+                          <td className="px-4 py-2 text-xs font-bold text-slate-900">{item.name}</td>
+                          <td className="px-4 py-2 text-xs font-black text-emerald-600 text-right tabular-nums">
+                            +{Number(item.qty).toLocaleString()} {item.unit_type}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="text-center p-10 text-slate-400 font-bold text-sm">
+                  No valid products found in the uploaded file.
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 border-t border-slate-200 bg-white shrink-0 flex justify-end space-x-3">
+              <button
+                type="button"
+                onClick={() => setIsExcelPreviewOpen(false)}
+                className="px-5 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-bold hover:bg-slate-50 text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmExcelImport}
+                disabled={excelPreviewData.length === 0}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-black hover:bg-indigo-700 shadow-md text-xs disabled:opacity-45"
+              >
+                Add {excelPreviewData.length} Valid Items to Bag
+              </button>
             </div>
           </div>
         </div>
@@ -899,69 +1634,155 @@ TXN-${t.id.split('-')[0].toUpperCase()}`,
 
       {/* --- EDIT MODAL --- */}
       {isEditModalOpen && editingTxn && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 mt-16 md:mt-0">
-          <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl flex flex-col animate-in zoom-in-95">
-             <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center rounded-t-2xl">
-               <div>
-                 <h3 className="font-black text-slate-900">Edit Entry Quantity</h3>
-                 <p className="text-[10px] text-emerald-600 font-bold font-mono mt-0.5">TXN-{editingTxn.id.split('-')[0].toUpperCase()}</p>
-               </div>
-               <button onClick={() => setIsEditModalOpen(false)} className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-400 hover:text-slate-600"><Icons.Close /></button>
-             </div>
-             
-             <form onSubmit={handleSaveEdit} className="p-6">
-                <div className="mb-4">
-                   <p className="text-[10px] font-bold text-slate-500 uppercase mb-1">Product</p>
-                   <p className="text-sm font-bold text-slate-900">{editingTxn.products?.name}</p>
-                </div>
-                
-                <div className="mb-6">
-                   <label className="block text-[10px] font-bold text-slate-500 uppercase mb-2">Adjust Quantity</label>
-                   <div className="flex items-center space-x-3">
-                     <input 
-                       type="number" min="1" 
-                       value={editQty} 
-                       onChange={(e) => setEditQty(e.target.value ? Number(e.target.value) : '')}
-                       onWheel={preventScroll}
-                       required
-                       className="w-full text-lg font-black text-emerald-700 px-4 py-2 border-2 border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-center"
-                     />
-                     <span className="text-xs font-bold text-slate-500 uppercase">{editingTxn.products?.unit_type}</span>
-                   </div>
-                </div>
-
-                <button type="submit" disabled={isSavingEdit} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50">
-                  {isSavingEdit ? 'Saving...' : 'Update Quantity & Stock'}
-                </button>
-             </form>
-          </div>
-        </div>
-      )}
-
-      {/* --- REVERT MODAL --- */}
-      {revertModalOpen && txnToRevert && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 mt-16 md:mt-0">
-          <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl flex flex-col animate-in zoom-in-95">
-             <div className="p-5 border-b border-rose-100 bg-rose-50 flex justify-between items-center rounded-t-2xl">
-               <h3 className="font-bold text-rose-900">Revert Transaction</h3>
-               <button onClick={() => setRevertModalOpen(false)} className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-400 hover:text-rose-600"><Icons.Close /></button>
-             </div>
-             
-             <div className="p-6 text-center">
-                <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">⚠️</div>
-                <h4 className="text-lg font-bold text-slate-900 mb-2">Are you sure?</h4>
-                <p className="text-xs text-slate-500 mb-6 leading-relaxed">
-                  This will delete the transaction and permanently remove <span className="font-bold text-slate-800">{txnToRevert.quantity} {txnToRevert.products?.unit_type}</span> of <span className="font-bold text-slate-800">{txnToRevert.products?.name}</span> from the warehouse stock.
+        <div
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          onClick={() => !isSavingEdit && setIsEditModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-md rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
+              <div>
+                <h3 className="font-black text-slate-900">Edit Stock Entry</h3>
+                <p className="text-[10px] text-emerald-600 font-bold font-mono mt-0.5">
+                  TXN-{editingTxn.id.split('-')[0].toUpperCase()}
                 </p>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingEdit}
+                onClick={() => setIsEditModalOpen(false)}
+                className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-slate-700"
+              >
+                <Icons.Close />
+              </button>
+            </div>
 
-                <button onClick={confirmRevertTransaction} disabled={isSavingEdit} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50">
-                  {isSavingEdit ? 'Reverting...' : 'Yes, Delete & Revert Stock'}
-                </button>
-             </div>
+            <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
+              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                <p className="text-[10px] font-bold text-slate-500 uppercase">Product &amp; Warehouse</p>
+                <p className="text-sm font-black text-slate-900 mt-0.5">{editingTxn.products?.name}</p>
+                <p className="text-[11px] font-semibold text-slate-600">{editingTxn.warehouses?.name}</p>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
+                  Adjust Quantity (Previous: {editingTxn.quantity})
+                </label>
+                <div className="flex items-center space-x-3">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    value={editQty}
+                    onChange={(e) =>
+                      setEditQty(e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0))
+                    }
+                    onWheel={(e) => e.currentTarget.blur()}
+                    onKeyDown={preventArrowStep}
+                    required
+                    className={`w-full text-lg font-black text-emerald-700 px-4 py-2 border-2 border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-center ${NO_SPINNER_CLS}`}
+                  />
+                  <span className="text-xs font-bold text-slate-500 uppercase">
+                    {editingTxn.products?.unit_type || 'pcs'}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1">
+                  Reference / PO No
+                </label>
+                <input
+                  type="text"
+                  value={editRefNo}
+                  onChange={(e) => setEditRefNo(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1">
+                  Remarks
+                </label>
+                <input
+                  type="text"
+                  value={editRemarks}
+                  onChange={(e) => setEditRemarks(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSavingEdit}
+                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm"
+              >
+                {isSavingEdit ? 'Updating Stock Atomically...' : 'Update Entry & Stock'}
+              </button>
+            </form>
           </div>
         </div>
       )}
 
+      {/* --- REVERT CONFIRMATION MODAL --- */}
+      {revertModalOpen && txnToRevert && (
+        <div
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          onClick={() => !isSavingEdit && setRevertModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-sm rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 border-b border-rose-100 bg-rose-50 flex justify-between items-center">
+              <h3 className="font-black text-rose-900">Delete &amp; Revert Entry</h3>
+              <button
+                type="button"
+                disabled={isSavingEdit}
+                onClick={() => setRevertModalOpen(false)}
+                className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-500 hover:text-rose-700"
+              >
+                <Icons.Close />
+              </button>
+            </div>
+
+            <div className="p-6 text-center">
+              <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">
+                ⚠️
+              </div>
+              <h4 className="text-lg font-black text-slate-900 mb-2">Revert Stock Entry?</h4>
+              <p className="text-xs text-slate-600 mb-6 leading-relaxed">
+                This will delete the record and deduct{' '}
+                <strong className="text-slate-900">
+                  {txnToRevert.quantity.toLocaleString()} {txnToRevert.products?.unit_type}
+                </strong>{' '}
+                of <strong className="text-slate-900">{txnToRevert.products?.name}</strong> from{' '}
+                <strong className="text-slate-900">{txnToRevert.warehouses?.name}</strong>. (Blocked
+                automatically if stock has already been used.)
+              </p>
+
+              <button
+                type="button"
+                onClick={confirmRevertTransaction}
+                disabled={isSavingEdit}
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm"
+              >
+                {isSavingEdit ? 'Reverting...' : 'Yes, Delete & Revert Stock'}
+              </button>
+              <button
+                type="button"
+                disabled={isSavingEdit}
+                onClick={() => setRevertModalOpen(false)}
+                className="w-full mt-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 rounded-xl text-xs"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

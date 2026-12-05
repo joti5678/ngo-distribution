@@ -1,293 +1,614 @@
-"use client";
+'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Icons } from '../../components/Icons';
 import { createClient } from '@supabase/supabase-js';
-import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import {
+  StyledExcelColumn,
+  exportStyledExcelWorkbook,
+} from '@/lib/styledExcel';
 
 const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '', 
+  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
 );
 
+interface WarehouseLite {
+  id: string;
+  name: string;
+  code: string | null;
+}
+
+interface StockRow {
+  id: string;
+  warehouse_id: string;
+  product_id: string;
+  quantity: number;
+  last_updated: string | null;
+  warehouses: WarehouseLite | null;
+  products: {
+    id: string;
+    name: string;
+    code: string | null;
+    unit_type: string | null;
+    product_type: string | null;
+    sort_order: number;
+  } | null;
+}
+
+function formatGmt6DateTime(iso?: string | null): string {
+  if (!iso) return '-';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return String(iso);
+  return dt.toLocaleString('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function getGmt6NowString(): string {
+  return formatGmt6DateTime(new Date().toISOString()) + ' (GMT+6)';
+}
+
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`;
+    }
+    if (session?.user?.id) {
+      headers['x-user-id'] = session.user.id;
+    } else if (typeof window !== 'undefined') {
+      const raw = localStorage.getItem('user_session');
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.id) headers['x-user-id'] = String(parsed.id);
+    }
+  } catch {
+    // fallback handled by server auth check
+  }
+  return headers;
+}
+
 export default function CurrentStockPage() {
-  const [inventory, setInventory] = useState<any[]>([]);
-  const [warehouses, setWarehouses] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedWh, setSelectedWh] = useState('');
+  const [inventory, setInventory] = useState<StockRow[]>([]);
+  const [warehouses, setWarehouses] = useState<WarehouseLite[]>([]);
+  const [todayGmt6, setTodayGmt6] = useState<string>('');
+  const [noWhAssigned, setNoWhAssigned] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [exportingExcel, setExportingExcel] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string>('');
+
+  // Interactive Filters
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [selectedWh, setSelectedWh] = useState<string>('');
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
+  const [lowStockOnly, setLowStockOnly] = useState<boolean>(false);
+
+  const fetchStockData = useCallback(async () => {
+    setIsLoading(true);
+    setErrorMsg('');
+    try {
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/warehouse/stock', {
+        headers,
+        cache: 'no-store',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load stock overview.');
+
+      const allowedWhs: WarehouseLite[] = data.warehouses || [];
+      setWarehouses(allowedWhs);
+      setInventory(data.inventory || []);
+      setNoWhAssigned(Boolean(data.no_wh_assigned));
+      if (data.today_gmt6) setTodayGmt6(data.today_gmt6);
+
+      if (allowedWhs.length === 1) {
+        setSelectedWh(allowedWhs[0].id);
+      } else if (selectedWh && !allowedWhs.some((w) => w.id === selectedWh)) {
+        setSelectedWh('');
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to fetch warehouse stock.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [selectedWh]);
 
   useEffect(() => {
     fetchStockData();
   }, []);
 
-  const fetchStockData = async () => {
-    setIsLoading(true);
+  const filteredInventory = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return inventory.filter((item) => {
+      if (selectedWh && item.warehouse_id !== selectedWh) return false;
+      const pType = String(item.products?.product_type || '').toUpperCase();
+      if (categoryFilter === 'LPG' && !pType.includes('LPG')) return false;
+      if (categoryFilter === 'NFI' && pType.includes('LPG')) return false;
+      if (lowStockOnly && item.quantity >= 10) return false;
+      if (q) {
+        const hit =
+          (item.products?.name || '').toLowerCase().includes(q) ||
+          (item.products?.code || '').toLowerCase().includes(q) ||
+          (item.warehouses?.name || '').toLowerCase().includes(q) ||
+          (item.warehouses?.code || '').toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [inventory, selectedWh, categoryFilter, lowStockOnly, searchQuery]);
+
+  const totalUniqueItems = filteredInventory.length;
+  const totalUnits = useMemo(
+    () => filteredInventory.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0),
+    [filteredInventory]
+  );
+  const lowStockCount = useMemo(
+    () => filteredInventory.filter((item) => item.quantity < 10).length,
+    [filteredInventory]
+  );
+
+  const selectedWhLabel = selectedWh
+    ? warehouses.find((w) => w.id === selectedWh)?.name || 'Selected Warehouse'
+    : `All Assigned Warehouses (${warehouses.length})`;
+
+  const handleExportExcel = async () => {
+    if (filteredInventory.length === 0) return;
+    setExportingExcel(true);
     try {
-        const { data: { user } } = await supabase.auth.getUser();
-        
-        const sessionStr = localStorage.getItem('user_session');
-        const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-        const roleName = (sessionUser?.user_roles?.role_name || '').toUpperCase();
-        const isSuperAdmin = roleName.includes('SUPER ADMIN') || roleName === 'ADMIN' || roleName.includes('WEB ADMIN');
+      const cols: StyledExcelColumn[] = [
+        { key: 'sl', header: 'SL', width: 7, align: 'center' },
+        { key: 'warehouse', header: 'Warehouse', width: 28, align: 'left' },
+        { key: 'wh_code', header: 'WH Code', width: 12, align: 'center' },
+        { key: 'prod_code', header: 'Product Code', width: 15, align: 'center' },
+        { key: 'prod_name', header: 'Product Name', width: 34, align: 'left' },
+        { key: 'category', header: 'Category', width: 12, align: 'center' },
+        { key: 'quantity', header: 'Available Stock', width: 16, align: 'right', numFmt: '#,##0' },
+        { key: 'unit', header: 'Unit', width: 10, align: 'center' },
+        { key: 'status', header: 'Stock Status', width: 14, align: 'center' },
+        { key: 'updated', header: 'Last Updated (GMT+6)', width: 22, align: 'center' },
+      ];
 
-        // Bulletproof Logic for Fetching assigned_wh_ids
-        let rawIds = sessionUser?.assigned_wh_ids;
-        if (!rawIds && user?.id) {
-            const { data: pData } = await supabase.from('profiles').select('assigned_wh_ids').eq('id', user.id).single();
-            if (pData?.assigned_wh_ids) rawIds = pData.assigned_wh_ids;
-            else {
-                const { data: uData } = await supabase.from('users').select('assigned_wh_ids').eq('id', user.id).single();
-                if (uData?.assigned_wh_ids) rawIds = uData.assigned_wh_ids;
-            }
-        }
-        if (!rawIds && user?.user_metadata?.assigned_wh_ids) {
-            rawIds = user.user_metadata.assigned_wh_ids;
-        }
+      const firstDataRow = 5;
+      const rows = filteredInventory.map((item, idx) => ({
+        sl: idx + 1,
+        warehouse: item.warehouses?.name || 'Unknown',
+        wh_code: item.warehouses?.code || '-',
+        prod_code: item.products?.code || '-',
+        prod_name: item.products?.name || 'Unknown',
+        category: item.products?.product_type || '-',
+        quantity: item.quantity,
+        unit: item.products?.unit_type || 'pcs',
+        status: item.quantity < 10 ? 'LOW STOCK' : 'OK',
+        updated: formatGmt6DateTime(item.last_updated),
+      }));
+      const lastDataRow = firstDataRow + rows.length - 1;
 
-        let assignedIds: string[] = [];
-        if (typeof rawIds === 'string') {
-            try { assignedIds = JSON.parse(rawIds); } 
-            catch { assignedIds = rawIds.split(','); }
-        } else if (Array.isArray(rawIds)) {
-            assignedIds = rawIds;
-        } else if (rawIds && typeof rawIds === 'object') {
-            assignedIds = Object.values(rawIds);
-        }
-        assignedIds = assignedIds.map(id => String(id).trim()).filter(id => id !== '');
-
-        const { data: whs } = await supabase.from('warehouses').select('id, name, code').order('name');
-        
-        if (whs) {
-            if (isSuperAdmin) {
-                setWarehouses(whs);
-            } else {
-                setWarehouses(whs.filter(w => assignedIds.includes(String(w.id))));
-            }
-        }
-
-        let query = supabase.from('inventory').select(`
-            id, quantity, last_updated,
-            warehouses (id, name, code),
-            products (id, name, code, unit_type, product_type)
-        `).gt('quantity', 0);
-
-        if (!isSuperAdmin && assignedIds.length > 0) {
-            query = query.in('warehouse_id', assignedIds);
-        } else if (!isSuperAdmin && assignedIds.length === 0) {
-            query = query.eq('warehouse_id', 'none'); 
-        }
-
-        const { data: invData } = await query.order('last_updated', { ascending: false });
-        
-        if (invData) {
-            setInventory(invData);
-        }
-
-    } catch (err) {
-        console.error("Error fetching stock:", err);
+      await exportStyledExcelWorkbook(
+        `Current_Stock_Report_${todayGmt6 || new Date().toISOString().slice(0, 10)}.xlsx`,
+        [
+          {
+            sheetName: 'Current Stock',
+            title: `Warehouse Current Stock Overview — ${selectedWhLabel}`,
+            subtitle: `Category: ${categoryFilter}  |  Filter: ${
+              lowStockOnly ? 'Low Stock Only (<10)' : 'All Available Stock'
+            }  |  Generated: ${getGmt6NowString()}`,
+            columns: cols,
+            rows,
+            totalsRow: {
+              sl: '',
+              warehouse: 'GRAND TOTAL',
+              wh_code: '',
+              prod_code: '',
+              prod_name: `${rows.length} Item(s)`,
+              category: '',
+              quantity: { formula: `SUM(G${firstDataRow}:G${lastDataRow})` },
+              unit: '',
+              status: lowStockCount > 0 ? `${lowStockCount} Low` : 'Healthy',
+              updated: '',
+            },
+          },
+        ]
+      );
+    } finally {
+      setExportingExcel(false);
     }
-    setIsLoading(false);
-  };
-
-  const handleExportExcel = () => {
-    const exportData = filteredInventory.map(item => ({
-        "Warehouse": item.warehouses?.name || 'Unknown',
-        "WH Code": item.warehouses?.code || '',
-        "Product Code": item.products?.code || 'N/A',
-        "Product Name": item.products?.name || 'Unknown',
-        "Type / Category": item.products?.product_type || 'N/A',
-        "Available Stock": item.quantity,
-        "Unit": item.products?.unit_type || '',
-        "Last Updated": new Date(item.last_updated).toLocaleString()
-    }));
-
-    const worksheet = XLSX.utils.json_to_sheet(exportData);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Current_Stock");
-    XLSX.writeFile(workbook, `Current_Stock_Report_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
   const handleExportPDF = () => {
+    if (filteredInventory.length === 0) return;
     const doc = new jsPDF('landscape');
+    doc.setFont('helvetica', 'bold');
     doc.setFontSize(14);
-    doc.setTextColor(30, 41, 59); 
-    doc.text("Warehouse Current Stock Report", 14, 15);
-    
+    doc.setTextColor(15, 23, 42);
+    doc.text(`Warehouse Current Stock Report — ${selectedWhLabel}`, 14, 15);
+
+    doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
-    doc.setTextColor(100, 116, 139); 
-    doc.text(`Generated on: ${new Date().toLocaleString()}`, 14, 21);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Category: ${categoryFilter} | Items: ${totalUniqueItems} | Total Units: ${totalUnits.toLocaleString()} | Generated: ${getGmt6NowString()}`,
+      14,
+      21
+    );
 
-    const tableColumn = [
-      "Warehouse", 
-      "Product Details", 
-      "Category", 
-      "Available Stock", 
-      "Last Updated"
-    ];
-    
-    const tableRows: any[] = [];
-
-    filteredInventory.forEach(item => {
-      tableRows.push([
-        `${item.warehouses?.name || 'Unknown'}\n[${item.warehouses?.code || ''}]`,
-        `${item.products?.name || 'Unknown'}\nCode: ${item.products?.code || 'N/A'}`,
-        item.products?.product_type || 'N/A',
-        `${item.quantity} ${item.products?.unit_type || ''}`,
-        new Date(item.last_updated).toLocaleString()
-      ]);
-    });
+    const tableRows = filteredInventory.map((item, idx) => [
+      idx + 1,
+      `${item.warehouses?.name || 'Unknown'}${
+        item.warehouses?.code ? ` [${item.warehouses.code}]` : ''
+      }`,
+      item.products?.code || '-',
+      item.products?.name || 'Unknown',
+      item.products?.product_type || '-',
+      `${item.quantity.toLocaleString()} ${item.products?.unit_type || ''}`,
+      item.quantity < 10 ? 'LOW STOCK' : 'OK',
+      formatGmt6DateTime(item.last_updated),
+    ]);
 
     autoTable(doc, {
-      head: [tableColumn],
+      head: [
+        [
+          'SL',
+          'Warehouse',
+          'Code',
+          'Product Name',
+          'Category',
+          'Available Stock',
+          'Status',
+          'Last Updated (GMT+6)',
+        ],
+      ],
       body: tableRows,
       startY: 26,
       theme: 'grid',
-      styles: { fontSize: 8, cellPadding: 3, overflow: 'linebreak' },
-      headStyles: { fillColor: [79, 70, 229], textColor: [255, 255, 255], fontStyle: 'bold' },
+      styles: { fontSize: 7.5, cellPadding: 2.5, overflow: 'linebreak', textColor: [15, 23, 42] },
+      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
       alternateRowStyles: { fillColor: [248, 250, 252] },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 12 },
+        5: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105] },
+      },
     });
 
-    doc.save(`Current_Stock_Report_${new Date().toISOString().split('T')[0]}.pdf`);
+    doc.save(`Current_Stock_Report_${todayGmt6 || new Date().toISOString().slice(0, 10)}.pdf`);
   };
-
-  const filteredInventory = inventory.filter(item => {
-    const q = searchQuery.toLowerCase();
-    const matchSearch = 
-        (item.products?.name || '').toLowerCase().includes(q) ||
-        (item.products?.code || '').toLowerCase().includes(q) ||
-        (item.warehouses?.name || '').toLowerCase().includes(q);
-    
-    const matchWh = selectedWh ? item.warehouses?.id === selectedWh : true;
-
-    return matchSearch && matchWh;
-  });
-
-  const totalUniqueItems = filteredInventory.length;
-  const totalUnits = filteredInventory.reduce((acc, curr) => acc + (curr.quantity || 0), 0);
 
   return (
     <div className="flex flex-col h-full bg-slate-50 w-full animate-in fade-in duration-500 relative">
-      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 shrink-0 shadow-sm z-10 justify-between">
-        <div className="flex items-center">
-            <button onClick={() => window.history.back()} className="mr-4 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors">
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" /></svg>
-            </button>
-            <div>
-              <h2 className="text-xl md:text-2xl font-bold text-slate-900">Current Stock Overview</h2>
-              <p className="text-sm text-slate-500 hidden md:block">Real-time inventory levels across your assigned warehouses</p>
-            </div>
+      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 pr-16 md:pr-20 shrink-0 shadow-xs z-10 justify-between">
+        <div className="flex items-center min-w-0">
+          <button
+            type="button"
+            onClick={() => window.history.back()}
+            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors shrink-0"
+            title="Go Back"
+          >
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M10 19l-7-7m0 0l7-7m-7 7h18"
+              />
+            </svg>
+          </button>
+          <div className="min-w-0">
+            <h2 className="text-lg md:text-2xl font-black text-slate-900 truncate">
+              Current Stock Overview
+            </h2>
+            <p className="text-xs text-slate-500 font-semibold hidden sm:block truncate">
+              Real-time inventory balances ordered by product catalog sequence
+            </p>
+          </div>
         </div>
+
+        <button
+          type="button"
+          onClick={fetchStockData}
+          disabled={isLoading}
+          className="text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 transition disabled:opacity-50 shrink-0"
+        >
+          {isLoading ? 'Refreshing...' : '↻ Refresh'}
+        </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col space-y-6">
-        
-        {/* TOP STATS & FILTERS */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col xl:flex-row gap-6 justify-between items-start xl:items-center shrink-0">
-            
-            <div className="flex space-x-6">
-                <div>
-                    <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Total Unique Items</p>
-                    <p className="text-3xl font-black text-indigo-700">{totalUniqueItems}</p>
-                </div>
-                <div className="pl-6 border-l border-slate-200">
-                    <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Total Available Units</p>
-                    <p className="text-3xl font-black text-emerald-600">{totalUnits}</p>
-                </div>
-            </div>
+      <div className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col space-y-5">
+        {errorMsg && (
+          <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-2">
+            <span>⚠️ {errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMsg('')}
+              className="font-black text-rose-700"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
-            <div className="flex flex-col sm:flex-row gap-3 w-full xl:w-auto">
-                <div className="relative w-full sm:w-64">
-                   <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><Icons.Search /></div>
-                   <input 
-                      type="text" 
-                      placeholder="Search Product, Code..." 
-                      value={searchQuery} 
-                      onChange={(e) => setSearchQuery(e.target.value)} 
-                      className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 outline-none focus:border-indigo-500 transition-colors shadow-inner" 
-                   />
-                </div>
-                <select 
-                   value={selectedWh} 
-                   onChange={(e) => setSelectedWh(e.target.value)} 
-                   className="w-full sm:w-48 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 outline-none focus:border-indigo-500 transition-colors shadow-inner"
+        {!isLoading && noWhAssigned ? (
+          <div className="bg-white border-2 border-dashed border-rose-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
+            <p className="text-3xl">🔒</p>
+            <h3 className="text-base font-black text-slate-900">
+              No Warehouse Assigned to Your Account
+            </h3>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Contact your administrator to assign warehouse access before viewing inventory levels.
+            </p>
+          </div>
+        ) : (
+          <>
+            {/* KPI Summary Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
+                <p className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
+                  Total Stock Lines
+                </p>
+                <p className="text-2xl sm:text-3xl font-black text-indigo-700 mt-1 tabular-nums">
+                  {totalUniqueItems.toLocaleString()}
+                </p>
+              </div>
+              <div className="bg-white rounded-2xl border border-emerald-200 p-4 shadow-2xs">
+                <p className="text-[10px] font-extrabold text-emerald-700 uppercase tracking-wider">
+                  Total Available Units
+                </p>
+                <p className="text-2xl sm:text-3xl font-black text-emerald-600 mt-1 tabular-nums">
+                  {totalUnits.toLocaleString()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLowStockOnly((v) => !v)}
+                className={`rounded-2xl border-2 p-4 text-left shadow-2xs transition cursor-pointer ${
+                  lowStockOnly
+                    ? 'bg-rose-600 text-white border-rose-700'
+                    : lowStockCount > 0
+                    ? 'bg-rose-50/70 border-rose-200 hover:border-rose-400'
+                    : 'bg-white border-slate-200'
+                }`}
+              >
+                <p
+                  className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                    lowStockOnly ? 'text-rose-100' : 'text-rose-600'
+                  }`}
                 >
-                   <option value="">All Warehouses</option>
-                   {warehouses.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
-                </select>
-                <div className="flex gap-2">
-                    <button onClick={handleExportExcel} className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold rounded-xl hover:bg-emerald-100 transition-colors shadow-sm whitespace-nowrap">
-                        <Icons.Download /> <span className="ml-1.5">Excel</span>
-                    </button>
-                    <button onClick={handleExportPDF} className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl hover:bg-rose-100 transition-colors shadow-sm whitespace-nowrap">
-                        <Icons.Download /> <span className="ml-1.5">PDF</span>
-                    </button>
-                </div>
+                  Low Stock (&lt; 10)
+                </p>
+                <p
+                  className={`text-2xl sm:text-3xl font-black mt-1 tabular-nums ${
+                    lowStockOnly ? 'text-white' : lowStockCount > 0 ? 'text-rose-600' : 'text-slate-400'
+                  }`}
+                >
+                  {lowStockCount.toLocaleString()}
+                </p>
+              </button>
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
+                <p className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
+                  Assigned Warehouses
+                </p>
+                <p className="text-2xl sm:text-3xl font-black text-slate-900 mt-1 tabular-nums">
+                  {warehouses.length}
+                </p>
+              </div>
             </div>
-        </div>
 
-        {/* DATA TABLE */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col flex-1 overflow-hidden min-h-[500px]">
-           <div className="overflow-x-auto w-full flex-1">
-             <table className="w-full text-left border-collapse table-auto min-w-[800px]">
-                <thead className="bg-slate-50 border-b border-slate-200 sticky top-0 z-10 shadow-sm">
-                  <tr>
-                    <th className="px-5 py-4 text-xs font-black text-slate-500 uppercase tracking-wider">Product Name & Code</th>
-                    <th className="px-5 py-4 text-xs font-black text-slate-500 uppercase tracking-wider">Category</th>
-                    <th className="px-5 py-4 text-xs font-black text-slate-500 uppercase tracking-wider">Warehouse Location</th>
-                    <th className="px-5 py-4 text-xs font-black text-slate-500 uppercase tracking-wider text-right">Available Stock</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-white">
-                  {isLoading ? (
-                    <tr><td colSpan={4} className="p-10 text-center"><Icons.Spinner /></td></tr>
-                  ) : filteredInventory.length === 0 ? (
-                    <tr><td colSpan={4} className="p-10 text-center text-sm text-slate-500 font-medium">No stock available matching criteria.</td></tr>
-                  ) : (
-                    filteredInventory.map((item) => (
-                        <tr key={item.id} className="hover:bg-indigo-50/30 transition-colors group">
-                          
-                          <td className="px-5 py-4 align-middle">
-                             <p className="font-bold text-slate-900 text-sm group-hover:text-indigo-700 transition-colors">{item.products?.name || 'Unknown'}</p>
-                             <p className="text-[10px] text-slate-500 font-mono mt-0.5">Code: <span className="font-bold text-slate-700">{item.products?.code || 'N/A'}</span></p>
-                          </td>
-                          
-                          <td className="px-5 py-4 align-middle">
-                             <span className={`text-[9px] font-bold px-2 py-1 rounded-full border uppercase ${item.products?.product_type === 'LPG' ? 'bg-orange-50 text-orange-700 border-orange-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
-                               {item.products?.product_type || 'N/A'}
-                             </span>
-                          </td>
+            {/* Filters & Export Toolbar */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-4 flex flex-col xl:flex-row gap-3 justify-between items-stretch xl:items-center shrink-0">
+              <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 flex-1">
+                <div className="relative flex-1 min-w-[200px]">
+                  <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                    <Icons.Search />
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Search Product, Code, Warehouse..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 focus:bg-white transition-colors"
+                  />
+                </div>
 
-                          <td className="px-5 py-4 align-middle">
-                             <div className="flex items-center space-x-2">
-                                <span className="text-xl opacity-50">🏢</span>
-                                <div>
-                                   <p className="font-bold text-slate-800 text-sm">{item.warehouses?.name || 'Unknown'}</p>
-                                   <p className="text-[10px] text-slate-400 mt-0.5 font-bold uppercase">{item.warehouses?.code}</p>
-                                </div>
-                             </div>
-                          </td>
-                          
-                          <td className="px-5 py-4 text-right align-middle">
-                             <div className="flex flex-col items-end justify-center">
-                               <div className="flex items-baseline space-x-1.5">
-                                 <span className={`font-black text-2xl ${item.quantity < 10 ? 'text-rose-600' : 'text-emerald-600'}`}>{item.quantity}</span>
-                                 <span className="text-[11px] font-bold text-slate-500 uppercase">{item.products?.unit_type}</span>
-                               </div>
-                               {item.quantity < 10 && <span className="text-[9px] font-bold bg-rose-50 text-rose-600 px-1.5 py-0.5 rounded border border-rose-100 mt-1 inline-block uppercase animate-pulse">Low Stock</span>}
-                             </div>
-                          </td>
-
-                        </tr>
-                      ))
+                <select
+                  value={selectedWh}
+                  onChange={(e) => setSelectedWh(e.target.value)}
+                  className="sm:w-56 px-3.5 py-2.5 bg-indigo-50/40 border-2 border-indigo-200 rounded-xl text-xs font-extrabold text-slate-900 outline-none focus:border-indigo-600 cursor-pointer"
+                >
+                  {warehouses.length > 1 && (
+                    <option value="">All Assigned Warehouses ({warehouses.length})</option>
                   )}
-                </tbody>
-             </table>
-           </div>
-        </div>
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.code ? `[${w.code}] ` : ''}
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200 text-xs">
+                  {(['ALL', 'LPG', 'NFI'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat)}
+                      className={`px-3 py-1.5 rounded-lg font-extrabold transition ${
+                        categoryFilter === cat
+                          ? cat === 'LPG'
+                            ? 'bg-orange-600 text-white shadow-xs'
+                            : cat === 'NFI'
+                            ? 'bg-emerald-600 text-white shadow-xs'
+                            : 'bg-slate-900 text-white shadow-xs'
+                          : 'text-slate-700 hover:bg-white'
+                      }`}
+                    >
+                      {cat === 'ALL' ? 'All' : cat}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExportExcel}
+                  disabled={filteredInventory.length === 0 || exportingExcel}
+                  className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors shadow-2xs disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Icons.Download />{' '}
+                  <span className="ml-1.5">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportPDF}
+                  disabled={filteredInventory.length === 0}
+                  className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors shadow-2xs disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Icons.Download /> <span className="ml-1.5">PDF</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Stock Data Table */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col flex-1 overflow-hidden min-h-[460px]">
+              <div className="overflow-x-auto w-full flex-1">
+                <table className="w-full text-left border-collapse table-auto min-w-[820px]">
+                  <thead className="bg-slate-100 border-b border-slate-200 sticky top-0 z-10">
+                    <tr>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-center w-12">
+                        SL
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase tracking-wider">
+                        Product Name &amp; Code
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase tracking-wider">
+                        Category
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase tracking-wider">
+                        Warehouse Location
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase tracking-wider">
+                        Last Updated (GMT+6)
+                      </th>
+                      <th className="px-5 py-3.5 text-[11px] font-black text-slate-600 uppercase tracking-wider text-right">
+                        Available Stock
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-white">
+                    {isLoading ? (
+                      <tr>
+                        <td colSpan={6} className="p-10 text-center">
+                          <Icons.Spinner />
+                        </td>
+                      </tr>
+                    ) : filteredInventory.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="p-10 text-center text-sm text-slate-500 font-semibold">
+                          No stock available matching your current filters.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredInventory.map((item, idx) => {
+                        const isLpg = String(item.products?.product_type || '')
+                          .toUpperCase()
+                          .includes('LPG');
+                        const isLow = item.quantity < 10;
+
+                        return (
+                          <tr
+                            key={item.id}
+                            className={`transition-colors group ${
+                              isLow
+                                ? 'bg-rose-50/30 hover:bg-rose-50/60'
+                                : 'hover:bg-indigo-50/30'
+                            }`}
+                          >
+                            <td className="px-4 py-3.5 text-center text-xs font-black text-slate-400">
+                              {idx + 1}
+                            </td>
+
+                            <td className="px-4 py-3.5 align-middle">
+                              <p className="font-extrabold text-slate-900 text-sm group-hover:text-indigo-700 transition-colors">
+                                {item.products?.name || 'Unknown'}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                Code:{' '}
+                                <span className="font-bold text-slate-700">
+                                  {item.products?.code || 'N/A'}
+                                </span>
+                              </p>
+                            </td>
+
+                            <td className="px-4 py-3.5 align-middle">
+                              <span
+                                className={`text-[9px] font-extrabold px-2.5 py-1 rounded-full border uppercase ${
+                                  isLpg
+                                    ? 'bg-orange-50 text-orange-700 border-orange-200'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                              >
+                                {item.products?.product_type || 'N/A'}
+                              </span>
+                            </td>
+
+                            <td className="px-4 py-3.5 align-middle">
+                              <div className="flex items-center space-x-2">
+                                <span className="text-lg opacity-60">🏢</span>
+                                <div>
+                                  <p className="font-bold text-slate-800 text-sm">
+                                    {item.warehouses?.name || 'Unknown'}
+                                  </p>
+                                  <p className="text-[10px] text-slate-400 font-mono font-bold uppercase">
+                                    {item.warehouses?.code || '-'}
+                                  </p>
+                                </div>
+                              </div>
+                            </td>
+
+                            <td className="px-4 py-3.5 align-middle text-xs font-semibold text-slate-500 whitespace-nowrap">
+                              {formatGmt6DateTime(item.last_updated)}
+                            </td>
+
+                            <td className="px-5 py-3.5 text-right align-middle">
+                              <div className="flex flex-col items-end justify-center">
+                                <div className="flex items-baseline space-x-1.5">
+                                  <span
+                                    className={`font-black text-2xl tabular-nums ${
+                                      isLow ? 'text-rose-600' : 'text-emerald-600'
+                                    }`}
+                                  >
+                                    {item.quantity.toLocaleString()}
+                                  </span>
+                                  <span className="text-[10px] font-bold text-slate-500 uppercase">
+                                    {item.products?.unit_type || 'pcs'}
+                                  </span>
+                                </div>
+                                {isLow && (
+                                  <span className="text-[9px] font-black bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded border border-rose-200 mt-1 inline-block uppercase animate-pulse">
+                                    Low Stock
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
