@@ -2,7 +2,6 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { createClient } from '@supabase/supabase-js';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
@@ -10,20 +9,57 @@ import {
   StyledExcelSheetConfig,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-import InteractiveDateCalendar, {
-  formatShortPrettyDate,
-  getOffsetDateGmt6,
-  getTodayGmt6,
-} from '../../distribution/components/InteractiveDateCalendar';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import DashboardSettingsTab, {
   CountingRuleConfig,
   DashboardSettingsData,
 } from './components/DashboardSettingsTab';
+import {
+  ArrowLeft,
+  BarChart3,
+  FileSpreadsheet,
+  FileText,
+  RefreshCw,
+} from 'lucide-react';
 
-const supabaseClient = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
+const MONTHS_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+function getTodayGmt6(): string {
+  const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+}
+
+function getOffsetDateGmt6(offsetDays: number): string {
+  const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000 + offsetDays * 86400000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+}
+
+function formatShortPrettyDate(iso?: string | null): string {
+  if (!iso) return '?';
+  const clean = String(iso).split('T')[0].trim();
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return clean;
+  return `${String(d).padStart(2, '0')} ${MONTHS_SHORT[m - 1] || ''} ${y}`;
+}
 
 interface DpLite {
   id: string;
@@ -296,7 +332,6 @@ function TwoColumnProgressGrid({
             </span>
           </div>
 
-          {/* GDT Progress Bar */}
           <div className="w-full h-2.5 rounded-full bg-white/90 border border-sky-200 overflow-hidden shadow-2xs">
             <div
               className="h-full rounded-full bg-gradient-to-r from-sky-500 via-blue-600 to-indigo-600 transition-all duration-500"
@@ -305,7 +340,6 @@ function TwoColumnProgressGrid({
           </div>
         </div>
 
-        {/* 4 GDT Metric Cards */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
           <div className="p-2.5 rounded-xl bg-white/95 border border-sky-200/80 shadow-2xs">
             <span className="block text-[9px] font-extrabold uppercase text-slate-500 truncate">
@@ -369,16 +403,18 @@ function TwoColumnProgressGrid({
             >
               {hasVerifiedAlert ? `⚠ ${gdtVerified.toLocaleString()}` : '0 ✓'}
             </span>
-            {hasVerifiedAlert && typeof verifiedAlertCount === 'number' && verifiedAlertCount > 0 && (
-              <span className="text-[8.5px] font-bold text-amber-900 block mt-0.5">
-                {verifiedAlertCount} manifest{verifiedAlertCount > 1 ? 's' : ''}
-              </span>
-            )}
+            {hasVerifiedAlert &&
+              typeof verifiedAlertCount === 'number' &&
+              verifiedAlertCount > 0 && (
+                <span className="text-[8.5px] font-bold text-amber-900 block mt-0.5">
+                  {verifiedAlertCount} manifest{verifiedAlertCount > 1 ? 's' : ''}
+                </span>
+              )}
           </button>
         </div>
       </div>
 
-      {/* COLUMN 2 (50%): DISTRIBUTION PROGRESS (WITH SELECTED DATES IN HEADER) */}
+      {/* COLUMN 2 (50%): DISTRIBUTION PROGRESS */}
       <div className="rounded-2xl bg-gradient-to-br from-emerald-50 via-teal-50/80 to-cyan-50/70 border-2 border-emerald-200/90 hover:border-emerald-400/90 hover:shadow-sm transition-all p-3.5 space-y-3 flex flex-col justify-between">
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -398,7 +434,6 @@ function TwoColumnProgressGrid({
             </span>
           </div>
 
-          {/* Distribution Progress Bar */}
           <div className="w-full h-2.5 rounded-full bg-white/90 border border-emerald-200 overflow-hidden shadow-2xs">
             <div
               className="h-full rounded-full bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500 transition-all duration-500"
@@ -407,7 +442,6 @@ function TwoColumnProgressGrid({
           </div>
         </div>
 
-        {/* 3 Clean Distribution Metric Cards */}
         <div className="grid grid-cols-3 gap-2.5 text-xs">
           <div className="p-2.5 rounded-xl bg-white/95 border border-indigo-200 shadow-2xs">
             <span className="block text-[9.5px] font-extrabold uppercase text-indigo-700 leading-tight">
@@ -458,7 +492,6 @@ export default function DpInteractiveDashboardPage() {
   const [exportingExcel, setExportingExcel] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string>('');
 
-  // Raw API payload
   const [settings, setSettings] = useState<DashboardSettingsData>({
     verified_alert_threshold: 1,
     type_rules: {},
@@ -492,29 +525,27 @@ export default function DpInteractiveDashboardPage() {
 
     const loadUser = async () => {
       try {
-        const {
-          data: { user },
-        } = await supabaseClient.auth.getUser();
+        const res = await fetch('/api/auth/me', { cache: 'no-store' });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
+        const data = await res.json();
+        if (res.ok && data?.name) {
+          setAuthUserName(String(data.name).trim() || 'Admin');
+          return;
+        }
+      } catch {
+        // fallback to localStorage
+      }
+      try {
         const sessionStr =
           typeof window !== 'undefined' ? localStorage.getItem('user_session') : null;
         const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-        let profile: any = null;
-        if (user) {
-          const { data } = await supabaseClient
-            .from('profiles')
-            .select('full_name, name')
-            .eq('id', user.id)
-            .maybeSingle();
-          profile = data;
-        }
         const resolved =
-          profile?.full_name ||
-          profile?.name ||
           sessionUser?.full_name ||
           sessionUser?.name ||
-          user?.user_metadata?.full_name ||
-          (user?.email ? user.email.split('@')[0] : 'Admin');
+          (sessionUser?.email ? sessionUser.email.split('@')[0] : 'Admin');
         setAuthUserName(String(resolved).trim() || 'Admin');
       } catch {
         // default stays Admin
@@ -542,6 +573,10 @@ export default function DpInteractiveDashboardPage() {
         includeInactive: String(inc),
       });
       const res = await fetch(`/api/dp/dashboard?${params.toString()}`, { cache: 'no-store' });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load dashboard data');
 
@@ -594,7 +629,6 @@ export default function DpInteractiveDashboardPage() {
     [startDate, endDate]
   );
 
-  // Filtered manifests — strictly scoped to selected date range & active filters
   const filteredManifests = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return manifests.filter((m) => {
@@ -669,7 +703,6 @@ export default function DpInteractiveDashboardPage() {
       });
   }, [filteredManifests, manifestTypes, dps, effectiveTypeRules]);
 
-  // Tab 2: Categorized Manifest-Wise Scoreboard grouped by Manifest Type with Folding
   const drilldownTypeGroups = useMemo(() => {
     const byTypeMap = new Map<string, ManifestDashboardRow[]>();
     for (const m of filteredManifests) {
@@ -724,9 +757,7 @@ export default function DpInteractiveDashboardPage() {
       ? 'All DPs Combined'
       : dps.find((d) => d.id === selectedDpId)?.name || 'Selected DP';
 
-  // =========================================================================
-  // INTERACTIVE STYLED EXCEL EXPORT (Strictly Exports ONLY Visible View in Selected Date Range)
-  // =========================================================================
+  // Styled Excel Export
   const handleExportExcel = async () => {
     if (filteredManifests.length === 0) return;
     setExportingExcel(true);
@@ -736,7 +767,13 @@ export default function DpInteractiveDashboardPage() {
 
       if (activeTab === 'overview') {
         const cols: StyledExcelColumn[] = [
-          { key: 'category', header: 'Manifest Type / Individual NFI', width: 38, align: 'left', group: 'info' },
+          {
+            key: 'category',
+            header: 'Manifest Type / Individual NFI',
+            width: 38,
+            align: 'left',
+            group: 'info',
+          },
           { key: 'scope', header: 'Scope / DP', width: 24, align: 'left', group: 'info' },
           { key: 'stream', header: 'Stream', width: 11, align: 'center', group: 'info' },
           { key: 'gdt_updated', header: 'GDT Last Updated', width: 20, align: 'center', group: 'gdt' },
@@ -744,13 +781,39 @@ export default function DpInteractiveDashboardPage() {
           { key: 'gdt_delivered', header: 'GDT Delivered', width: 14, align: 'right', numFmt: '#,##0', group: 'gdt' },
           { key: 'gdt_pending', header: 'GDT Pending', width: 13, align: 'right', numFmt: '#,##0', group: 'gdt' },
           { key: 'gdt_breakdown', header: 'Pending (P / L / V)', width: 18, align: 'center', group: 'gdt' },
-          { key: 'verified', header: 'Verified Alert', width: 13, align: 'right', numFmt: '#,##0', group: 'gdt', isAlertCol: true },
-          { key: 'gdt_pct', header: 'GDT Progress', width: 15, align: 'right', numFmt: '0.0%', group: 'gdt', isProgressBar: true, progressColor: 'FF2563EB' },
+          {
+            key: 'verified',
+            header: 'Verified Alert',
+            width: 13,
+            align: 'right',
+            numFmt: '#,##0',
+            group: 'gdt',
+            isAlertCol: true,
+          },
+          {
+            key: 'gdt_pct',
+            header: 'GDT Progress',
+            width: 15,
+            align: 'right',
+            numFmt: '0.0%',
+            group: 'gdt',
+            isProgressBar: true,
+            progressColor: 'FF2563EB',
+          },
           { key: 'target', header: 'Target', width: 13, align: 'right', numFmt: '#,##0', group: 'dist' },
           { key: 'prior', header: 'Prior Reduced', width: 13, align: 'right', numFmt: '#,##0', group: 'dist' },
           { key: 'distribution', header: 'Distribution', width: 14, align: 'right', numFmt: '#,##0', group: 'dist' },
           { key: 'remaining', header: 'Remaining', width: 13, align: 'right', numFmt: '#,##0', group: 'dist' },
-          { key: 'dist_pct', header: 'Dist. Progress', width: 15, align: 'right', numFmt: '0.0%', group: 'dist', isProgressBar: true, progressColor: 'FF059669' },
+          {
+            key: 'dist_pct',
+            header: 'Dist. Progress',
+            width: 15,
+            align: 'right',
+            numFmt: '0.0%',
+            group: 'dist',
+            isProgressBar: true,
+            progressColor: 'FF059669',
+          },
         ];
 
         const firstDataRow = 6;
@@ -773,7 +836,10 @@ export default function DpInteractiveDashboardPage() {
             prior: t.prior_reduced,
             distribution: t.distributed_in_range,
             remaining: { formula: `MAX(0,K${rNum}-M${rNum})`, result: t.remaining_in_range },
-            dist_pct: { formula: `IF(K${rNum}>0,MIN(1,M${rNum}/K${rNum}),0)`, result: t.dist_progress_pct / 100 },
+            dist_pct: {
+              formula: `IF(K${rNum}>0,MIN(1,M${rNum}/K${rNum}),0)`,
+              result: t.dist_progress_pct / 100,
+            },
           });
         });
 
@@ -794,7 +860,10 @@ export default function DpInteractiveDashboardPage() {
             prior: m.prior_reduced,
             distribution: m.distributed_in_range,
             remaining: { formula: `MAX(0,K${rNum}-M${rNum})`, result: m.remaining_in_range },
-            dist_pct: { formula: `IF(K${rNum}>0,MIN(1,M${rNum}/K${rNum}),0)`, result: m.dist_progress_pct / 100 },
+            dist_pct: {
+              formula: `IF(K${rNum}>0,MIN(1,M${rNum}/K${rNum}),0)`,
+              result: m.dist_progress_pct / 100,
+            },
           });
         });
 
@@ -836,12 +905,38 @@ export default function DpInteractiveDashboardPage() {
             { key: 'gdt_target', header: 'GDT Target', width: 13, align: 'right', numFmt: '#,##0', group: 'gdt' },
             { key: 'gdt_delivered', header: 'GDT Delivered', width: 14, align: 'right', numFmt: '#,##0', group: 'gdt' },
             { key: 'gdt_pending', header: 'GDT Pending', width: 13, align: 'right', numFmt: '#,##0', group: 'gdt' },
-            { key: 'verified', header: 'Verified Alert', width: 13, align: 'right', numFmt: '#,##0', group: 'gdt', isAlertCol: true },
-            { key: 'gdt_pct', header: 'GDT Progress', width: 15, align: 'right', numFmt: '0.0%', group: 'gdt', isProgressBar: true, progressColor: 'FF2563EB' },
+            {
+              key: 'verified',
+              header: 'Verified Alert',
+              width: 13,
+              align: 'right',
+              numFmt: '#,##0',
+              group: 'gdt',
+              isAlertCol: true,
+            },
+            {
+              key: 'gdt_pct',
+              header: 'GDT Progress',
+              width: 15,
+              align: 'right',
+              numFmt: '0.0%',
+              group: 'gdt',
+              isProgressBar: true,
+              progressColor: 'FF2563EB',
+            },
             { key: 'target', header: 'Target', width: 13, align: 'right', numFmt: '#,##0', group: 'dist' },
             { key: 'distribution', header: 'Distribution', width: 14, align: 'right', numFmt: '#,##0', group: 'dist' },
             { key: 'remaining', header: 'Remaining', width: 13, align: 'right', numFmt: '#,##0', group: 'dist' },
-            { key: 'dist_pct', header: 'Dist. Progress', width: 15, align: 'right', numFmt: '0.0%', group: 'dist', isProgressBar: true, progressColor: 'FF059669' },
+            {
+              key: 'dist_pct',
+              header: 'Dist. Progress',
+              width: 15,
+              align: 'right',
+              numFmt: '0.0%',
+              group: 'dist',
+              isProgressBar: true,
+              progressColor: 'FF059669',
+            },
           ];
 
           const dpRows: Record<string, any>[] = [];
@@ -860,7 +955,10 @@ export default function DpInteractiveDashboardPage() {
                 target: dp.range_target,
                 distribution: dp.distributed_in_range,
                 remaining: { formula: `MAX(0,I${rNum}-J${rNum})`, result: dp.remaining_in_range },
-                dist_pct: { formula: `IF(I${rNum}>0,MIN(1,J${rNum}/I${rNum}),0)`, result: dp.dist_progress_pct / 100 },
+                dist_pct: {
+                  formula: `IF(I${rNum}>0,MIN(1,J${rNum}/I${rNum}),0)`,
+                  result: dp.dist_progress_pct / 100,
+                },
               });
             });
           });
@@ -904,13 +1002,39 @@ export default function DpInteractiveDashboardPage() {
           { key: 'gdt_delivered', header: 'GDT Delivered', width: 13, align: 'right', numFmt: '#,##0', group: 'gdt' },
           { key: 'gdt_pending', header: 'GDT Pending', width: 12, align: 'right', numFmt: '#,##0', group: 'gdt' },
           { key: 'gdt_breakdown', header: 'P / L / V', width: 16, align: 'center', group: 'gdt' },
-          { key: 'verified', header: 'Verified Alert', width: 13, align: 'right', numFmt: '#,##0', group: 'gdt', isAlertCol: true },
-          { key: 'gdt_pct', header: 'GDT Progress', width: 14, align: 'right', numFmt: '0.0%', group: 'gdt', isProgressBar: true, progressColor: 'FF2563EB' },
+          {
+            key: 'verified',
+            header: 'Verified Alert',
+            width: 13,
+            align: 'right',
+            numFmt: '#,##0',
+            group: 'gdt',
+            isAlertCol: true,
+          },
+          {
+            key: 'gdt_pct',
+            header: 'GDT Progress',
+            width: 14,
+            align: 'right',
+            numFmt: '0.0%',
+            group: 'gdt',
+            isProgressBar: true,
+            progressColor: 'FF2563EB',
+          },
           { key: 'target', header: 'Target', width: 12, align: 'right', numFmt: '#,##0', group: 'dist' },
           { key: 'prior', header: 'Prior Reduced', width: 12, align: 'right', numFmt: '#,##0', group: 'dist' },
           { key: 'distribution', header: 'Distribution', width: 13, align: 'right', numFmt: '#,##0', group: 'dist' },
           { key: 'remaining', header: 'Remaining', width: 12, align: 'right', numFmt: '#,##0', group: 'dist' },
-          { key: 'dist_pct', header: 'Dist. Progress', width: 14, align: 'right', numFmt: '0.0%', group: 'dist', isProgressBar: true, progressColor: 'FF059669' },
+          {
+            key: 'dist_pct',
+            header: 'Dist. Progress',
+            width: 14,
+            align: 'right',
+            numFmt: '0.0%',
+            group: 'dist',
+            isProgressBar: true,
+            progressColor: 'FF059669',
+          },
         ];
 
         const firstDataRow = 6;
@@ -939,7 +1063,10 @@ export default function DpInteractiveDashboardPage() {
               : { formula: `MAX(0,M${rNum}-O${rNum})`, result: m.remaining_in_range },
             dist_pct: isShared
               ? 'Shared'
-              : { formula: `IF(AND(ISNUMBER(M${rNum}),M${rNum}>0),MIN(1,O${rNum}/M${rNum}),0)`, result: m.dist_progress_pct / 100 },
+              : {
+                  formula: `IF(AND(ISNUMBER(M${rNum}),M${rNum}>0),MIN(1,O${rNum}/M${rNum}),0)`,
+                  result: m.dist_progress_pct / 100,
+                },
           };
         });
 
@@ -988,9 +1115,7 @@ export default function DpInteractiveDashboardPage() {
     }
   };
 
-  // =========================================================================
-  // PDF EXPORT (Strictly Matches Currently Visible Tab & Selected Date Range)
-  // =========================================================================
+  // PDF Export
   const handleExportPDF = () => {
     if (filteredManifests.length === 0) return;
 
@@ -1067,7 +1192,12 @@ export default function DpInteractiveDashboardPage() {
         body: overviewRows,
         startY: 26,
         theme: 'grid',
-        styles: { fontSize: 7.5, cellPadding: 2.2, overflow: 'linebreak', textColor: [15, 23, 42] },
+        styles: {
+          fontSize: 7.5,
+          cellPadding: 2.2,
+          overflow: 'linebreak',
+          textColor: [15, 23, 42],
+        },
         headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold' },
         columnStyles: {
           0: { cellWidth: 46 },
@@ -1132,7 +1262,6 @@ export default function DpInteractiveDashboardPage() {
     doc.save(`DP_Dashboard_${tabSlug}_${startDate}_to_${endDate}.pdf`);
   };
 
-  // Shared Individual Manifest Card Renderer
   const renderManifestProgressCard = (m: ManifestDashboardRow) => {
     const isLpg = m.stream === 'LPG';
     const isSharedSecondary = m.target_source_used === 'lpg_monthly_shared_secondary';
@@ -1148,7 +1277,6 @@ export default function DpInteractiveDashboardPage() {
             : 'border-slate-200 border-l-emerald-600'
         }`}
       >
-        {/* Manifest Title & Meta Badges */}
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-2">
           <div className="space-y-1.5 min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -1203,7 +1331,6 @@ export default function DpInteractiveDashboardPage() {
           </div>
         </div>
 
-        {/* 50 / 50 Separated GDT Progress vs Distribution Progress */}
         <TwoColumnProgressGrid
           dateRangeLabel={dateRangeLabel}
           gdtLastUpdated={m.last_gdt_synced_at}
@@ -1227,19 +1354,27 @@ export default function DpInteractiveDashboardPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-100/80 text-slate-800">
-      {/* Top Navigation Bar */}
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 pr-16 md:pr-20 py-3.5 sticky top-0 z-30 shadow-xs">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-12">
+      {/* Sporty Dark Gradient Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
         <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-emerald-600 text-white flex items-center justify-center text-lg font-black shadow-sm shrink-0">
-              📊
+            <button
+              type="button"
+              onClick={() => window.history.back()}
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0 cursor-pointer"
+              title="Go Back"
+            >
+              <ArrowLeft size={18} />
+            </button>
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-emerald-500 text-white flex items-center justify-center shadow-sm shrink-0">
+              <BarChart3 size={20} />
             </div>
             <div className="min-w-0">
-              <h1 className="text-lg md:text-xl font-black text-slate-900 leading-tight truncate">
+              <h1 className="text-base md:text-xl font-black leading-tight truncate">
                 DP Progress Dashboard (GDT &amp; Distribution)
               </h1>
-              <p className="text-[11px] text-slate-500 font-semibold truncate">
+              <p className="text-[11px] text-indigo-200/85 font-semibold truncate">
                 50/50 Side-by-side GDT Live Status &amp; Date-Range Distribution Progress
               </p>
             </div>
@@ -1250,43 +1385,44 @@ export default function DpInteractiveDashboardPage() {
               type="button"
               onClick={() => fetchDashboard()}
               disabled={loading}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 disabled:opacity-50 cursor-pointer"
             >
-              {loading ? 'Refreshing...' : '↻ Refresh'}
+              <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+              <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
             </button>
             <button
               type="button"
               onClick={handleExportExcel}
               disabled={filteredManifests.length === 0 || exportingExcel || activeTab === 'settings'}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-40"
-              title="Export styled Excel sheet with progress bars, borders & live formulas for current view"
+              className="inline-flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 cursor-pointer"
             >
-              {exportingExcel ? 'Exporting...' : '⬇ Excel'}
+              <FileSpreadsheet size={13} />
+              <span>{exportingExcel ? 'Exporting...' : 'Excel'}</span>
             </button>
             <button
               type="button"
               onClick={handleExportPDF}
               disabled={filteredManifests.length === 0 || activeTab === 'settings'}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-40"
-              title="Export PDF for current view and selected date range"
+              className="inline-flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40 cursor-pointer"
             >
-              ⬇ PDF
+              <FileText size={13} />
+              <span>PDF</span>
             </button>
             <Link
               href="/automation/dp-manifests"
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-100 hover:bg-emerald-500/30"
             >
               Master Manifests
             </Link>
             <Link
               href="/automation/dp-daily-report"
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-sky-500/20 border border-sky-400/40 text-sky-100 hover:bg-sky-500/30"
             >
               Daily Report
             </Link>
             <Link
               href="/automation/gdt-live"
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-500/25 border border-indigo-400/40 text-indigo-100 hover:bg-indigo-500/35"
             >
               Live Fetch
             </Link>
@@ -1294,57 +1430,54 @@ export default function DpInteractiveDashboardPage() {
         </div>
       </header>
 
-      <div className="max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-5 pb-12">
+      <div className="max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-5">
         {errorText && (
-          <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-2">
+          <div className="px-4 py-3 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-2">
             <span>⚠️ {errorText}</span>
             <button
               type="button"
               onClick={() => setErrorText('')}
-              className="font-black text-rose-700"
+              className="font-black text-rose-700 cursor-pointer"
             >
               ✕
             </button>
           </div>
         )}
 
-        {/* DATE RANGE & UNIFIED FILTER BAR */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3.5">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
-            <div className="md:col-span-6 lg:col-span-3">
-              <InteractiveDateCalendar
-                label="From Date *"
-                value={startDate}
-                onChange={(d) => {
-                  setStartDate(d);
-                  if (endDate && d > endDate) setEndDate(d);
-                }}
-                highlighted={true}
-                compact={true}
-              />
-            </div>
+        {/* SPACIOUS 3-ROW FILTER BAR (Dedicated 50/50 Wide Row for SportyDatePicker) */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+          {/* Row 1: Dedicated Spacious 50/50 Row for From Date & To Date */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <SportyDatePicker
+              label="From Date (GMT+6)"
+              value={startDate}
+              onChange={(d) => {
+                setStartDate(d);
+                if (endDate && d > endDate) setEndDate(d);
+              }}
+              required
+            />
+            <SportyDatePicker
+              label="To Date (GMT+6)"
+              value={endDate}
+              onChange={(d) => {
+                setEndDate(d);
+                if (startDate && d < startDate) setStartDate(d);
+              }}
+              required
+            />
+          </div>
 
-            <div className="md:col-span-6 lg:col-span-3">
-              <InteractiveDateCalendar
-                label="To Date *"
-                value={endDate}
-                onChange={(d) => {
-                  setEndDate(d);
-                  if (startDate && d < startDate) setStartDate(d);
-                }}
-                highlighted={true}
-                compact={true}
-              />
-            </div>
-
-            <div className="md:col-span-6 lg:col-span-3">
-              <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
+          {/* Row 2: Distribution Point + Stream Filter */}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+            <div className="md:col-span-7">
+              <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
                 Distribution Point (DP)
               </label>
               <select
                 value={selectedDpId}
                 onChange={(e) => setSelectedDpId(e.target.value)}
-                className="w-full px-3 py-2 border-2 border-indigo-200 rounded-xl bg-indigo-50/40 font-extrabold text-xs sm:text-sm text-slate-900 outline-none focus:border-indigo-600 cursor-pointer"
+                className="w-full px-3.5 py-2.5 border-2 border-indigo-200 rounded-2xl bg-indigo-50/40 font-black text-xs sm:text-sm text-slate-900 outline-none focus:border-indigo-600 cursor-pointer"
               >
                 <option value="ALL">All DPs Combined ({dps.length})</option>
                 {dps.map((dp) => (
@@ -1355,17 +1488,17 @@ export default function DpInteractiveDashboardPage() {
               </select>
             </div>
 
-            <div className="md:col-span-6 lg:col-span-3">
-              <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
+            <div className="md:col-span-5">
+              <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
                 Stream Filter
               </label>
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200">
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-100 border border-slate-200">
                 {(['ALL', 'LPG', 'NFI'] as const).map((st) => (
                   <button
                     key={st}
                     type="button"
                     onClick={() => setStreamFilter(st)}
-                    className={`py-1.5 rounded-lg font-extrabold text-xs transition ${
+                    className={`py-2 rounded-xl font-black text-xs transition cursor-pointer ${
                       streamFilter === st
                         ? st === 'LPG'
                           ? 'bg-indigo-600 text-white shadow-xs'
@@ -1382,36 +1515,37 @@ export default function DpInteractiveDashboardPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100 text-xs">
+          {/* Row 3: Quick Range + Type Filter + Completed Toggle + LPG Target Setup */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-bold text-slate-400 uppercase mr-1">
+              <span className="text-[11px] font-black text-slate-400 uppercase mr-1">
                 Quick Range:
               </span>
               <button
                 type="button"
                 onClick={() => applyDatePreset('today')}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition"
+                className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition cursor-pointer"
               >
                 Today
               </button>
               <button
                 type="button"
                 onClick={() => applyDatePreset('last7')}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition"
+                className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition cursor-pointer"
               >
                 Last 7 Days
               </button>
               <button
                 type="button"
                 onClick={() => applyDatePreset('this_month')}
-                className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold transition"
+                className="px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold transition cursor-pointer"
               >
                 This Month
               </button>
               <button
                 type="button"
                 onClick={() => applyDatePreset('last_month')}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition"
+                className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition cursor-pointer"
               >
                 Last Month
               </button>
@@ -1421,7 +1555,7 @@ export default function DpInteractiveDashboardPage() {
               <select
                 value={typeFilter}
                 onChange={(e) => setTypeFilter(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-bold text-xs text-slate-800"
+                className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white font-bold text-xs text-slate-800 cursor-pointer"
               >
                 <option value="ALL">All Manifest Types</option>
                 {availableTypeNames.map((t) => (
@@ -1442,7 +1576,7 @@ export default function DpInteractiveDashboardPage() {
 
               <Link
                 href="/distribution/lpg-target-setup"
-                className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100"
+                className="text-[11px] font-bold px-2.5 py-1.5 rounded-xl bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100"
               >
                 ⛽ LPG Monthly Target Setup
               </Link>
@@ -1456,7 +1590,7 @@ export default function DpInteractiveDashboardPage() {
             <button
               type="button"
               onClick={() => setActiveTab('overview')}
-              className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition ${
+              className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
                 activeTab === 'overview'
                   ? 'bg-slate-900 text-white shadow-sm'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1467,7 +1601,7 @@ export default function DpInteractiveDashboardPage() {
             <button
               type="button"
               onClick={() => setActiveTab('drilldown')}
-              className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition ${
+              className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
                 activeTab === 'drilldown'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1478,7 +1612,7 @@ export default function DpInteractiveDashboardPage() {
             <button
               type="button"
               onClick={() => setActiveTab('settings')}
-              className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition ${
+              className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
                 activeTab === 'settings'
                   ? 'bg-emerald-600 text-white shadow-sm'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1491,7 +1625,7 @@ export default function DpInteractiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setVerifiedOnly((v) => !v)}
-                className={`px-3 py-2 rounded-xl text-xs font-black border transition ${
+                className={`px-3 py-2 rounded-xl text-xs font-black border transition cursor-pointer ${
                   verifiedOnly
                     ? 'bg-amber-500 text-white border-amber-600 shadow-sm'
                     : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
@@ -1513,9 +1647,7 @@ export default function DpInteractiveDashboardPage() {
           )}
         </div>
 
-        {/* ================================================================= */}
-        {/* TAB 1: MANIFEST TYPE-WISE COMBINED + SEPARATE GENERAL NFI CARDS   */}
-        {/* ================================================================= */}
+        {/* TAB 1: MANIFEST TYPE-WISE COMBINED + SEPARATE GENERAL NFI CARDS */}
         {activeTab === 'overview' && (
           <div className="space-y-5">
             {loading ? (
@@ -1534,7 +1666,6 @@ export default function DpInteractiveDashboardPage() {
               </div>
             ) : (
               <>
-                {/* A. Combined Manifest Types */}
                 {combinedTypeProgressList.map((typeItem) => {
                   const isExpanded = Boolean(expandedTypes[typeItem.type_name]);
                   const isLpgType = typeItem.stream_label === 'LPG';
@@ -1551,7 +1682,6 @@ export default function DpInteractiveDashboardPage() {
                           : 'border-emerald-200'
                       }`}
                     >
-                      {/* Type Card Header */}
                       <div
                         className={`px-4 sm:px-5 py-3.5 border-b flex flex-wrap items-center justify-between gap-2.5 ${
                           isLpgType
@@ -1596,13 +1726,12 @@ export default function DpInteractiveDashboardPage() {
                             setCollapsedDrilldownTypes({});
                             setActiveTab('drilldown');
                           }}
-                          className="text-[11px] font-bold px-3 py-1 rounded-lg bg-white border border-slate-200 text-indigo-700 hover:bg-indigo-50 transition"
+                          className="text-[11px] font-bold px-3 py-1 rounded-lg bg-white border border-slate-200 text-indigo-700 hover:bg-indigo-50 transition cursor-pointer"
                         >
                           View Manifests →
                         </button>
                       </div>
 
-                      {/* 50 / 50 Separated GDT Progress vs Distribution Progress */}
                       <div className="p-4 space-y-3.5">
                         <TwoColumnProgressGrid
                           dateRangeLabel={dateRangeLabel}
@@ -1629,7 +1758,6 @@ export default function DpInteractiveDashboardPage() {
                           }}
                         />
 
-                        {/* Expandable DP-Wise Breakdown inside this Type */}
                         <div className="pt-1 flex items-center justify-between">
                           <button
                             type="button"
@@ -1639,7 +1767,7 @@ export default function DpInteractiveDashboardPage() {
                                 [typeItem.type_name]: !prev[typeItem.type_name],
                               }))
                             }
-                            className="text-xs font-extrabold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1.5"
+                            className="text-xs font-extrabold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <span>
                               {isExpanded
@@ -1657,8 +1785,12 @@ export default function DpInteractiveDashboardPage() {
                               <thead className="bg-slate-100 text-[10px] font-black text-slate-600 uppercase border-b border-slate-200">
                                 <tr>
                                   <th className="px-3 py-2">Distribution Point</th>
-                                  <th className="px-2.5 py-2 text-right bg-sky-50/70">GDT Target</th>
-                                  <th className="px-2.5 py-2 text-right bg-sky-50/70">GDT Deliv.</th>
+                                  <th className="px-2.5 py-2 text-right bg-sky-50/70">
+                                    GDT Target
+                                  </th>
+                                  <th className="px-2.5 py-2 text-right bg-sky-50/70">
+                                    GDT Deliv.
+                                  </th>
                                   <th className="px-2.5 py-2 text-right bg-sky-50/70">
                                     GDT Pending (P/L/V)
                                   </th>
@@ -1735,7 +1867,6 @@ export default function DpInteractiveDashboardPage() {
                   );
                 })}
 
-                {/* B. Separate General NFI Manifests */}
                 {generalNfiManifests.length > 0 && (
                   <div className="space-y-3 pt-2">
                     <div className="bg-gradient-to-r from-emerald-700 via-teal-700 to-emerald-800 text-white px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-2 shadow-sm">
@@ -1762,12 +1893,9 @@ export default function DpInteractiveDashboardPage() {
           </div>
         )}
 
-        {/* ================================================================= */}
-        {/* TAB 2: MANIFEST-WISE SCOREBOARD (GROUPED BY TYPE WITH DARK BAR)   */}
-        {/* ================================================================= */}
+        {/* TAB 2: MANIFEST-WISE SCOREBOARD (GROUPED BY TYPE WITH DARK BAR) */}
         {activeTab === 'drilldown' && (
           <div className="space-y-4">
-            {/* Top Bar */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm px-4 py-3.5 flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-black uppercase tracking-wide text-slate-900">
@@ -1781,7 +1909,7 @@ export default function DpInteractiveDashboardPage() {
                   <button
                     type="button"
                     onClick={() => setTypeFilter('ALL')}
-                    className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-600 text-white"
+                    className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-600 text-white cursor-pointer"
                   >
                     Type: {typeFilter} ✕
                   </button>
@@ -1802,7 +1930,7 @@ export default function DpInteractiveDashboardPage() {
                   <button
                     type="button"
                     onClick={toggleAllDrilldownGroups}
-                    className="text-xs font-extrabold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                    className="text-xs font-extrabold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer"
                   >
                     {allDrilldownCollapsed ? '▼ Expand All Types' : '▲ Collapse All Types'}
                   </button>
@@ -1830,7 +1958,6 @@ export default function DpInteractiveDashboardPage() {
                       key={group.type_name}
                       className="rounded-2xl overflow-hidden shadow-md border border-slate-200 bg-white"
                     >
-                      {/* Collapsible Black / Dark Gradient Manifest Type Header Bar */}
                       <button
                         type="button"
                         onClick={() =>
@@ -1847,7 +1974,6 @@ export default function DpInteractiveDashboardPage() {
                             : 'bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-900 hover:brightness-110'
                         }`}
                       >
-                        {/* Left: Stream Pill + Manifest Type Name + Manifest Count */}
                         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                           <span
                             className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full tracking-wider shrink-0 ${
@@ -1871,7 +1997,6 @@ export default function DpInteractiveDashboardPage() {
                           </span>
                         </div>
 
-                        {/* Right: Quick Progress Pills + Verified Alert + Collapse Chevron */}
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <span className="text-[11px] font-mono font-bold px-2.5 py-1 rounded-lg bg-black/35 text-sky-300 border border-white/10">
                             GDT: {group.gdt_progress_pct}%
@@ -1905,7 +2030,6 @@ export default function DpInteractiveDashboardPage() {
                         </div>
                       </button>
 
-                      {/* Collapsible Manifest Cards Container */}
                       {!isCollapsed && (
                         <div className="p-3 sm:p-4 space-y-3.5 bg-slate-50/70">
                           {group.rows.map((m) => renderManifestProgressCard(m))}
@@ -1919,9 +2043,7 @@ export default function DpInteractiveDashboardPage() {
           </div>
         )}
 
-        {/* ================================================================= */}
-        {/* TAB 3: GLOBAL DASHBOARD SETTINGS                                  */}
-        {/* ================================================================= */}
+        {/* TAB 3: GLOBAL DASHBOARD SETTINGS */}
         {activeTab === 'settings' && (
           <DashboardSettingsTab
             settings={settings}

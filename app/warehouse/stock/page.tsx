@@ -2,18 +2,12 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Icons } from '../../components/Icons';
-import { createClient } from '@supabase/supabase-js';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 interface WarehouseLite {
   id: string;
@@ -57,24 +51,16 @@ function getGmt6NowString(): string {
   return formatGmt6DateTime(new Date().toISOString()) + ' (GMT+6)';
 }
 
-async function buildAuthHeaders(): Promise<Record<string, string>> {
+function buildAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.access_token) {
-      headers['Authorization'] = `Bearer ${session.access_token}`;
-    }
-    if (session?.user?.id) {
-      headers['x-user-id'] = session.user.id;
-    } else if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined') {
       const raw = localStorage.getItem('user_session');
       const parsed = raw ? JSON.parse(raw) : null;
       if (parsed?.id) headers['x-user-id'] = String(parsed.id);
     }
   } catch {
-    // fallback handled by server auth check
+    // সার্ভার HttpOnly কুকি দিয়ে অটো-অথেন্টিকেশন সম্পন্ন করবে
   }
   return headers;
 }
@@ -98,11 +84,15 @@ export default function CurrentStockPage() {
     setIsLoading(true);
     setErrorMsg('');
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/stock', {
         headers,
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load stock overview.');
 
@@ -112,21 +102,21 @@ export default function CurrentStockPage() {
       setNoWhAssigned(Boolean(data.no_wh_assigned));
       if (data.today_gmt6) setTodayGmt6(data.today_gmt6);
 
-      if (allowedWhs.length === 1) {
-        setSelectedWh(allowedWhs[0].id);
-      } else if (selectedWh && !allowedWhs.some((w) => w.id === selectedWh)) {
-        setSelectedWh('');
-      }
+      setSelectedWh((prev) => {
+        if (allowedWhs.length === 1) return allowedWhs[0].id;
+        if (prev && !allowedWhs.some((w) => w.id === prev)) return '';
+        return prev;
+      });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to fetch warehouse stock.');
     } finally {
       setIsLoading(false);
     }
-  }, [selectedWh]);
+  }, []);
 
   useEffect(() => {
     fetchStockData();
-  }, []);
+  }, [fetchStockData]);
 
   const filteredInventory = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -284,52 +274,55 @@ export default function CurrentStockPage() {
   };
 
   return (
-    <div className="flex flex-col h-full bg-slate-50 w-full animate-in fade-in duration-500 relative">
-      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 pr-16 md:pr-20 shrink-0 shadow-xs z-10 justify-between">
-        <div className="flex items-center min-w-0">
+    <div className="flex flex-col h-full bg-slate-100/80 w-full animate-in fade-in duration-500 relative">
+      {/* Sporty Dark Gradient Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 shrink-0 shadow-md z-10">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => window.history.back()}
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
+              title="Go Back"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
+                />
+              </svg>
+            </button>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
+                Current Stock Overview
+              </h2>
+              <p className="text-[11px] text-indigo-200/85 font-semibold hidden sm:block truncate">
+                Real-time inventory balances ordered by product catalog sequence
+              </p>
+            </div>
+          </div>
+
           <button
             type="button"
-            onClick={() => window.history.back()}
-            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors shrink-0"
-            title="Go Back"
+            onClick={fetchStockData}
+            disabled={isLoading}
+            className="text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 transition disabled:opacity-50 shrink-0 cursor-pointer"
           >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M10 19l-7-7m0 0l7-7m-7 7h18"
-              />
-            </svg>
+            {isLoading ? 'Refreshing...' : '↻ Refresh'}
           </button>
-          <div className="min-w-0">
-            <h2 className="text-lg md:text-2xl font-black text-slate-900 truncate">
-              Current Stock Overview
-            </h2>
-            <p className="text-xs text-slate-500 font-semibold hidden sm:block truncate">
-              Real-time inventory balances ordered by product catalog sequence
-            </p>
-          </div>
         </div>
-
-        <button
-          type="button"
-          onClick={fetchStockData}
-          disabled={isLoading}
-          className="text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 transition disabled:opacity-50 shrink-0"
-        >
-          {isLoading ? 'Refreshing...' : '↻ Refresh'}
-        </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col space-y-5">
+      <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-6 flex flex-col space-y-5 custom-scrollbar">
         {errorMsg && (
-          <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-2">
+          <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-2 shadow-xs">
             <span>⚠️ {errorMsg}</span>
             <button
               type="button"
               onClick={() => setErrorMsg('')}
-              className="font-black text-rose-700"
+              className="font-black text-rose-700 cursor-pointer"
             >
               ✕
             </button>
@@ -348,9 +341,9 @@ export default function CurrentStockPage() {
           </div>
         ) : (
           <>
-            {/* KPI Summary Cards */}
+            {/* Sporty KPI Summary Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-              <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
+              <div className="bg-white rounded-2xl border border-slate-200 border-t-4 border-t-indigo-600 p-4 shadow-xs">
                 <p className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                   Total Stock Lines
                 </p>
@@ -358,7 +351,7 @@ export default function CurrentStockPage() {
                   {totalUniqueItems.toLocaleString()}
                 </p>
               </div>
-              <div className="bg-white rounded-2xl border border-emerald-200 p-4 shadow-2xs">
+              <div className="bg-white rounded-2xl border border-emerald-200 border-t-4 border-t-emerald-500 p-4 shadow-xs">
                 <p className="text-[10px] font-extrabold text-emerald-700 uppercase tracking-wider">
                   Total Available Units
                 </p>
@@ -369,12 +362,12 @@ export default function CurrentStockPage() {
               <button
                 type="button"
                 onClick={() => setLowStockOnly((v) => !v)}
-                className={`rounded-2xl border-2 p-4 text-left shadow-2xs transition cursor-pointer ${
+                className={`rounded-2xl border-2 border-t-4 p-4 text-left shadow-xs transition cursor-pointer ${
                   lowStockOnly
-                    ? 'bg-rose-600 text-white border-rose-700'
+                    ? 'bg-rose-600 text-white border-rose-700 border-t-rose-900'
                     : lowStockCount > 0
-                    ? 'bg-rose-50/70 border-rose-200 hover:border-rose-400'
-                    : 'bg-white border-slate-200'
+                    ? 'bg-rose-50/80 border-rose-200 border-t-rose-500 hover:border-rose-400'
+                    : 'bg-white border-slate-200 border-t-slate-400'
                 }`}
               >
                 <p
@@ -382,21 +375,25 @@ export default function CurrentStockPage() {
                     lowStockOnly ? 'text-rose-100' : 'text-rose-600'
                   }`}
                 >
-                  Low Stock (&lt; 10)
+                  Low Stock (&lt; 10) {lowStockOnly ? '• Active' : ''}
                 </p>
                 <p
                   className={`text-2xl sm:text-3xl font-black mt-1 tabular-nums ${
-                    lowStockOnly ? 'text-white' : lowStockCount > 0 ? 'text-rose-600' : 'text-slate-400'
+                    lowStockOnly
+                      ? 'text-white'
+                      : lowStockCount > 0
+                      ? 'text-rose-600'
+                      : 'text-slate-400'
                   }`}
                 >
                   {lowStockCount.toLocaleString()}
                 </p>
               </button>
-              <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
-                <p className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
+              <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-2xl border border-indigo-800 p-4 shadow-sm">
+                <p className="text-[10px] font-extrabold text-indigo-300 uppercase tracking-wider">
                   Assigned Warehouses
                 </p>
-                <p className="text-2xl sm:text-3xl font-black text-slate-900 mt-1 tabular-nums">
+                <p className="text-2xl sm:text-3xl font-black text-cyan-300 mt-1 tabular-nums">
                   {warehouses.length}
                 </p>
               </div>
@@ -440,7 +437,7 @@ export default function CurrentStockPage() {
                       key={cat}
                       type="button"
                       onClick={() => setCategoryFilter(cat)}
-                      className={`px-3 py-1.5 rounded-lg font-extrabold transition ${
+                      className={`px-3 py-1.5 rounded-lg font-extrabold transition cursor-pointer ${
                         categoryFilter === cat
                           ? cat === 'LPG'
                             ? 'bg-orange-600 text-white shadow-xs'
@@ -461,7 +458,7 @@ export default function CurrentStockPage() {
                   type="button"
                   onClick={handleExportExcel}
                   disabled={filteredInventory.length === 0 || exportingExcel}
-                  className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors shadow-2xs disabled:opacity-40 whitespace-nowrap"
+                  className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors shadow-2xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
                 >
                   <Icons.Download />{' '}
                   <span className="ml-1.5">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
@@ -470,7 +467,7 @@ export default function CurrentStockPage() {
                   type="button"
                   onClick={handleExportPDF}
                   disabled={filteredInventory.length === 0}
-                  className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors shadow-2xs disabled:opacity-40 whitespace-nowrap"
+                  className="flex-1 sm:flex-none flex justify-center items-center px-4 py-2.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors shadow-2xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
                 >
                   <Icons.Download /> <span className="ml-1.5">PDF</span>
                 </button>
@@ -479,7 +476,7 @@ export default function CurrentStockPage() {
 
             {/* Stock Data Table */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col flex-1 overflow-hidden min-h-[460px]">
-              <div className="overflow-x-auto w-full flex-1">
+              <div className="overflow-x-auto w-full flex-1 custom-scrollbar">
                 <table className="w-full text-left border-collapse table-auto min-w-[820px]">
                   <thead className="bg-slate-100 border-b border-slate-200 sticky top-0 z-10">
                     <tr>
@@ -512,7 +509,10 @@ export default function CurrentStockPage() {
                       </tr>
                     ) : filteredInventory.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="p-10 text-center text-sm text-slate-500 font-semibold">
+                        <td
+                          colSpan={6}
+                          className="p-10 text-center text-sm text-slate-500 font-semibold"
+                        >
                           No stock available matching your current filters.
                         </td>
                       </tr>

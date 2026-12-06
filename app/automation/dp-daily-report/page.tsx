@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { createClient } from '@supabase/supabase-js';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import DistributionHistorySection, {
   HistoryDistributionRecord,
   formatDisplayDate,
@@ -15,11 +15,6 @@ import ReportSubmitModals, {
   PendingSaveGroup,
   StockShortageItem,
 } from './components/ReportSubmitModals';
-
-const supabaseClient = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 interface PortalItem {
   id: string;
@@ -309,7 +304,9 @@ function extractAutoQuantitiesFromLiveResult(
 
   let totalColIdx = headers.findIndex((h) => {
     const low = String(h || '').trim().toLowerCase();
-    return low === 'total' || low === 'grand total' || low === 'total hh' || low === 'beneficiaries';
+    return (
+      low === 'total' || low === 'grand total' || low === 'total hh' || low === 'beneficiaries'
+    );
   });
 
   if (totalColIdx < 0) {
@@ -376,7 +373,7 @@ function extractAutoQuantitiesFromLiveResult(
 export default function DpDailyReportGeneratorPage() {
   const defaultWorkerInitialized = useRef(false);
 
-  // Auto-detected logged-in user (no manual Operator Name input)
+  // Auto-detected logged-in user via secure /api/auth/me (zero client Supabase)
   const [authUserId, setAuthUserId] = useState<string | null>(null);
   const [authUserName, setAuthUserName] = useState<string>('Unknown User');
   const [authUserEmail, setAuthUserEmail] = useState<string>('');
@@ -451,43 +448,38 @@ export default function DpDailyReportGeneratorPage() {
     setTimeout(() => setNotice(null), 6000);
   };
 
-  // Detect logged-in user automatically from Supabase Auth + profiles + localStorage
+  // Detect logged-in user securely from /api/auth/me
   useEffect(() => {
     const loadLoggedInUser = async () => {
       try {
-        const {
-          data: { user },
-        } = await supabaseClient.auth.getUser();
+        const res = await fetch('/api/auth/me', { cache: 'no-store' });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
+        const data = await res.json();
+        if (res.ok && data?.ok) {
+          setAuthUserId(data.user_id || null);
+          setAuthUserName(String(data.name || 'Admin').trim());
+          setAuthUserEmail(String(data.email || '').trim());
+          return;
+        }
+      } catch {
+        // fallback to cached display session if available
+      }
+      try {
         const sessionStr =
           typeof window !== 'undefined' ? localStorage.getItem('user_session') : null;
         const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-        let profile: any = null;
-        if (user) {
-          setAuthUserId(user.id);
-          setAuthUserEmail(user.email || '');
-          const { data } = await supabaseClient
-            .from('profiles')
-            .select('full_name, name, email')
-            .eq('id', user.id)
-            .maybeSingle();
-          profile = data;
-        } else if (sessionUser?.email) {
-          setAuthUserEmail(sessionUser.email);
-        }
-
-        const resolvedName =
-          profile?.full_name ||
-          profile?.name ||
+        if (sessionUser?.id) setAuthUserId(String(sessionUser.id));
+        if (sessionUser?.email) setAuthUserEmail(String(sessionUser.email));
+        const fallbackName =
           sessionUser?.full_name ||
           sessionUser?.name ||
-          user?.user_metadata?.full_name ||
-          user?.user_metadata?.name ||
-          (user?.email ? user.email.split('@')[0] : sessionUser?.email?.split('@')[0]) ||
-          'Unknown User';
-        setAuthUserName(String(resolvedName).trim());
+          (sessionUser?.email ? sessionUser.email.split('@')[0] : 'Unknown User');
+        setAuthUserName(String(fallbackName).trim());
       } catch {
-        // fallback stays 'Unknown User'
+        // keep default
       }
     };
 
@@ -517,6 +509,10 @@ export default function DpDailyReportGeneratorPage() {
       const res = await fetch(`/api/dp/daily-report?${params.toString()}`, {
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load daily report data');
 
@@ -606,12 +602,15 @@ export default function DpDailyReportGeneratorPage() {
       cache: 'no-store',
       body: JSON.stringify({ action, payload }),
     });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
   };
 
-  // Safe Idempotent Auto-Retry helper (waits 2s -> 4s -> 8s on transient network/5xx errors)
   const callApiWithRetry = async (
     action: string,
     payload: any,
@@ -717,7 +716,6 @@ export default function DpDailyReportGeneratorPage() {
     incInact: boolean
   ) => `${dpId}|${dt}|${sf}|${incPend}|${incInact}`;
 
-  // Build fresh draft blocks (New Report Mode — auto-populated from Live Results if fetched today)
   const buildFreshDraftBlocks = (overrideLiveResults?: LiveResultRow[]) => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
@@ -837,12 +835,10 @@ export default function DpDailyReportGeneratorPage() {
     setDraftBlocks(blocks);
   };
 
-  // Load a saved previous report for FULL MANIFEST EDIT (includes ALL active LPG & NFI manifests for that DP + saved items so user can add new items/manifests into the SAME 1 transaction!)
   const handleLoadPreviousReport = (dist: HistoryDistributionRecord) => {
     const dpId = dist.distribution_points?.id || dist.distribution_point_id;
     const distDateStr = String(dist.distribution_date || '').split('T')[0];
 
-    // Map saved items by manifest_id
     const savedItemsByManifest = new Map<string, typeof dist.distribution_items>();
     for (const it of dist.distribution_items || []) {
       const mId = it.manifest_id || `unlinked_${it.id}`;
@@ -851,7 +847,6 @@ export default function DpDailyReportGeneratorPage() {
       savedItemsByManifest.set(mId, list);
     }
 
-    // Include ALL active manifests for this DP on that date (both LPG & NFI) PLUS any manifest referenced in the saved report
     const dpManifests = manifests.filter((m) => {
       if (savedItemsByManifest.has(m.id)) return true;
       if (m.distribution_point_id !== dpId) return false;
@@ -861,7 +856,6 @@ export default function DpDailyReportGeneratorPage() {
       return true;
     });
 
-    // Sort: LPG first, then NFI, then sort_order
     dpManifests.sort((a, b) => {
       const sA = detectManifestStream(a) === 'LPG' ? 0 : 1;
       const sB = detectManifestStream(b) === 'LPG' ? 0 : 1;
@@ -904,7 +898,6 @@ export default function DpDailyReportGeneratorPage() {
         };
       });
 
-      // Append any extra manually added product lines from the saved transaction
       savedLines.forEach((sl, idx) => {
         if (!usedProdIds.has(sl.product_id)) {
           const qty = Number(sl.quantity) || 0;
@@ -944,7 +937,6 @@ export default function DpDailyReportGeneratorPage() {
       });
     }
 
-    // Fallback: any saved items whose manifest is no longer in master manifests table
     for (const [mId, items] of savedItemsByManifest.entries()) {
       if (handledManifestIds.has(mId)) continue;
       const savedManifestHhRow = items.find(
@@ -1043,7 +1035,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   }, [loading, currentContextKey]);
 
-  // Apply fetched live results to current draft and return extraction summary for the Green Tick popup
   const applyLiveResultsToDraft = (
     latestLiveResults: LiveResultRow[],
     allManifests: MasterManifest[],
@@ -1134,7 +1125,6 @@ export default function DpDailyReportGeneratorPage() {
     };
   };
 
-  // Trigger Auto-Fetch (LPG portal first, then NFI portal second)
   const handleAutoFetchDailyData = async () => {
     if (workerStatus === 'offline') {
       showNotice(
@@ -1216,7 +1206,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Optional Manifest Total HH handler — NEVER modifies Distributed Qty or Item HH
   const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
     const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
@@ -1346,7 +1335,6 @@ export default function DpDailyReportGeneratorPage() {
     stockByWhAndProduct.set(`${inv.warehouse_id}::${inv.product_id}`, Number(inv.quantity) || 0);
   }
 
-  // Only add back previously deducted qty when explicitly editing a loaded report
   const loadedPrevQtyByProduct = new Map<string, number>();
   if (loadedDist) {
     for (const si of loadedDist.distribution_items || []) {
@@ -1376,7 +1364,6 @@ export default function DpDailyReportGeneratorPage() {
     return { whId, available: currentStock + prevAddedBack, isOpenStock: false };
   };
 
-  // Product summary grouped by (DP + Stream + Product) — Full list, no inner scroll
   const productSummaryList = (() => {
     const totals = new Map<
       string,
@@ -1445,7 +1432,6 @@ export default function DpDailyReportGeneratorPage() {
       remaining_after: p.remaining_after,
     }));
 
-  // Build COMBINED Save Groups: ALWAYS 1 single transaction per DP (combining LPG & NFI together!)
   const saveGroups: PendingSaveGroup[] = (() => {
     const groupMap = new Map<
       string,
@@ -1519,7 +1505,6 @@ export default function DpDailyReportGeneratorPage() {
 
   const totalLinesToSave = saveGroups.reduce((acc, g) => acc + g.items.length, 0);
 
-  // Reports already submitted on the selected reportDate (for Static "Load Previous Report" card & Top Banner)
   const reportsOnSelectedDate = historyDistributions.filter(
     (h) => String(h.distribution_date || '').split('T')[0] === reportDate
   );
@@ -1529,7 +1514,6 @@ export default function DpDailyReportGeneratorPage() {
     return isAllDpsMode ? true : dpId === selectedDpId;
   });
 
-  // Group Draft Blocks by DP
   const blocksByDp = (() => {
     const map = new Map<string, DraftManifestBlock[]>();
     for (const b of draftBlocks) {
@@ -1546,7 +1530,6 @@ export default function DpDailyReportGeneratorPage() {
     }));
   })();
 
-  // Step 1 on Submit Click: Check Same-Day Duplicates -> Duplicate Warning OR Review Popup
   const handleInitiateSubmit = async () => {
     if (saveGroups.length === 0 || !reportDate) {
       showNotice('err', 'Enter at least one product quantity or HH before submitting.');
@@ -1588,7 +1571,6 @@ export default function DpDailyReportGeneratorPage() {
     setReviewModalOpen(true);
   };
 
-  // Step 2: Confirm & Submit Combined Report(s) with Atomic RPC + Idempotent Auto-Retry + Big Green Tick Popup
   const handleConfirmSubmitReport = async () => {
     if (saveGroups.length === 0 || !reportDate) return;
     setSavingReport(true);
@@ -1664,7 +1646,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // History Section Handlers (Atomic RPC + Safe Auto-Retry + Big Green Tick Confirmation Popup)
   const handleLoadMoreHistory = async () => {
     setIsLoadingMoreHistory(true);
     const nextLimit = historyLimit + 25;
@@ -1810,34 +1791,36 @@ export default function DpDailyReportGeneratorPage() {
 
   const workerBadgeColor =
     workerStatus === 'online'
-      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
       : workerStatus === 'busy'
-      ? 'bg-amber-100 text-amber-800 border-amber-300'
-      : 'bg-rose-100 text-rose-800 border-rose-300';
+      ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+      : 'bg-rose-500/20 text-rose-200 border-rose-400/40';
 
   const lpgInDraftCount = draftBlocks.filter((b) => b.stream_type === 'LPG').length;
   const nfiInDraftCount = draftBlocks.filter((b) => b.stream_type === 'NFI').length;
 
   return (
-    <div className="min-h-screen bg-slate-50 p-3 sm:p-4 md:p-6 text-slate-800">
-      <div className="w-full max-w-[1680px] mx-auto space-y-5 pb-10">
-        {/* Top Navigation Bar */}
-        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Sporty Dark Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-sky-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-base md:text-xl font-black tracking-tight truncate">
               DP Daily Distribution Report Generator (Auto + Manual)
             </h1>
-            <p className="text-xs text-slate-500">
+            <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
               Combined LPG &amp; NFI single transaction per DP, All-DP batch fetch (LPG → NFI),
               stock check &amp; atomic ledger save
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`text-xs font-semibold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
+              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
             >
               {onlineWorkerCount > 0
-                ? `Workers: ${onlineWorkerCount} Online${workerStatus === 'busy' ? ' (Fetching)' : ''}`
+                ? `Workers: ${onlineWorkerCount} Online${
+                    workerStatus === 'busy' ? ' (Fetching)' : ''
+                  }`
                 : workerStatus === 'online'
                 ? 'Worker: Online'
                 : workerStatus === 'busy'
@@ -1846,28 +1829,30 @@ export default function DpDailyReportGeneratorPage() {
             </span>
             <Link
               href="/automation/dp-manifests"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500 transition"
             >
               Master Manifests &amp; Sync
             </Link>
             <Link
               href="/automation/gdt-live"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-500 transition"
             >
               DP Live Reports
             </Link>
             <Link
               href="/automation/gdt-setup"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25 transition"
             >
               DP Setup &amp; Vault
             </Link>
           </div>
         </div>
+      </header>
 
+      <div className="w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-5">
         {notice && (
           <div
-            className={`px-4 py-2.5 rounded-lg text-sm font-medium border flex items-center justify-between gap-2 ${
+            className={`px-4 py-3 rounded-2xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
               notice.type === 'ok'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -1877,25 +1862,28 @@ export default function DpDailyReportGeneratorPage() {
             <button
               type="button"
               onClick={() => setNotice(null)}
-              className="text-xs font-bold opacity-70 hover:opacity-100"
+              className="text-xs font-black opacity-70 hover:opacity-100 cursor-pointer"
             >
               ✕
             </button>
           </div>
         )}
 
-        {/* Control & Auto-Fetch Bar (Operator Name Removed — Logged-in User Auto-Tracked) */}
-        <div className="bg-white border border-indigo-200 rounded-xl p-4 shadow-sm space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end text-xs">
-            <div className="lg:col-span-4">
-              <div className="flex items-center justify-between mb-1">
-                <label className="font-bold text-slate-700">Distribution Point (DP) *</label>
+        {/* Spacious 2-Row Control & Auto-Fetch Bar (Dedicated Wide Row for SportyDatePicker) */}
+        <div className="bg-white border border-indigo-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+          {/* Row 1: Distribution Point + Stream View */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end text-xs">
+            <div className="lg:col-span-7">
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="font-black text-slate-700 uppercase tracking-wider text-[10.5px]">
+                  Distribution Point (DP) *
+                </label>
                 <button
                   type="button"
                   onClick={() =>
                     setSelectedDpId(isAllDpsMode ? dps[0]?.id || '' : ALL_DPS_VALUE)
                   }
-                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border transition ${
+                  className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border transition cursor-pointer ${
                     isAllDpsMode
                       ? 'bg-indigo-600 text-white border-indigo-600'
                       : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
@@ -1907,7 +1895,7 @@ export default function DpDailyReportGeneratorPage() {
               <select
                 value={selectedDpId}
                 onChange={(e) => setSelectedDpId(e.target.value)}
-                className="w-full px-3 py-2 border-2 border-indigo-300 rounded-lg bg-indigo-50/40 font-bold text-sm text-slate-900"
+                className="w-full px-3.5 py-2.5 border-2 border-indigo-300 rounded-2xl bg-indigo-50/40 font-black text-sm text-slate-900 outline-none focus:border-indigo-600 cursor-pointer"
               >
                 <option value={ALL_DPS_VALUE}>
                   ★ All Distribution Points (All Active Manifests)
@@ -1920,13 +1908,15 @@ export default function DpDailyReportGeneratorPage() {
               </select>
             </div>
 
-            <div className="lg:col-span-2">
-              <label className="block font-bold text-slate-700 mb-1">Stream View</label>
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 border border-slate-200">
+            <div className="lg:col-span-5">
+              <label className="block font-black text-slate-700 uppercase tracking-wider text-[10.5px] mb-1.5">
+                Stream View
+              </label>
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-100 border border-slate-200">
                 <button
                   type="button"
                   onClick={() => setStreamFilter('ALL')}
-                  className={`py-1.5 rounded-md font-bold text-xs ${
+                  className={`py-2 rounded-xl font-black text-xs transition cursor-pointer ${
                     streamFilter === 'ALL'
                       ? 'bg-slate-900 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -1937,7 +1927,7 @@ export default function DpDailyReportGeneratorPage() {
                 <button
                   type="button"
                   onClick={() => setStreamFilter('LPG')}
-                  className={`py-1.5 rounded-md font-bold text-xs ${
+                  className={`py-2 rounded-xl font-black text-xs transition cursor-pointer ${
                     streamFilter === 'LPG'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -1948,7 +1938,7 @@ export default function DpDailyReportGeneratorPage() {
                 <button
                   type="button"
                   onClick={() => setStreamFilter('NFI')}
-                  className={`py-1.5 rounded-md font-bold text-xs ${
+                  className={`py-2 rounded-xl font-black text-xs transition cursor-pointer ${
                     streamFilter === 'NFI'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -1958,25 +1948,25 @@ export default function DpDailyReportGeneratorPage() {
                 </button>
               </div>
             </div>
+          </div>
 
-            <div className="lg:col-span-2">
-              <label className="block font-bold text-slate-700 mb-1">
-                Report Date (GMT+6)
-              </label>
-              <input
-                type="date"
+          {/* Row 2: Dedicated Spacious Row for SportyDatePicker + Auto-Fetch Actions */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+            <div className="lg:col-span-5">
+              <SportyDatePicker
+                label="Report Date (GMT+6)"
                 value={reportDate}
-                onChange={(e) => setReportDate(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg font-semibold"
+                onChange={setReportDate}
+                required
               />
             </div>
 
-            <div className="lg:col-span-4 flex flex-wrap gap-2">
+            <div className="lg:col-span-7 flex flex-wrap sm:flex-nowrap gap-2.5">
               <button
                 type="button"
                 onClick={handleAutoFetchDailyData}
                 disabled={triggeringFetch || activeJobIds.length > 0 || draftBlocks.length === 0}
-                className="flex-1 py-2 px-3 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50"
+                className="flex-1 py-3 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs sm:text-sm font-black shadow-md disabled:opacity-45 transition cursor-pointer"
               >
                 {activeJobIds.length > 0
                   ? 'Fetching LPG → NFI...'
@@ -1997,9 +1987,9 @@ export default function DpDailyReportGeneratorPage() {
                     setSuccessPopup({
                       kind: 'fetched',
                       title: 'Portal Data Applied Successfully!',
-                      subtitle: `Applied cached portal results to ${summary.matchedManifests} manifest(s) for ${formatDisplayDate(
-                        reportDate
-                      )}.`,
+                      subtitle: `Applied cached portal results to ${
+                        summary.matchedManifests
+                      } manifest(s) for ${formatDisplayDate(reportDate)}.`,
                       reportDate,
                       fetchSummary: summary,
                     });
@@ -2008,22 +1998,22 @@ export default function DpDailyReportGeneratorPage() {
                   }
                 }}
                 title="Re-calculate quantities from live results already fetched today"
-                className="py-2 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold"
+                className="py-3 px-4 rounded-2xl border-2 border-slate-300 bg-white hover:bg-slate-100 text-xs font-black text-slate-800 transition cursor-pointer shrink-0"
               >
                 Re-Apply Live
               </button>
             </div>
           </div>
 
-          {/* Secondary options row */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+          {/* Row 3: Secondary options */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
             <div className="flex flex-wrap items-center gap-3.5">
               <div className="flex items-center gap-1.5">
                 <span className="font-bold text-slate-600">Target PC:</span>
                 <select
                   value={targetWorkerId}
                   onChange={(e) => setTargetWorkerId(e.target.value)}
-                  className="text-xs font-bold px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900"
+                  className="text-xs font-bold px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900 cursor-pointer"
                 >
                   <option value="AUTO">Auto (Any Free PC)</option>
                   {workers.map((w) => (
@@ -2086,14 +2076,15 @@ export default function DpDailyReportGeneratorPage() {
             <div className="bg-slate-900 text-slate-100 rounded-xl p-3.5 text-xs font-mono">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <span className="font-bold text-emerald-400">
-                  Live Auto-Fetch Console ({activeJobIds.length > 0 ? 'Running LPG → NFI' : 'Completed'}
+                  Live Auto-Fetch Console (
+                  {activeJobIds.length > 0 ? 'Running LPG → NFI' : 'Completed'}
                   {claimedWorkerNames ? ` • PC: ${claimedWorkerNames}` : ''})
                 </span>
                 {activeJobIds.length === 0 && (
                   <button
                     type="button"
                     onClick={() => setActiveJobs([])}
-                    className="text-slate-400 hover:text-white"
+                    className="text-slate-400 hover:text-white cursor-pointer"
                   >
                     Clear
                   </button>
@@ -2112,7 +2103,7 @@ export default function DpDailyReportGeneratorPage() {
 
         {/* Editing Loaded Report Banner OR Same-Day Existing Report Warning Banner */}
         {loadedDist ? (
-          <div className="bg-amber-50 border-2 border-amber-300 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 text-amber-950 font-bold">
               <span className="text-base">✏️</span>
               <span>
@@ -2128,14 +2119,14 @@ export default function DpDailyReportGeneratorPage() {
             <button
               type="button"
               onClick={handleExitLoadedEditMode}
-              className="px-3 py-1.5 rounded-lg bg-white border border-amber-400 text-amber-900 font-bold hover:bg-amber-100 shrink-0"
+              className="px-3 py-1.5 rounded-lg bg-white border border-amber-400 text-amber-900 font-bold hover:bg-amber-100 shrink-0 cursor-pointer"
             >
               Cancel Edit / New Report Mode
             </button>
           </div>
         ) : (
           sameDateReportsForActiveDp.length > 0 && (
-            <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 text-amber-900 font-bold">
                 <span className="text-base">⚠️</span>
                 <span>
@@ -2149,7 +2140,7 @@ export default function DpDailyReportGeneratorPage() {
               <button
                 type="button"
                 onClick={() => handleLoadPreviousReport(sameDateReportsForActiveDp[0])}
-                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100 shrink-0"
+                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100 shrink-0 cursor-pointer"
               >
                 Load to Edit / Add Items
               </button>
@@ -2159,25 +2150,26 @@ export default function DpDailyReportGeneratorPage() {
 
         {/* Main 2-Column Workspace */}
         {loading ? (
-          <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+          <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm font-bold text-slate-500">
             Loading Distribution Report Generator...
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
             {/* LEFT (8 cols): Unified LPG + NFI Manifest Draft Blocks */}
             <div className="xl:col-span-8 space-y-4">
-              {/* Add Extra Manual Manifest Bar */}
-              <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 shadow-sm">
-                <span className="text-xs font-bold text-slate-800">
+              <div className="bg-white border border-slate-200 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+                <span className="text-xs font-black text-slate-800">
                   Manifests in Draft ({draftBlocks.length}) —{' '}
-                  {isAllDpsMode ? `All DPs (${blocksByDp.length})` : selectedDp?.name || 'Select DP'}{' '}
+                  {isAllDpsMode
+                    ? `All DPs (${blocksByDp.length})`
+                    : selectedDp?.name || 'Select DP'}{' '}
                   ({streamFilter === 'ALL' ? 'LPG + NFI Combined' : streamFilter})
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <select
                     value={manualAddManifestId}
                     onChange={(e) => setManualAddManifestId(e.target.value)}
-                    className="text-xs px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white max-w-xs"
+                    className="text-xs px-2.5 py-1.5 border border-slate-300 rounded-xl bg-white max-w-xs cursor-pointer"
                   >
                     <option value="">+ Add another manifest manually...</option>
                     {manifests
@@ -2193,7 +2185,7 @@ export default function DpDailyReportGeneratorPage() {
                     type="button"
                     onClick={handleAddManualManifestBlock}
                     disabled={!manualAddManifestId}
-                    className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40"
+                    className="text-xs font-bold px-3.5 py-1.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
                   >
                     Add
                   </button>
@@ -2201,7 +2193,7 @@ export default function DpDailyReportGeneratorPage() {
               </div>
 
               {draftBlocks.length === 0 ? (
-                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2 shadow-sm">
+                <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
                   <p className="text-sm font-bold text-slate-700">
                     No active manifests found for{' '}
                     {isAllDpsMode ? 'any Distribution Point' : selectedDp?.name || 'this DP'}
@@ -2221,7 +2213,7 @@ export default function DpDailyReportGeneratorPage() {
                 blocksByDp.map((dpGroup) => (
                   <div key={dpGroup.dpId} className="space-y-3">
                     {isAllDpsMode && (
-                      <div className="bg-slate-900 text-white rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+                      <div className="bg-slate-900 text-white rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-extrabold">{dpGroup.dpName}</span>
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/30 text-indigo-100 border border-indigo-400/40">
@@ -2239,7 +2231,7 @@ export default function DpDailyReportGeneratorPage() {
                       return (
                         <div
                           key={block.manifest_id}
-                          className={`bg-white rounded-xl border overflow-hidden shadow-sm border-l-4 ${
+                          className={`bg-white rounded-2xl border overflow-hidden shadow-sm border-l-4 ${
                             isLpg ? 'border-l-indigo-600' : 'border-l-emerald-600'
                           } ${
                             block.fetch_status === 'matched'
@@ -2247,7 +2239,6 @@ export default function DpDailyReportGeneratorPage() {
                               : 'border-slate-200'
                           }`}
                         >
-                          {/* Manifest Header */}
                           <div
                             className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
                               block.fetch_status === 'matched'
@@ -2306,9 +2297,8 @@ export default function DpDailyReportGeneratorPage() {
                               )}
                             </div>
 
-                            {/* Optional Independent Total HH */}
                             <div
-                              className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-lg px-3 py-1.5"
+                              className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-xl px-3 py-1.5"
                               title="Optional manifest-level Total HH (for CRI / unique HH tracking). Does not change product quantities."
                             >
                               <label className="text-xs font-bold text-slate-600">
@@ -2330,18 +2320,17 @@ export default function DpDailyReportGeneratorPage() {
                             </div>
                           </div>
 
-                          {/* Product Lines Table */}
                           <div className="p-3.5 space-y-2">
                             {block.products.length === 0 ? (
-                              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
                                 <span>
-                                  No warehouse products mapped to this manifest yet. Add one manually
-                                  below or configure default products in Master Manifests.
+                                  No warehouse products mapped to this manifest yet. Add one
+                                  manually below or configure default products in Master Manifests.
                                 </span>
                                 <button
                                   type="button"
                                   onClick={() => addManualProductLine(block.manifest_id)}
-                                  className="text-xs font-bold px-2.5 py-1 rounded bg-slate-900 text-white"
+                                  className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white cursor-pointer"
                                 >
                                   + Add Product Line
                                 </button>
@@ -2383,7 +2372,7 @@ export default function DpDailyReportGeneratorPage() {
                                                     product_id: e.target.value,
                                                   })
                                                 }
-                                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold"
+                                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold cursor-pointer"
                                               >
                                                 <option value="">-- Select Product --</option>
                                                 {products.map((p) => (
@@ -2466,7 +2455,7 @@ export default function DpDailyReportGeneratorPage() {
                                   <button
                                     type="button"
                                     onClick={() => addManualProductLine(block.manifest_id)}
-                                    className="text-[11px] font-bold text-indigo-600 hover:underline"
+                                    className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
                                   >
                                     + Add Manual Product Row
                                   </button>
@@ -2481,8 +2470,7 @@ export default function DpDailyReportGeneratorPage() {
                 ))
               )}
 
-              {/* Remarks Box */}
-              <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-2">
+              <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
                 <label className="block text-xs font-bold text-slate-700">
                   Distribution Remarks / Daily Note (optional)
                 </label>
@@ -2491,17 +2479,16 @@ export default function DpDailyReportGeneratorPage() {
                   value={remarks}
                   onChange={(e) => setRemarks(e.target.value)}
                   placeholder="Add any field remarks, litigation notes, or manual adjustment explanations..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs outline-none focus:border-indigo-500"
                 />
               </div>
             </div>
 
             {/* RIGHT (4 cols): STATIC Stock Check & Product Summary + STATIC Load Previous Report */}
             <div className="xl:col-span-4 space-y-4">
-              {/* Static Product Totals vs Warehouse Stock Card */}
-              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                 <div className="p-4 bg-slate-900 text-white space-y-1">
-                  <h2 className="text-sm font-bold">Stock Check &amp; Final Report Summary</h2>
+                  <h2 className="text-sm font-black">Stock Check &amp; Final Report Summary</h2>
                   <p className="text-[11px] text-slate-300">
                     {isAllDpsMode ? 'All Distribution Points' : selectedDp?.name || 'DP'} •{' '}
                     {streamFilter === 'ALL' ? 'LPG & NFI Combined' : streamFilter} •{' '}
@@ -2511,7 +2498,7 @@ export default function DpDailyReportGeneratorPage() {
 
                 <div className="p-4 space-y-4">
                   {stockShortages.length > 0 && (
-                    <div className="p-3 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
                       <p className="font-extrabold">
                         ⚠ Stock Mismatch Warning ({stockShortages.length} product(s))
                       </p>
@@ -2531,7 +2518,7 @@ export default function DpDailyReportGeneratorPage() {
                         No non-zero product quantities in draft yet.
                       </p>
                     ) : (
-                      <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                      <div className="border border-slate-200 rounded-xl overflow-x-auto">
                         <table className="w-full text-[11px] text-left border-collapse">
                           <thead className="bg-slate-100 text-slate-600">
                             <tr>
@@ -2600,7 +2587,7 @@ export default function DpDailyReportGeneratorPage() {
                       type="button"
                       onClick={handleInitiateSubmit}
                       disabled={saveGroups.length === 0 || checkingDuplicate || savingReport}
-                      className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-40 shadow-sm"
+                      className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-40 shadow-sm cursor-pointer"
                     >
                       {checkingDuplicate
                         ? 'Checking Same-Day Reports...'
@@ -2615,7 +2602,7 @@ export default function DpDailyReportGeneratorPage() {
                       type="button"
                       onClick={handleCopyWhatsAppSummary}
                       disabled={saveGroups.length === 0}
-                      className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40"
+                      className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
                     >
                       Copy WhatsApp EOD Summary
                     </button>
@@ -2624,7 +2611,7 @@ export default function DpDailyReportGeneratorPage() {
               </div>
 
               {/* STATIC Load Previous Report Card */}
-              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                 <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-800">
                     Load Previous Report ({formatDisplayDate(reportDate)}) •{' '}
@@ -2633,7 +2620,7 @@ export default function DpDailyReportGeneratorPage() {
                   <button
                     type="button"
                     onClick={() => fetchData(reportDate, activeJobIds, historyLimit)}
-                    className="text-[11px] font-semibold text-indigo-600 hover:underline shrink-0"
+                    className="text-[11px] font-semibold text-indigo-600 hover:underline shrink-0 cursor-pointer"
                   >
                     Refresh
                   </button>
@@ -2694,7 +2681,7 @@ export default function DpDailyReportGeneratorPage() {
                               <button
                                 type="button"
                                 onClick={() => handleLoadPreviousReport(dist)}
-                                className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                                className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
                               >
                                 Load
                               </button>
@@ -2710,7 +2697,6 @@ export default function DpDailyReportGeneratorPage() {
           </div>
         )}
 
-        {/* FULL-WIDTH BOTTOM SECTION: LAST TRANSACTIONS (5 DISTINCT COLOR PATTERNS PER PAGE, FULL MANIFEST EDIT, EXCEL/PDF) */}
         <DistributionHistorySection
           historyItems={historyDistributions}
           totalDbCount={totalHistoryCount}
@@ -2726,7 +2712,6 @@ export default function DpDailyReportGeneratorPage() {
         />
       </div>
 
-      {/* DUPLICATE WARNING + AT-A-GLANCE REVIEW + BIG GREEN TICK SUCCESS POPUP */}
       <ReportSubmitModals
         reportDate={reportDate}
         submitterName={authUserName}

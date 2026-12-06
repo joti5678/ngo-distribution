@@ -11,21 +11,49 @@ import Sidebar, {
 import ProfileButton from './components/ProfileButton';
 import SessionGuard from './components/SessionGuard';
 
-const DEFAULT_BRANDING: ShellBranding = {
-  appName: 'DP Management',
-  logoText: 'DP',
-};
+const BRANDING_CACHE_KEY = 'dp_branding_cache';
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isPublicPage = pathname === '/login' || pathname === '/';
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const [branding, setBranding] = useState<ShellBranding>(DEFAULT_BRANDING);
+  const [branding, setBranding] = useState<ShellBranding | null>(null);
   const [shellUser, setShellUser] = useState<ShellUser | null>(null);
   const [sidebarMenus, setSidebarMenus] = useState<NavMenuGroup[]>([]);
   const [navLoading, setNavLoading] = useState<boolean>(true);
   const [navLoadedOnce, setNavLoadedOnce] = useState<boolean>(false);
+
+  // পেজ বিল্ডারের সেভ করা ব্র্যান্ডিং ক্যাশ থেকে তাৎক্ষণিক লোড + লাইভ আপডেট লিসেনার
+  useEffect(() => {
+    const hydrateBrandingFromCache = () => {
+      try {
+        const raw = localStorage.getItem(BRANDING_CACHE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && (parsed.appName || parsed.logoUrl)) {
+          const cachedBrand: ShellBranding = {
+            appName: String(parsed.appName || ''),
+            logoText: String(parsed.logoText || ''),
+            logoType: parsed.logoType === 'image' ? 'image' : 'text',
+            logoUrl: String(parsed.logoUrl || ''),
+          };
+          setBranding(cachedBrand);
+          if (cachedBrand.appName) {
+            document.title = cachedBrand.appName;
+          }
+        }
+      } catch {
+        // ignore cache parse errors
+      }
+    };
+
+    hydrateBrandingFromCache();
+    window.addEventListener('dp-branding-updated', hydrateBrandingFromCache);
+    return () => {
+      window.removeEventListener('dp-branding-updated', hydrateBrandingFromCache);
+    };
+  }, []);
 
   // সব নাম্বার ইনপুটে মাউস হুইল ও Up/Down অ্যারো-কি লক
   useEffect(() => {
@@ -73,7 +101,17 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 
       const data = await res.json();
       if (res.ok && data?.ok) {
-        if (data.branding) setBranding(data.branding);
+        if (data.branding) {
+          setBranding(data.branding);
+          if (data.branding.appName) {
+            document.title = data.branding.appName;
+          }
+          try {
+            localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(data.branding));
+          } catch {
+            // ignore
+          }
+        }
         if (data.user) setShellUser(data.user);
         setSidebarMenus(Array.isArray(data.menus) ? data.menus : []);
         setNavLoadedOnce(true);
@@ -96,6 +134,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       loadShellNavigation();
     }
   }, [isPublicPage, navLoadedOnce, loadShellNavigation]);
+
+  const hasBrandData = Boolean(branding && (branding.appName || branding.logoUrl));
 
   return (
     <html lang="en" suppressHydrationWarning>
@@ -127,7 +167,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         )}
 
         <main className="flex-1 flex flex-col h-screen overflow-hidden relative w-full min-w-0">
-          {/* মোবাইল টপ হেডার (একটিমাত্র ইউনিফায়েড বার — প্রোফাইল বাটন ডানপাশে ডক করা, কোনো ওভারল্যাপ নেই) */}
+          {/* মোবাইল টপ হেডার (কোনো হার্ডকোডেড টাইটেল ফ্ল্যাশ নেই) */}
           {!isPublicPage && (
             <div className="md:hidden flex items-center justify-between bg-slate-950 text-white px-4 h-16 shrink-0 border-b border-slate-800 shadow-md z-30">
               <button
@@ -147,12 +187,31 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               </button>
 
               <div className="flex items-center gap-2.5 min-w-0 px-2">
-                <div className="w-8 h-8 bg-gradient-to-br from-indigo-500 to-cyan-400 rounded-lg flex items-center justify-center font-black text-xs shadow-inner shrink-0">
-                  {branding.logoText}
-                </div>
-                <span className="font-extrabold text-sm tracking-wide truncate">
-                  {branding.appName}
-                </span>
+                {!hasBrandData ? (
+                  <>
+                    <div className="w-8 h-8 rounded-lg bg-slate-800 animate-pulse shrink-0" />
+                    <div className="h-4 w-28 rounded-md bg-slate-800 animate-pulse" />
+                  </>
+                ) : (
+                  <>
+                    {branding?.logoType === 'image' && branding.logoUrl ? (
+                      <div className="w-8 h-8 rounded-lg bg-white/10 p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                        <img
+                          src={branding.logoUrl}
+                          alt={branding.appName || 'Logo'}
+                          className="w-full h-full object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div className="w-8 h-8 bg-gradient-to-br from-indigo-500 to-cyan-400 rounded-lg flex items-center justify-center font-black text-xs shadow-inner shrink-0">
+                        {branding?.logoText || '•'}
+                      </div>
+                    )}
+                    <span className="font-extrabold text-sm tracking-wide truncate">
+                      {branding?.appName || ''}
+                    </span>
+                  </>
+                )}
               </div>
 
               <div className="shrink-0">
@@ -161,7 +220,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </div>
           )}
 
-          {/* মূল পেজ কন্টেন্ট (ডানদিকে আর কোনো ফ্লোটিং প্রোফাইল বাটন নেই) */}
           <div className="flex-1 overflow-auto w-full relative custom-scrollbar">
             {children}
           </div>

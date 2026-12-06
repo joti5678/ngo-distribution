@@ -1,19 +1,14 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { createClient } from '@supabase/supabase-js';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
   StyledExcelColumn,
   colIndexToLetter,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 const DEFAULT_DP_ORDER = [
   'Camp 01 DP',
@@ -27,24 +22,16 @@ const DEFAULT_DP_ORDER = [
   'KTP RC DP',
 ];
 
-async function buildAuthHeaders(): Promise<Record<string, string>> {
+function buildAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.access_token) {
-      headers['Authorization'] = `Bearer ${session.access_token}`;
-    }
-    if (session?.user?.id) {
-      headers['x-user-id'] = session.user.id;
-    } else if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined') {
       const raw = localStorage.getItem('user_session');
       const parsed = raw ? JSON.parse(raw) : null;
       if (parsed?.id) headers['x-user-id'] = String(parsed.id);
     }
   } catch {
-    // সার্ভার API-তে অথেনটিকেশন যাচাই হবে
+    // সার্ভার HttpOnly কুকি দিয়ে অটো-অথেনটিকেশন সম্পন্ন করবে
   }
   return headers;
 }
@@ -105,17 +92,20 @@ export default function SavedLpgTargetView({
   const [rawTargets, setRawTargets] = useState<any[]>([]);
   const [rawBacklogs, setRawBacklogs] = useState<any[]>([]);
 
-  // ১. সার্ভার API থেকে সেভ করা সব মাসের তালিকা লোড
   useEffect(() => {
     const loadMonths = async () => {
       setLoadingMonths(true);
       setErrorMsg('');
       try {
-        const headers = await buildAuthHeaders();
+        const headers = buildAuthHeaders();
         const res = await fetch('/api/dp/lpg-target-setup', {
           headers,
           cache: 'no-store',
         });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'Failed to load saved target months.');
@@ -144,7 +134,6 @@ export default function SavedLpgTargetView({
     loadMonths();
   }, [refreshTrigger, preferredMonth]);
 
-  // ২. সিলেক্ট করা মাসের টার্গেট ও ব্যাকলগ সার্ভার API থেকে লোড
   useEffect(() => {
     if (!selectedMonth) {
       setRawTargets([]);
@@ -156,7 +145,7 @@ export default function SavedLpgTargetView({
       setLoadingData(true);
       setErrorMsg('');
       try {
-        const headers = await buildAuthHeaders();
+        const headers = buildAuthHeaders();
         const res = await fetch(
           `/api/dp/lpg-target-setup?month=${encodeURIComponent(selectedMonth)}`,
           {
@@ -164,6 +153,10 @@ export default function SavedLpgTargetView({
             cache: 'no-store',
           }
         );
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'Failed to load LPG target data for this month.');
@@ -186,7 +179,6 @@ export default function SavedLpgTargetView({
     loadMonthData();
   }, [selectedMonth, refreshTrigger]);
 
-  // ৩. PDF স্টাইল ম্যাট্রিক্স তৈরি (কলাম = DP, রো = তারিখ)
   const matrix = useMemo(() => {
     const dpSet = new Set<string>();
     rawTargets.forEach((r) => {
@@ -281,7 +273,6 @@ export default function SavedLpgTargetView({
     };
   }, [rawTargets, rawBacklogs, dateFilterMode, singleDate, rangeStart, rangeEnd]);
 
-  // ৪. স্টাইলড Excel এক্সপোর্ট
   const handleExportExcel = async () => {
     if (matrix.rows.length === 0) return;
     setExportingExcel(true);
@@ -368,7 +359,6 @@ export default function SavedLpgTargetView({
     }
   };
 
-  // ৫. PDF এক্সপোর্ট
   const handleExportPDF = () => {
     if (matrix.rows.length === 0) return;
     const doc = new jsPDF('landscape');
@@ -436,26 +426,26 @@ export default function SavedLpgTargetView({
           <button
             type="button"
             onClick={() => setErrorMsg('')}
-            className="font-black text-rose-700"
+            className="font-black text-rose-700 cursor-pointer"
           >
             ✕
           </button>
         </div>
       )}
 
-      {/* Control Bar: Month Selector + Date-Wise Filter + Exports */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3.5">
+      {/* Control Bar: Month Selector + Interactive Sporty Date Filters + Exports */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
           {/* Month Selector */}
-          <div className="md:col-span-4 lg:col-span-3">
-            <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
+          <div className="md:col-span-4 lg:col-span-4">
+            <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
               Select Saved Month
             </label>
             <select
               value={selectedMonth}
               onChange={(e) => setSelectedMonth(e.target.value)}
               disabled={loadingMonths || availableMonths.length === 0}
-              className="w-full px-3.5 py-2.5 border-2 border-indigo-300 rounded-xl bg-indigo-50/40 font-black text-sm text-slate-900 outline-none focus:border-indigo-600 cursor-pointer disabled:opacity-50"
+              className="w-full px-3.5 py-2.5 border-2 border-indigo-300 rounded-2xl bg-indigo-50/40 font-black text-sm text-slate-900 outline-none focus:border-indigo-600 cursor-pointer disabled:opacity-50"
             >
               {availableMonths.length === 0 ? (
                 <option value="">No Saved Months Found</option>
@@ -470,11 +460,11 @@ export default function SavedLpgTargetView({
           </div>
 
           {/* Date-Wise Filter Mode */}
-          <div className="md:col-span-5 lg:col-span-4">
-            <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
+          <div className="md:col-span-5 lg:col-span-5">
+            <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
               Date-Wise Filter Mode
             </label>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200">
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-slate-100 border border-slate-200">
               {[
                 { id: 'all', label: 'Full Month' },
                 { id: 'single', label: 'Single Date' },
@@ -484,7 +474,7 @@ export default function SavedLpgTargetView({
                   key={opt.id}
                   type="button"
                   onClick={() => setDateFilterMode(opt.id as 'all' | 'single' | 'range')}
-                  className={`py-2 rounded-lg font-extrabold text-xs transition ${
+                  className={`py-2 rounded-xl font-extrabold text-xs transition cursor-pointer ${
                     dateFilterMode === opt.id
                       ? 'bg-slate-900 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -496,63 +486,13 @@ export default function SavedLpgTargetView({
             </div>
           </div>
 
-          {/* Dynamic Date Picker Inputs */}
-          <div className="md:col-span-3 lg:col-span-3">
-            {dateFilterMode === 'single' && (
-              <div>
-                <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
-                  Pick Eligible Date
-                </label>
-                <select
-                  value={singleDate}
-                  onChange={(e) => setSingleDate(e.target.value)}
-                  className="w-full px-3 py-2.5 border-2 border-amber-300 rounded-xl bg-amber-50/50 font-bold text-xs text-slate-900 outline-none focus:border-amber-500"
-                >
-                  <option value="">-- All Dates ({matrix.allDates.length}) --</option>
-                  {matrix.allDates.map((d) => (
-                    <option key={d} value={d}>
-                      {formatPrettyDate(d)} ({getDayName(d)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {dateFilterMode === 'range' && (
-              <div className="grid grid-cols-2 gap-1.5">
-                <div>
-                  <label className="block text-[10px] font-extrabold uppercase text-slate-500 mb-1">
-                    From
-                  </label>
-                  <input
-                    type="date"
-                    value={rangeStart}
-                    onChange={(e) => setRangeStart(e.target.value)}
-                    className="w-full px-2 py-2 border-2 border-amber-300 rounded-xl bg-amber-50/40 text-xs font-bold text-slate-900"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-extrabold uppercase text-slate-500 mb-1">
-                    To
-                  </label>
-                  <input
-                    type="date"
-                    value={rangeEnd}
-                    onChange={(e) => setRangeEnd(e.target.value)}
-                    className="w-full px-2 py-2 border-2 border-amber-300 rounded-xl bg-amber-50/40 text-xs font-bold text-slate-900"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
           {/* Export Buttons */}
-          <div className="md:col-span-12 lg:col-span-2 flex items-center justify-end gap-2">
+          <div className="md:col-span-3 lg:col-span-3 flex items-center justify-end gap-2">
             <button
               type="button"
               onClick={handleExportExcel}
               disabled={matrix.rows.length === 0 || exportingExcel}
-              className="flex-1 lg:flex-none px-3.5 py-2.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 text-xs font-extrabold disabled:opacity-40 transition"
+              className="flex-1 px-3.5 py-2.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 text-xs font-extrabold disabled:opacity-40 transition cursor-pointer"
             >
               {exportingExcel ? 'Exporting...' : '⬇ Excel'}
             </button>
@@ -560,12 +500,62 @@ export default function SavedLpgTargetView({
               type="button"
               onClick={handleExportPDF}
               disabled={matrix.rows.length === 0}
-              className="flex-1 lg:flex-none px-3.5 py-2.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 text-xs font-extrabold disabled:opacity-40 transition"
+              className="flex-1 px-3.5 py-2.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 text-xs font-extrabold disabled:opacity-40 transition cursor-pointer"
             >
               ⬇ PDF
             </button>
           </div>
         </div>
+
+        {/* Interactive Sporty Calendar Filter Row */}
+        {dateFilterMode === 'single' && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-2 border-t border-slate-100">
+            <SportyDatePicker
+              label="Pick Single Eligible Date"
+              value={singleDate}
+              onChange={setSingleDate}
+              allowClear
+              placeholder="Choose any date..."
+            />
+            <div>
+              <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
+                Quick Jump From Saved Dates ({matrix.allDates.length})
+              </label>
+              <select
+                value={singleDate}
+                onChange={(e) => setSingleDate(e.target.value)}
+                className="w-full px-3.5 py-3 border-2 border-slate-200 rounded-2xl bg-slate-50 font-bold text-xs sm:text-sm text-slate-900 outline-none focus:border-indigo-500 cursor-pointer"
+              >
+                <option value="">-- Show All Dates ({matrix.allDates.length}) --</option>
+                {matrix.allDates.map((d) => (
+                  <option key={d} value={d}>
+                    {formatPrettyDate(d)} ({getDayName(d)})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+
+        {dateFilterMode === 'range' && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2 border-t border-slate-100">
+            <SportyDatePicker
+              label="Date From (Begin)"
+              value={rangeStart}
+              onChange={setRangeStart}
+              allowClear
+              placeholder="Start Date"
+            />
+            <SportyDatePicker
+              label="Date To (End)"
+              value={rangeEnd}
+              onChange={setRangeEnd}
+              allowClear
+              align="right"
+              placeholder="End Date"
+            />
+          </div>
+        )}
       </div>
 
       {/* Sporty Summary KPI Strip */}
@@ -647,8 +637,8 @@ export default function SavedLpgTargetView({
           <div className="p-12 text-center space-y-2">
             <p className="text-base font-black text-slate-700">No LPG Target Data Saved Yet</p>
             <p className="text-xs text-slate-500">
-              Switch to Tab 1 (&ldquo;Upload &amp; Confirm Target&rdquo;) to upload a LPG
-              Refill Target PDF.
+              Switch to Tab 1 (&ldquo;Upload &amp; Confirm Target&rdquo;) to upload an LPG Refill
+              Target PDF.
             </p>
           </div>
         ) : matrix.rows.length === 0 ? (
@@ -664,13 +654,13 @@ export default function SavedLpgTargetView({
                 setRangeStart('');
                 setRangeEnd('');
               }}
-              className="text-xs font-bold text-indigo-600 hover:underline"
+              className="text-xs font-bold text-indigo-600 hover:underline cursor-pointer"
             >
               Reset to Full Month
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto custom-scrollbar">
             <table className="w-full text-xs text-left border-collapse">
               <thead>
                 <tr className="bg-slate-100 border-b-2 border-slate-300 text-[10px] font-black uppercase text-slate-700">
@@ -745,7 +735,6 @@ export default function SavedLpgTargetView({
                 })}
               </tbody>
               <tfoot>
-                {/* Daily Target Total Row */}
                 <tr className="bg-slate-800 text-white font-black text-xs border-t-2 border-slate-900">
                   <td className="px-3.5 py-3 uppercase border-r border-slate-700 whitespace-nowrap sticky left-0 bg-slate-800 z-10">
                     {dateFilterMode === 'all' ? 'Daily Total' : 'Filtered Total'}
@@ -766,7 +755,6 @@ export default function SavedLpgTargetView({
                   </td>
                 </tr>
 
-                {/* Monthly Backlog & Grand Total Rows */}
                 {dateFilterMode === 'all' && (
                   <>
                     <tr className="bg-amber-50 text-amber-950 font-black text-xs border-t border-amber-300">

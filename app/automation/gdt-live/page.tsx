@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 
 interface PortalItem {
   id: string;
@@ -294,7 +295,6 @@ function isTotalSummaryRow(row: string[]): boolean {
   );
 }
 
-// Extract clean sports-scoreboard metrics from any single-column or multi-column HTML report table
 function extractScoreboardMetrics(headers: string[], rows: string[][]): {
   primaryScore: number | null;
   primaryLabel: string;
@@ -317,7 +317,14 @@ function extractScoreboardMetrics(headers: string[], rows: string[][]): {
     const label = String(rawHeader || '').trim();
     if (!label) return;
     const low = label.toLowerCase();
-    if (low === 'date' || low === 'sl' || low === 'sl#' || low === 's/n' || low === 'camp' || low === 'site') {
+    if (
+      low === 'date' ||
+      low === 'sl' ||
+      low === 'sl#' ||
+      low === 's/n' ||
+      low === 'camp' ||
+      low === 'site'
+    ) {
       return;
     }
 
@@ -344,7 +351,6 @@ function extractScoreboardMetrics(headers: string[], rows: string[][]): {
     }
   });
 
-  // Deduplicate if single-manifest column has exact same value as Total column
   let displayMetrics = metrics;
   if (metrics.length === 2 && metrics[1].isTotal && metrics[0].value === metrics[1].value) {
     displayMetrics = [metrics[1]];
@@ -487,7 +493,7 @@ export default function DpLiveDashboardPage() {
   // Notification banner
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Master-Password Protected Delete Modal
+  // Common Master Password Protected Delete Modal
   const [deletePasswordSession, setDeletePasswordSession] = useState<string>('');
   const [deleteUnlocked, setDeleteUnlocked] = useState<boolean>(false);
   const [deleteModal, setDeleteModal] = useState<DeleteModalState | null>(null);
@@ -506,7 +512,6 @@ export default function DpLiveDashboardPage() {
     resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  // Client-mount date init (Next.js 16 Cache Components safe)
   useEffect(() => {
     const today = getTodayDhaka();
     setTodayDhaka(today);
@@ -523,6 +528,10 @@ export default function DpLiveDashboardPage() {
           ? `/api/gdt/live?jobIds=${encodeURIComponent(targetJobs.join(','))}`
           : '/api/gdt/live';
       const res = await fetch(url, { cache: 'no-store' });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load dashboard');
 
@@ -594,6 +603,10 @@ export default function DpLiveDashboardPage() {
       cache: 'no-store',
       body: JSON.stringify({ action, payload, masterPassword }),
     });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
@@ -633,7 +646,6 @@ export default function DpLiveDashboardPage() {
       ? `Month: ${selectedMonth ? getMonthBounds(selectedMonth).label : '...'}`
       : `Date: ${beginDate || '...'}`;
 
-  // Reports scoped to selected portal (or ALL portals ordered LPG -> NFI)
   const allScopedReports = reports
     .filter((r) => isAllPortals || r.site_id === selectedSiteId)
     .sort((a, b) => {
@@ -678,7 +690,6 @@ export default function DpLiveDashboardPage() {
     return { active, inactive, unscanned: unscannedNames.size, total: portalMasters.length };
   })();
 
-  // Filter & separate Regular Manifest Reports vs Direct Summary Reports
   const { regularReportEntries, summaryReportEntries } = (() => {
     const q = searchText.trim().toLowerCase();
     const regular: {
@@ -915,7 +926,6 @@ export default function DpLiveDashboardPage() {
     return true;
   };
 
-  // Multi-portal sequential fetch (LPG first, then NFI)
   const handleFetchSelected = async () => {
     if (!ensureWorkerReady()) return;
     if (totalSelectedCount === 0) {
@@ -992,7 +1002,6 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  // 1-Click Refresh on a Single Live Scorecard (Replaces same date/manifest slot in-place!)
   const handleRefreshSingleCard = async (resItem: LiveResultItem) => {
     if (!ensureWorkerReady()) return;
     if (!resItem.site_id) {
@@ -1044,7 +1053,6 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  // Dynamic Status Source Settings Modal Handlers
   const openStatusSettingsModal = () => {
     const draft: Record<string, string> = {};
     for (const s of sites) {
@@ -1073,7 +1081,6 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  // Global Report Hide / Show & Reorder Handlers
   const handleToggleHideReport = async (rep: ReportItem) => {
     const nextHidden = !rep.is_hidden;
     setReports((prev) => prev.map((r) => (r.id === rep.id ? { ...r, is_hidden: nextHidden } : r)));
@@ -1091,7 +1098,9 @@ export default function DpLiveDashboardPage() {
 
   const handleUnhideAllReports = async () => {
     setReports((prev) =>
-      prev.map((r) => (isAllPortals || r.site_id === selectedSiteId ? { ...r, is_hidden: false } : r))
+      prev.map((r) =>
+        isAllPortals || r.site_id === selectedSiteId ? { ...r, is_hidden: false } : r
+      )
     );
     try {
       const res = await callLiveApi('unhide_all_reports', { site_id: selectedSiteId });
@@ -1288,7 +1297,7 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  // Master Password Protected Delete Modal
+  // Common Master Password Protected Delete Modal
   const openProtectedDelete = (config: DeleteModalState) => {
     setDeleteModal(config);
     setDeleteModalError('');
@@ -1315,7 +1324,7 @@ export default function DpLiveDashboardPage() {
       setDeleteUnlocked(true);
       setDeleteModalStep(2);
     } catch (err: any) {
-      setDeleteModalError(err.message || 'Invalid master password.');
+      setDeleteModalError(err.message || 'Invalid Common Master Password.');
     } finally {
       setDeleteSubmitting(false);
     }
@@ -1378,30 +1387,33 @@ export default function DpLiveDashboardPage() {
 
   const workerBadgeColor =
     workerStatus === 'online'
-      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
       : workerStatus === 'busy'
-      ? 'bg-amber-100 text-amber-800 border-amber-300'
-      : 'bg-rose-100 text-rose-800 border-rose-300';
+      ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+      : 'bg-rose-500/20 text-rose-200 border-rose-400/40';
 
   return (
-    <div className="min-h-screen bg-slate-50 p-3 sm:p-4 md:p-6 text-slate-800">
-      <div className="w-full max-w-7xl mx-auto space-y-4">
-        {/* TOP HEADER BAR */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* SPORTY DARK TOP HEADER BAR */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-base md:text-xl font-black tracking-tight truncate">
               DP Live Scoreboard &amp; Distribution Status
             </h1>
-            <p className="text-xs text-slate-500">
-              Interactive live scoring • Auto LPG → NFI sequence • Replace-on-refresh • Verified beneficiary warnings
+            <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
+              Interactive live scoring • Auto LPG → NFI sequence • Replace-on-refresh • Verified
+              beneficiary warnings
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`text-xs font-semibold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
+              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
             >
               {onlineWorkerCount > 0
-                ? `Workers: ${onlineWorkerCount} Online${workerStatus === 'busy' ? ' (Running)' : ''}`
+                ? `Workers: ${onlineWorkerCount} Online${
+                    workerStatus === 'busy' ? ' (Running)' : ''
+                  }`
                 : workerStatus === 'online'
                 ? 'Worker: Online'
                 : workerStatus === 'busy'
@@ -1412,7 +1424,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={scrollToResults}
-                className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 text-cyan-200 border border-white/20 hover:bg-white/25 cursor-pointer"
               >
                 ↓ Live Scoreboard ({unsavedCount})
               </button>
@@ -1420,7 +1432,7 @@ export default function DpLiveDashboardPage() {
             <button
               type="button"
               onClick={openStatusSettingsModal}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 hover:bg-amber-300 cursor-pointer"
             >
               ⚙ Status Source
             </button>
@@ -1432,35 +1444,37 @@ export default function DpLiveDashboardPage() {
                   setDeletePasswordSession('');
                   showNotice('ok', 'Delete controls locked.');
                 }}
-                className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-300 hover:bg-slate-200"
+                className="text-xs font-semibold px-3 py-1.5 rounded-xl bg-white/10 text-white border border-white/20 hover:bg-white/20 cursor-pointer"
               >
                 Lock Delete
               </button>
             )}
             <Link
               href="/automation/dp-manifests"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500"
             >
               Master Manifests
             </Link>
             <Link
               href="/automation/dp-daily-report"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-sky-600 text-white hover:bg-sky-500"
             >
               Daily Report
             </Link>
             <Link
               href="/automation/gdt-setup"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25"
             >
               DP Setup
             </Link>
           </div>
         </div>
+      </header>
 
+      <div className="w-full max-w-7xl mx-auto p-3 sm:p-4 md:p-6 space-y-4">
         {notice && (
           <div
-            className={`px-4 py-2.5 rounded-xl text-sm font-medium border flex items-center justify-between gap-2 ${
+            className={`px-4 py-3 rounded-2xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
               notice.type === 'ok'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -1470,22 +1484,23 @@ export default function DpLiveDashboardPage() {
             <button
               type="button"
               onClick={() => setNotice(null)}
-              className="text-xs font-bold opacity-70 hover:opacity-100"
+              className="text-xs font-black opacity-70 hover:opacity-100 cursor-pointer"
             >
               ✕
             </button>
           </div>
         )}
 
-        {/* SECTION 1: PORTAL SWITCHER (ALL LPG->NFI) + EXECUTION BAR */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
+        {/* SECTION 1: PORTAL SWITCHER + SPACIOUS SPORTY DATE PICKER EXECUTION BAR */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+          {/* Row 1: Server Switcher + Counts */}
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-extrabold text-slate-400 uppercase mr-1">Server:</span>
               <button
                 type="button"
                 onClick={() => setSelectedSiteId(ALL_PORTALS)}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition ${
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
                   isAllPortals
                     ? 'bg-slate-900 text-white shadow-sm'
                     : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -1501,7 +1516,7 @@ export default function DpLiveDashboardPage() {
                     key={site.id}
                     type="button"
                     onClick={() => setSelectedSiteId(site.id)}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
                       active
                         ? lpg
                           ? 'bg-indigo-600 text-white shadow-sm'
@@ -1524,149 +1539,177 @@ export default function DpLiveDashboardPage() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => setManageReportsOpen(true)}
-                className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200"
+            <button
+              type="button"
+              onClick={() => setManageReportsOpen(true)}
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 cursor-pointer"
+            >
+              ⚙ Manage Reports ({hiddenReportsCount} Hidden)
+            </button>
+          </div>
+
+          {/* Row 2: Active Status Mode + Target PC */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-[11px] font-black text-emerald-800 uppercase">
+                Active Status Mode:
+              </span>
+              <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setValidityMode('date')}
+                  className={`px-3 py-1.5 rounded-lg font-extrabold cursor-pointer ${
+                    validityMode === 'date'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  By Date
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setValidityMode('month')}
+                  className={`px-3 py-1.5 rounded-lg font-extrabold cursor-pointer ${
+                    validityMode === 'month'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  Whole Month
+                </button>
+              </div>
+              {validityMode === 'month' && (
+                <input
+                  type="month"
+                  value={selectedMonth}
+                  onChange={(e) => {
+                    const ym = e.target.value;
+                    setSelectedMonth(ym);
+                    const { start, end } = getMonthBounds(ym);
+                    if (start) setBeginDate(start);
+                    if (end) setEndDate(end);
+                  }}
+                  className="text-xs font-bold px-3 py-2 rounded-xl border-2 border-emerald-300 bg-emerald-50/40"
+                />
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-bold text-slate-600">Target PC:</span>
+              <select
+                value={targetWorkerId}
+                onChange={(e) => setTargetWorkerId(e.target.value)}
+                className="text-xs font-bold px-3 py-2 rounded-xl border border-indigo-300 bg-indigo-50/40 text-slate-900 cursor-pointer"
               >
-                ⚙ Manage Reports ({hiddenReportsCount} Hidden)
-              </button>
+                <option value="AUTO">Auto (Any Free PC)</option>
+                {workers.map((w) => (
+                  <option key={w.worker_id} value={w.worker_id}>
+                    {w.worker_name} ({w.status.toUpperCase()})
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 
-          {/* Row 2: Active Validity Period, Dates & Fetch Button */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-            <div className="lg:col-span-3 space-y-1">
-              <label className="block text-[11px] font-bold text-emerald-800 uppercase">
-                Active Status Mode
-              </label>
-              <div className="flex items-center gap-1.5">
-                <div className="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setValidityMode('date')}
-                    className={`px-2.5 py-1.5 rounded-md font-bold ${
-                      validityMode === 'date'
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : 'text-slate-700 hover:bg-white'
-                    }`}
-                  >
-                    By Date
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setValidityMode('month')}
-                    className={`px-2.5 py-1.5 rounded-md font-bold ${
-                      validityMode === 'month'
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : 'text-slate-700 hover:bg-white'
-                    }`}
-                  >
-                    Whole Month
-                  </button>
-                </div>
-                {validityMode === 'month' && (
-                  <input
-                    type="month"
-                    value={selectedMonth}
-                    onChange={(e) => {
-                      const ym = e.target.value;
-                      setSelectedMonth(ym);
-                      const { start, end } = getMonthBounds(ym);
-                      if (start) setBeginDate(start);
-                      if (end) setEndDate(end);
-                    }}
-                    className="flex-1 min-w-[125px] text-xs font-bold px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50/40"
-                  />
+          {/* Row 3: Dedicated Spacious Row for SportyDatePicker(s) + Fetch Actions */}
+          {needsDateRange ? (
+            <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <SportyDatePicker
+                  label="Begin Date (GMT+6)"
+                  value={beginDate}
+                  onChange={(d) => setBeginDate(d)}
+                  required
+                />
+                <SportyDatePicker
+                  label="End Date (Range • GMT+6)"
+                  value={endDate}
+                  onChange={(d) => setEndDate(d)}
+                  align="right"
+                  required
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleFetchSelected}
+                  disabled={submittingJob || activeJobIds.length > 0 || totalSelectedCount === 0}
+                  className="flex-1 sm:flex-none min-w-[230px] py-2.5 px-5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs sm:text-sm font-black disabled:opacity-45 shadow-md cursor-pointer"
+                >
+                  {activeJobIds.length > 0
+                    ? 'Fetching Live Scores...'
+                    : `⚡ Fetch / Update Live Score (${totalSelectedCount})`}
+                </button>
+                {totalSelectedCount > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowPresetModal(true)}
+                      className="py-2.5 px-3.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold hover:bg-amber-100 cursor-pointer"
+                    >
+                      ★ Save Preset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearSelection}
+                      className="py-2.5 px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold hover:bg-slate-100 cursor-pointer"
+                    >
+                      Clear ({totalSelectedCount})
+                    </button>
+                  </>
                 )}
               </div>
             </div>
-
-            <div className={needsDateRange ? 'lg:col-span-2' : 'lg:col-span-3'}>
-              <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                {needsDateRange ? 'Begin Date' : 'Report Date'}
-              </label>
-              <input
-                type="date"
-                value={beginDate}
-                onChange={(e) => {
-                  setBeginDate(e.target.value);
-                  if (!needsDateRange) setEndDate(e.target.value);
-                }}
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold"
-              />
-            </div>
-
-            {needsDateRange && (
-              <div className="lg:col-span-2">
-                <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                  End Date (Range)
-                </label>
-                <input
-                  type="date"
-                  value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold"
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end pt-1">
+              <div className="lg:col-span-5">
+                <SportyDatePicker
+                  label="Report Date (GMT+6)"
+                  value={beginDate}
+                  onChange={(d) => {
+                    setBeginDate(d);
+                    setEndDate(d);
+                  }}
+                  required
                 />
               </div>
-            )}
 
-            <div
-              className={`${
-                needsDateRange ? 'lg:col-span-5' : 'lg:col-span-6'
-              } flex flex-wrap items-center justify-end gap-2`}
-            >
-              <button
-                type="button"
-                onClick={handleFetchSelected}
-                disabled={submittingJob || activeJobIds.length > 0 || totalSelectedCount === 0}
-                className="flex-1 sm:flex-none min-w-[210px] py-2 px-4 rounded-xl bg-indigo-600 text-white text-xs font-extrabold hover:bg-indigo-700 disabled:opacity-45 shadow-sm"
-              >
-                {activeJobIds.length > 0
-                  ? 'Fetching Live Scores...'
-                  : `⚡ Fetch / Update Live Score (${totalSelectedCount})`}
-              </button>
-              {totalSelectedCount > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setShowPresetModal(true)}
-                    className="py-2 px-3 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold hover:bg-amber-100"
-                  >
-                    ★ Save Preset
-                  </button>
-                  <button
-                    type="button"
-                    onClick={clearSelection}
-                    className="py-2 px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold hover:bg-slate-100"
-                  >
-                    Clear ({totalSelectedCount})
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Row 3: Target PC + Execution Toggles */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-slate-100 text-xs">
-            <div className="flex flex-wrap items-center gap-3.5">
-              <div className="flex items-center gap-1.5">
-                <span className="font-bold text-slate-600">Target PC:</span>
-                <select
-                  value={targetWorkerId}
-                  onChange={(e) => setTargetWorkerId(e.target.value)}
-                  className="text-xs font-bold px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900"
+              <div className="lg:col-span-7 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleFetchSelected}
+                  disabled={submittingJob || activeJobIds.length > 0 || totalSelectedCount === 0}
+                  className="flex-1 sm:flex-none min-w-[230px] py-3 px-5 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs sm:text-sm font-black disabled:opacity-45 shadow-md cursor-pointer"
                 >
-                  <option value="AUTO">Auto (Any Free PC)</option>
-                  {workers.map((w) => (
-                    <option key={w.worker_id} value={w.worker_id}>
-                      {w.worker_name} ({w.status.toUpperCase()})
-                    </option>
-                  ))}
-                </select>
+                  {activeJobIds.length > 0
+                    ? 'Fetching Live Scores...'
+                    : `⚡ Fetch / Update Live Score (${totalSelectedCount})`}
+                </button>
+                {totalSelectedCount > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowPresetModal(true)}
+                      className="py-3 px-3.5 rounded-2xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold hover:bg-amber-100 cursor-pointer"
+                    >
+                      ★ Save Preset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearSelection}
+                      className="py-3 px-3.5 rounded-2xl border border-slate-300 bg-white text-xs font-semibold hover:bg-slate-100 cursor-pointer"
+                    >
+                      Clear ({totalSelectedCount})
+                    </button>
+                  </>
+                )}
               </div>
+            </div>
+          )}
 
+          {/* Row 4: Execution Toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
+            <div className="flex flex-wrap items-center gap-4">
               <label
                 className="flex items-center gap-1.5 cursor-pointer font-bold text-indigo-800"
                 title="Automatically pulls Delivered/Pending/Litigation/Verified summary from each server's configured Details Beneficiary Report"
@@ -1724,10 +1767,9 @@ export default function DpLiveDashboardPage() {
         </div>
 
         {/* ================================================================= */}
-        {/* SECTION 2: LIVE SPORTS SCOREBOARD OUTPUT (MOVED PROMINENTLY)      */}
+        {/* SECTION 2: LIVE SPORTS SCOREBOARD OUTPUT                          */}
         {/* ================================================================= */}
         <div ref={resultsSectionRef} className="space-y-4">
-          {/* Live Worker Console (Shown while running or after completion) */}
           {allConsoleLogs.length > 0 && (
             <div className="bg-slate-900 text-slate-100 rounded-2xl p-4 text-xs font-mono shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
@@ -1739,7 +1781,7 @@ export default function DpLiveDashboardPage() {
                   <button
                     type="button"
                     onClick={() => setActiveJobs([])}
-                    className="text-slate-400 hover:text-white"
+                    className="text-slate-400 hover:text-white cursor-pointer"
                   >
                     Clear Log
                   </button>
@@ -1766,7 +1808,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setResultsTab('live')}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
                   resultsTab === 'live'
                     ? 'bg-white text-slate-900'
                     : 'bg-white/10 text-slate-200 hover:bg-white/20'
@@ -1777,7 +1819,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setResultsTab('saved')}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
                   resultsTab === 'saved'
                     ? 'bg-emerald-500 text-white'
                     : 'bg-white/10 text-slate-200 hover:bg-white/20'
@@ -1790,7 +1832,7 @@ export default function DpLiveDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setVerifiedOnlyFilter((v) => !v)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border transition ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer ${
                     verifiedOnlyFilter
                       ? 'bg-amber-400 text-slate-950 border-amber-300'
                       : 'bg-amber-500/20 text-amber-200 border-amber-400/50 hover:bg-amber-500/30'
@@ -1806,7 +1848,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => fetchDashboardData()}
-                className="text-xs px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold border border-white/15"
+                className="text-xs px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold border border-white/15 cursor-pointer"
               >
                 ↻ Sync View
               </button>
@@ -1829,7 +1871,7 @@ export default function DpLiveDashboardPage() {
                       payload: { site_id: selectedSiteId },
                     })
                   }
-                  className="text-xs px-3 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-semibold"
+                  className="text-xs px-3 py-1.5 rounded-xl bg-rose-600 text-white hover:bg-rose-700 font-semibold cursor-pointer"
                 >
                   Clear All Unsaved
                 </button>
@@ -1846,7 +1888,8 @@ export default function DpLiveDashboardPage() {
                   : 'No permanently saved reports yet'}
               </p>
               <p className="text-xs text-slate-500">
-                Select active manifests below and click &ldquo;Fetch / Update Live Score&rdquo; — live scoreboards and Verified status hints will appear right here.
+                Select active manifests below and click &ldquo;Fetch / Update Live Score&rdquo; —
+                live scoreboards and Verified status hints will appear right here.
               </p>
             </div>
           ) : (
@@ -1859,14 +1902,18 @@ export default function DpLiveDashboardPage() {
                 const isBeneficiaryOnly = resItem.report_name.toLowerCase().includes('beneficiary');
                 const benStatus = getResolvedBeneficiaryStatus(resItem);
                 const hasVerifiedWarning = Boolean(benStatus && benStatus.verified > 0);
-                const scoreboard = extractScoreboardMetrics(resItem.headers || [], resItem.rows || []);
+                const scoreboard = extractScoreboardMetrics(
+                  resItem.headers || [],
+                  resItem.rows || []
+                );
                 const hasTableRows =
                   !isBeneficiaryOnly &&
                   Array.isArray(resItem.headers) &&
                   resItem.headers.length > 0 &&
                   Array.isArray(resItem.rows) &&
                   resItem.rows.length > 0;
-                const isWideCard = scoreboard.metrics.length > 3 || Boolean(expandedTableById[resItem.id]);
+                const isWideCard =
+                  scoreboard.metrics.length > 3 || Boolean(expandedTableById[resItem.id]);
                 const isTableOpen = Boolean(expandedTableById[resItem.id]);
                 const rowSearch = (resultSearchById[resItem.id] || '').trim().toLowerCase();
                 const filteredRows = rowSearch
@@ -1898,7 +1945,6 @@ export default function DpLiveDashboardPage() {
                         : 'border-emerald-200'
                     }`}
                   >
-                    {/* HIGHLIGHTED DP TOP BANNER (Sports Match Header Style) */}
                     <div
                       className={`px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2 ${
                         isLpg
@@ -1936,14 +1982,14 @@ export default function DpLiveDashboardPage() {
                           disabled={activeJobIds.length > 0}
                           onClick={() => handleRefreshSingleCard(resItem)}
                           title="Re-fetch and replace this scorecard with latest portal data"
-                          className="text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white border border-white/20 disabled:opacity-40"
+                          className="text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white border border-white/20 disabled:opacity-40 cursor-pointer"
                         >
                           {refreshingCardId === resItem.id ? 'Updating...' : '↻ Refresh'}
                         </button>
                         <button
                           type="button"
                           onClick={() => handleToggleSaveResult(resItem)}
-                          className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                          className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer ${
                             resItem.is_saved
                               ? 'bg-emerald-400 text-slate-950 border-emerald-300'
                               : 'bg-white/10 text-white border-white/20 hover:bg-white/20'
@@ -1966,14 +2012,13 @@ export default function DpLiveDashboardPage() {
                               payload: { result_id: resItem.id },
                             })
                           }
-                          className="text-[11px] font-bold px-2 py-1 rounded-lg bg-rose-500/80 hover:bg-rose-600 text-white"
+                          className="text-[11px] font-bold px-2 py-1 rounded-lg bg-rose-500/80 hover:bg-rose-600 text-white cursor-pointer"
                         >
                           ✕
                         </button>
                       </div>
                     </div>
 
-                    {/* MANIFEST INFO & SPORTY SCOREBOARD BODY */}
                     <div className="p-4 space-y-3.5">
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0 flex-1 space-y-1">
@@ -2001,7 +2046,6 @@ export default function DpLiveDashboardPage() {
                           </p>
                         </div>
 
-                        {/* BIG HERO SCORE BADGE (For Daily / Summary Reports) */}
                         {!isBeneficiaryOnly && scoreboard.primaryScore !== null && (
                           <div className="shrink-0 bg-slate-900 text-white rounded-xl px-4 py-2 text-right shadow-sm border border-slate-700">
                             <span className="block text-[9px] font-extrabold uppercase tracking-wider text-emerald-400">
@@ -2014,7 +2058,6 @@ export default function DpLiveDashboardPage() {
                         )}
                       </div>
 
-                      {/* MULTI-COLUMN INTERACTIVE SCORE TILES (e.g., Pressure Cooker 4.5L / 5L / 6L) */}
                       {!isBeneficiaryOnly && scoreboard.metrics.length > 1 && (
                         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2">
                           {scoreboard.metrics.map((metric, mi) => (
@@ -2042,7 +2085,6 @@ export default function DpLiveDashboardPage() {
                         </div>
                       )}
 
-                      {/* VERIFIED BENEFICIARY CRITICAL WARNING BANNER */}
                       {hasVerifiedWarning && benStatus && (
                         <div className="p-3 rounded-xl bg-amber-50 border-2 border-amber-400 text-amber-950 flex flex-wrap items-center justify-between gap-2 animate-pulse">
                           <div className="flex items-center gap-2 text-xs">
@@ -2053,7 +2095,8 @@ export default function DpLiveDashboardPage() {
                                 Beneficiar{benStatus.verified > 1 ? 'ies' : 'y'} Remaining!
                               </p>
                               <p className="text-[11px] text-amber-900">
-                                Verified beneficiaries are not yet delivered. Deliver them before finalizing today&apos;s report.
+                                Verified beneficiaries are not yet delivered. Deliver them before
+                                finalizing today&apos;s report.
                               </p>
                             </div>
                           </div>
@@ -2063,7 +2106,6 @@ export default function DpLiveDashboardPage() {
                         </div>
                       )}
 
-                      {/* BENEFICIARY STATUS SCOREBOARD / HINT STRIP */}
                       {benStatus && (
                         <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -2077,7 +2119,6 @@ export default function DpLiveDashboardPage() {
                             )}
                           </div>
 
-                          {/* Sporty Progress Bar */}
                           <div className="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden flex">
                             <div
                               className="bg-emerald-500 h-full transition-all"
@@ -2110,7 +2151,6 @@ export default function DpLiveDashboardPage() {
                             )}
                           </div>
 
-                          {/* 5 Status Counters */}
                           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
                             <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200">
                               <span className="block text-[9px] font-extrabold uppercase text-emerald-700">
@@ -2170,7 +2210,6 @@ export default function DpLiveDashboardPage() {
                         </div>
                       )}
 
-                      {/* Downloaded File Paths (PDF / Full Excel in PC Directory) */}
                       {(resItem.pdf_saved_path || resItem.excel_saved_path) && (
                         <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[10px] font-mono text-slate-600 space-y-0.5">
                           {resItem.pdf_saved_path && (
@@ -2186,7 +2225,6 @@ export default function DpLiveDashboardPage() {
                         </div>
                       )}
 
-                      {/* Expandable Raw Table Toggle (For Daily / Multi-Column Reports) */}
                       {hasTableRows && (
                         <div className="pt-1">
                           <button
@@ -2197,7 +2235,7 @@ export default function DpLiveDashboardPage() {
                                 [resItem.id]: !prev[resItem.id],
                               }))
                             }
-                            className="text-[11px] font-bold text-indigo-700 hover:underline flex items-center gap-1"
+                            className="text-[11px] font-bold text-indigo-700 hover:underline flex items-center gap-1 cursor-pointer"
                           >
                             {isTableOpen
                               ? '▲ Hide Detailed Report Table'
@@ -2284,13 +2322,12 @@ export default function DpLiveDashboardPage() {
           </div>
         ) : (
           <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-            {/* Selector Header */}
             <div className="px-4 py-3 bg-slate-100/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 <button
                   type="button"
                   onClick={() => setSelectorMode('all')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold ${
+                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
                     selectorMode === 'all'
                       ? 'bg-slate-900 text-white'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -2301,7 +2338,7 @@ export default function DpLiveDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setSelectorMode('favorites')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold ${
+                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
                     selectorMode === 'favorites'
                       ? 'bg-amber-500 text-white'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -2312,7 +2349,7 @@ export default function DpLiveDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setSelectorMode('recent')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold ${
+                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
                     selectorMode === 'recent'
                       ? 'bg-indigo-600 text-white'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -2323,7 +2360,7 @@ export default function DpLiveDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setSelectorMode('presets')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold ${
+                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
                     selectorMode === 'presets'
                       ? 'bg-emerald-600 text-white'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -2339,7 +2376,7 @@ export default function DpLiveDashboardPage() {
                     type="button"
                     onClick={handleToggleSelectAllActive}
                     disabled={visibleActiveManifestList.length === 0}
-                    className={`text-xs font-bold px-3 py-1.5 rounded-lg border transition disabled:opacity-40 ${
+                    className={`text-xs font-bold px-3 py-1.5 rounded-lg border transition disabled:opacity-40 cursor-pointer ${
                       allVisibleActiveSelected
                         ? 'bg-emerald-700 text-white border-emerald-700'
                         : 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
@@ -2354,7 +2391,7 @@ export default function DpLiveDashboardPage() {
                     <button
                       type="button"
                       onClick={() => setBrowseLayout('by_report')}
-                      className={`px-3 py-1 rounded-md font-bold ${
+                      className={`px-3 py-1 rounded-md font-bold cursor-pointer ${
                         browseLayout === 'by_report'
                           ? 'bg-slate-900 text-white'
                           : 'text-slate-700 hover:bg-slate-100'
@@ -2365,7 +2402,7 @@ export default function DpLiveDashboardPage() {
                     <button
                       type="button"
                       onClick={() => setBrowseLayout('by_dp')}
-                      className={`px-3 py-1 rounded-md font-bold ${
+                      className={`px-3 py-1 rounded-md font-bold cursor-pointer ${
                         browseLayout === 'by_dp'
                           ? 'bg-indigo-600 text-white'
                           : 'text-slate-700 hover:bg-slate-100'
@@ -2382,7 +2419,8 @@ export default function DpLiveDashboardPage() {
               <div className="divide-y divide-slate-100">
                 {portalPresets.length === 0 ? (
                   <div className="p-8 text-center text-xs text-slate-500">
-                    No saved presets yet. Select reports or manifests and click &ldquo;★ Save Preset&rdquo;.
+                    No saved presets yet. Select reports or manifests and click &ldquo;★ Save
+                    Preset&rdquo;.
                   </div>
                 ) : (
                   portalPresets.map((preset) => (
@@ -2410,7 +2448,7 @@ export default function DpLiveDashboardPage() {
                         <button
                           type="button"
                           onClick={() => handleApplyPreset(preset)}
-                          className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                          className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
                         >
                           Load Preset
                         </button>
@@ -2429,7 +2467,7 @@ export default function DpLiveDashboardPage() {
                               payload: { preset_id: preset.id },
                             })
                           }
-                          className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100"
+                          className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 cursor-pointer"
                         >
                           Delete
                         </button>
@@ -2440,20 +2478,19 @@ export default function DpLiveDashboardPage() {
               </div>
             ) : (
               <>
-                {/* Compact Filter Toolbar */}
                 <div className="p-3.5 bg-slate-50/70 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center text-xs">
                   <input
                     type="text"
                     value={searchText}
                     onChange={(e) => setSearchText(e.target.value)}
                     placeholder="Search report, manifest, DP, or type..."
-                    className="lg:col-span-3 px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                    className="lg:col-span-3 px-3 py-2 border border-slate-300 rounded-xl bg-white"
                   />
 
                   <select
                     value={dpFilter}
                     onChange={(e) => setDpFilter(e.target.value)}
-                    className="lg:col-span-3 px-3 py-2 border border-indigo-300 rounded-lg bg-white font-semibold text-slate-800"
+                    className="lg:col-span-3 px-3 py-2 border border-indigo-300 rounded-xl bg-white font-semibold text-slate-800 cursor-pointer"
                   >
                     <option value="ALL">All Distribution Points (DP)</option>
                     {dps.map((dp) => (
@@ -2467,7 +2504,7 @@ export default function DpLiveDashboardPage() {
                   <select
                     value={campFilter}
                     onChange={(e) => setCampFilter(e.target.value)}
-                    className="lg:col-span-2 px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold text-slate-800"
+                    className="lg:col-span-2 px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold text-slate-800 cursor-pointer"
                   >
                     <option value="ALL">All Camps</option>
                     {camps.map((c) => (
@@ -2480,7 +2517,7 @@ export default function DpLiveDashboardPage() {
 
                   <div className="lg:col-span-4 flex flex-wrap items-center justify-end gap-2">
                     <label
-                      className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-lg border cursor-pointer select-none ${
+                      className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-xl border cursor-pointer select-none ${
                         showInactive
                           ? 'bg-slate-900 text-white border-slate-900'
                           : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
@@ -2498,7 +2535,7 @@ export default function DpLiveDashboardPage() {
                       <button
                         type="button"
                         onClick={() => setSummaryOnlyFilter((p) => !p)}
-                        className={`text-xs font-bold px-3 py-2 rounded-lg border transition ${
+                        className={`text-xs font-bold px-3 py-2 rounded-xl border transition cursor-pointer ${
                           summaryOnlyFilter
                             ? 'bg-purple-600 text-white border-purple-600'
                             : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
@@ -2520,7 +2557,7 @@ export default function DpLiveDashboardPage() {
                           setSearchText('');
                           setSummaryOnlyFilter(false);
                         }}
-                        className="text-xs font-semibold px-2.5 py-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-200"
+                        className="text-xs font-semibold px-2.5 py-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-200 cursor-pointer"
                       >
                         Reset
                       </button>
@@ -2528,7 +2565,6 @@ export default function DpLiveDashboardPage() {
                   </div>
                 </div>
 
-                {/* VIEW MODE A: BY REPORT */}
                 {browseLayout === 'by_report' ? (
                   <div className="divide-y divide-slate-100">
                     {regularReportEntries.length === 0 && summaryReportEntries.length === 0 ? (
@@ -2565,7 +2601,7 @@ export default function DpLiveDashboardPage() {
                                     <button
                                       type="button"
                                       onClick={() => handleToggleFavoriteReport(report)}
-                                      className={`text-sm leading-none mt-0.5 shrink-0 ${
+                                      className={`text-sm leading-none mt-0.5 shrink-0 cursor-pointer ${
                                         report.is_favorite
                                           ? 'text-amber-500'
                                           : 'text-slate-300 hover:text-amber-400'
@@ -2581,7 +2617,7 @@ export default function DpLiveDashboardPage() {
                                           [report.id]: !prev[report.id],
                                         }))
                                       }
-                                      className="text-left min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1"
+                                      className="text-left min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1 cursor-pointer"
                                     >
                                       <span className="text-[11px] text-slate-400 shrink-0">
                                         {isOpen ? '▼' : '▶'}
@@ -2623,7 +2659,7 @@ export default function DpLiveDashboardPage() {
                                     <button
                                       type="button"
                                       onClick={() => handleToggleHideReport(report)}
-                                      className="text-[10px] font-semibold px-2 py-1 rounded bg-slate-100 text-slate-600 hover:bg-slate-200"
+                                      className="text-[10px] font-semibold px-2 py-1 rounded bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
                                     >
                                       Hide
                                     </button>
@@ -2643,7 +2679,7 @@ export default function DpLiveDashboardPage() {
                                           payload: { report_id: report.id },
                                         })
                                       }
-                                      className="text-[10px] px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold"
+                                      className="text-[10px] px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
                                     >
                                       Del
                                     </button>
@@ -2657,7 +2693,7 @@ export default function DpLiveDashboardPage() {
                                         <button
                                           type="button"
                                           onClick={() => selectAllInReport(repMans)}
-                                          className="font-bold text-indigo-600 hover:underline"
+                                          className="font-bold text-indigo-600 hover:underline cursor-pointer"
                                         >
                                           {repMans.every((m) => selectedManifestIds[m.id])
                                             ? 'Unselect all shown manifests'
@@ -2772,7 +2808,7 @@ export default function DpLiveDashboardPage() {
                                               <button
                                                 type="button"
                                                 onClick={() => handleToggleFavoriteManifest(m)}
-                                                className={`text-sm leading-none px-0.5 ${
+                                                className={`text-sm leading-none px-0.5 cursor-pointer ${
                                                   m.is_favorite
                                                     ? 'text-amber-500'
                                                     : 'text-slate-300 hover:text-amber-400'
@@ -2795,7 +2831,7 @@ export default function DpLiveDashboardPage() {
                                                     payload: { manifest_id: m.id },
                                                   })
                                                 }
-                                                className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold"
+                                                className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
                                               >
                                                 ✕
                                               </button>
@@ -2856,7 +2892,7 @@ export default function DpLiveDashboardPage() {
                                     <button
                                       type="button"
                                       onClick={() => handleToggleFavoriteReport(report)}
-                                      className={`text-sm leading-none ${
+                                      className={`text-sm leading-none cursor-pointer ${
                                         report.is_favorite
                                           ? 'text-amber-500'
                                           : 'text-slate-300 hover:text-amber-400'
@@ -2874,7 +2910,6 @@ export default function DpLiveDashboardPage() {
                     )}
                   </div>
                 ) : (
-                  /* VIEW MODE B: BY DISTRIBUTION POINT (DP HIGHLIGHTED HEADERS) */
                   <div className="divide-y divide-slate-200">
                     {dpGroupedSections.length === 0 ? (
                       <div className="p-10 text-center text-xs text-slate-500">
@@ -2897,7 +2932,7 @@ export default function DpLiveDashboardPage() {
                                   [sec.dpKey]: !prev[sec.dpKey],
                                 }))
                               }
-                              className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-left ${
+                              className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-left cursor-pointer ${
                                 sec.isUnassigned
                                   ? 'bg-rose-50 text-rose-900'
                                   : 'bg-slate-900 text-white hover:bg-slate-800'
@@ -2994,9 +3029,7 @@ export default function DpLiveDashboardPage() {
         )}
       </div>
 
-      {/* ================================================================= */}
-      {/* DYNAMIC STATUS SOURCE SETTINGS MODAL (LPG vs NFI Beneficiary Src) */}
-      {/* ================================================================= */}
+      {/* DYNAMIC STATUS SOURCE SETTINGS MODAL */}
       {statusSettingsOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
@@ -3008,18 +3041,17 @@ export default function DpLiveDashboardPage() {
           >
             <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
               <div>
-                <h3 className="text-base font-bold">
-                  Dynamic Beneficiary Status Source Settings
-                </h3>
+                <h3 className="text-base font-bold">Dynamic Beneficiary Status Source Settings</h3>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Choose which Details Beneficiary Report provides the short status summary (Delivered, Pending, Litigation, Verified) on each portal server.
+                  Choose which Details Beneficiary Report provides the short status summary
+                  (Delivered, Pending, Litigation, Verified) on each portal server.
                 </p>
               </div>
               <button
                 type="button"
                 disabled={savingStatusSources}
                 onClick={() => setStatusSettingsOpen(false)}
-                className="text-slate-300 hover:text-white font-bold px-2 py-1"
+                className="text-slate-300 hover:text-white font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -3043,10 +3075,11 @@ export default function DpLiveDashboardPage() {
                           [site.id]: e.target.value,
                         }))
                       }
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold cursor-pointer"
                     >
                       <option value="">
-                        Auto-Detect (Recommended: Details Beneficiary Report 2025 / Details Beneficiary Reports)
+                        Auto-Detect (Recommended: Details Beneficiary Report 2025 / Details
+                        Beneficiary Reports)
                       </option>
                       {siteReports.map((rep) => (
                         <option key={rep.id} value={rep.report_name}>
@@ -3063,14 +3096,14 @@ export default function DpLiveDashboardPage() {
                   type="button"
                   disabled={savingStatusSources}
                   onClick={() => setStatusSettingsOpen(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-300 font-semibold"
+                  className="px-4 py-2 rounded-xl border border-slate-300 font-semibold cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={savingStatusSources}
-                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold disabled:opacity-50"
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold disabled:opacity-50 cursor-pointer"
                 >
                   {savingStatusSources ? 'Saving...' : 'Save Status Sources'}
                 </button>
@@ -3103,7 +3136,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setManageReportsOpen(false)}
-                className="text-slate-300 hover:text-white font-bold px-2 py-1"
+                className="text-slate-300 hover:text-white font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -3119,7 +3152,7 @@ export default function DpLiveDashboardPage() {
                 <button
                   type="button"
                   onClick={handleUnhideAllReports}
-                  className="text-xs font-bold text-indigo-600 hover:underline"
+                  className="text-xs font-bold text-indigo-600 hover:underline cursor-pointer"
                 >
                   Restore All Hidden Reports
                 </button>
@@ -3155,7 +3188,7 @@ export default function DpLiveDashboardPage() {
                       type="button"
                       onClick={() => handleMoveReportStep(rep.id, -1)}
                       disabled={idx === 0}
-                      className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-30 font-bold"
+                      className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-30 font-bold cursor-pointer"
                     >
                       ↑
                     </button>
@@ -3163,14 +3196,14 @@ export default function DpLiveDashboardPage() {
                       type="button"
                       onClick={() => handleMoveReportStep(rep.id, 1)}
                       disabled={idx === allScopedReports.length - 1}
-                      className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-30 font-bold"
+                      className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-30 font-bold cursor-pointer"
                     >
                       ↓
                     </button>
                     <button
                       type="button"
                       onClick={() => handleToggleHideReport(rep)}
-                      className={`px-3 py-1 rounded-lg font-bold border ${
+                      className={`px-3 py-1 rounded-lg font-bold border cursor-pointer ${
                         rep.is_hidden
                           ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
                           : 'bg-slate-100 text-slate-700 border-slate-300'
@@ -3187,7 +3220,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setManageReportsOpen(false)}
-                className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-bold"
+                className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
               >
                 Done
               </button>
@@ -3211,21 +3244,22 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setShowPresetModal(false)}
-                className="text-slate-500 hover:text-slate-900 text-sm font-bold"
+                className="text-slate-500 hover:text-slate-900 text-sm font-bold cursor-pointer"
               >
                 ✕
               </button>
             </div>
             <form onSubmit={handleSavePreset} className="p-5 space-y-4">
               <p className="text-xs text-slate-500">
-                Save your currently selected <strong>{totalSelectedCount}</strong> item(s) for 1-click loading later.
+                Save your currently selected <strong>{totalSelectedCount}</strong> item(s) for
+                1-click loading later.
               </p>
               <input
                 type="text"
                 value={presetNameInput}
                 onChange={(e) => setPresetNameInput(e.target.value)}
                 placeholder="e.g., Daily All Camps LPG & NFI"
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                 required
                 autoFocus
               />
@@ -3233,13 +3267,13 @@ export default function DpLiveDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setShowPresetModal(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-semibold"
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
+                  className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 cursor-pointer"
                 >
                   Save Preset
                 </button>
@@ -3249,7 +3283,7 @@ export default function DpLiveDashboardPage() {
         </div>
       )}
 
-      {/* MASTER PASSWORD PROTECTED DELETE MODAL */}
+      {/* COMMON MASTER PASSWORD PROTECTED DELETE MODAL */}
       {deleteModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
@@ -3263,7 +3297,7 @@ export default function DpLiveDashboardPage() {
               <div>
                 <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-rose-600 text-white">
                   {deleteModalStep === 1
-                    ? 'Step 1: Master Password Required'
+                    ? 'Step 1: Common Master Password Required'
                     : 'Step 2: Final Confirmation'}
                 </span>
                 <h3 className="text-base font-bold text-rose-950 mt-1">{deleteModal.title}</h3>
@@ -3273,7 +3307,7 @@ export default function DpLiveDashboardPage() {
                 type="button"
                 onClick={closeDeleteModal}
                 disabled={deleteSubmitting}
-                className="text-rose-700 font-bold text-sm px-2 py-1"
+                className="text-rose-700 font-bold text-sm px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -3285,10 +3319,10 @@ export default function DpLiveDashboardPage() {
                   type="password"
                   value={deleteModalPass}
                   onChange={(e) => setDeleteModalPass(e.target.value)}
-                  placeholder="Enter master password..."
+                  placeholder="Enter Common Master Password..."
                   autoFocus
                   required
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
                 />
                 {deleteModalError && (
                   <p className="text-xs text-rose-600 font-semibold">{deleteModalError}</p>
@@ -3297,14 +3331,14 @@ export default function DpLiveDashboardPage() {
                   <button
                     type="button"
                     onClick={closeDeleteModal}
-                    className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-semibold"
+                    className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={deleteSubmitting}
-                    className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold disabled:opacity-50"
+                    className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
                   >
                     {deleteSubmitting ? 'Verifying...' : 'Verify & Continue ->'}
                   </button>
@@ -3337,7 +3371,7 @@ export default function DpLiveDashboardPage() {
                         onChange={(e) => setDeleteModalTyped(e.target.value)}
                         placeholder="Type DELETE..."
                         autoFocus
-                        className="w-full px-3 py-1.5 text-sm border border-rose-300 rounded-lg bg-white"
+                        className="w-full px-3 py-1.5 text-sm border border-rose-300 rounded-xl bg-white"
                       />
                     </div>
                   )}
@@ -3352,7 +3386,7 @@ export default function DpLiveDashboardPage() {
                     type="button"
                     onClick={closeDeleteModal}
                     disabled={deleteSubmitting}
-                    className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+                    className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -3364,7 +3398,7 @@ export default function DpLiveDashboardPage() {
                       (deleteModal.requireTypedDelete &&
                         deleteModalTyped.trim().toUpperCase() !== 'DELETE')
                     }
-                    className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 disabled:opacity-40"
+                    className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 disabled:opacity-40 cursor-pointer"
                   >
                     {deleteSubmitting ? 'Deleting...' : deleteModal.confirmLabel}
                   </button>

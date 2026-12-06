@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import * as XLSX from 'xlsx';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 
 interface CuboidSettings {
   id: string;
@@ -73,7 +74,14 @@ interface CuboidJob {
   trigger_source: string;
   target_runner: string;
   claimed_by: string | null;
-  status: 'pending' | 'running' | 'awaiting_review' | 'done' | 'error' | 'cancelled' | 'discarded';
+  status:
+    | 'pending'
+    | 'running'
+    | 'awaiting_review'
+    | 'done'
+    | 'error'
+    | 'cancelled'
+    | 'discarded';
   target_date: string | null;
   wh_code: string | null;
   show_browser: boolean;
@@ -145,7 +153,6 @@ function normalizeExcelDate(raw: any): string {
     const p1 = Number(dmy[1]);
     const p2 = Number(dmy[2]);
     const year = dmy[3];
-    // Assume DD/MM/YYYY unless second part > 12
     const day = p2 > 12 ? p2 : p1;
     const month = p2 > 12 ? p1 : p2;
     return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
@@ -154,7 +161,10 @@ function normalizeExcelDate(raw: any): string {
 }
 
 function groupWarehouseSummary(rows: any[]) {
-  const byWh = new Map<string, { code: string; name: string; itemCount: number; totalQty: number }>();
+  const byWh = new Map<
+    string,
+    { code: string; name: string; itemCount: number; totalQty: number }
+  >();
   for (const r of rows || []) {
     const code = String(r.warehouse_code || r.donor_warehouse_code || 'UNKNOWN').trim();
     const name = String(r.warehouse_name || code).trim();
@@ -236,18 +246,17 @@ export default function CuboidAutomationPage() {
   const [testingWa, setTestingWa] = useState<boolean>(false);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
 
-  // Credentials Vault State
+  // Portal Access Vault State (Aligned to Common Master Password)
   const [hasCreds, setHasCreds] = useState<boolean>(false);
   const [maskedUser, setMaskedUser] = useState<string>('Not set');
   const [credUnlocked, setCredUnlocked] = useState<boolean>(false);
-  const [mgmtPassSession, setMgmtPassSession] = useState<string>('');
+  const [masterPassSession, setMasterPassSession] = useState<string>('');
   const [unlockModalOpen, setUnlockModalOpen] = useState<boolean>(false);
   const [unlockPassInput, setUnlockPassInput] = useState<string>('');
   const [unlockError, setUnlockError] = useState<string>('');
   const [donorUrl, setDonorUrl] = useState<string>('');
   const [donorUser, setDonorUser] = useState<string>('');
   const [donorPass, setDonorPass] = useState<string>('');
-  const [newMgmtPass, setNewMgmtPass] = useState<string>('');
 
   // Warehouse Mappings State
   const [warehouses, setWarehouses] = useState<WarehouseOption[]>([]);
@@ -255,7 +264,7 @@ export default function CuboidAutomationPage() {
   const [removedMappingIds, setRemovedMappingIds] = useState<string[]>([]);
   const [savingMappings, setSavingMappings] = useState<boolean>(false);
 
-  // 2-Step Protected Delete Stock Data Modal
+  // 2-Step Protected Delete Stock Data Modal (Common Master Password)
   const [deleteModalOpen, setDeleteModalOpen] = useState<boolean>(false);
   const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
   const [deleteDate, setDeleteDate] = useState<string>('');
@@ -288,20 +297,23 @@ export default function CuboidAutomationPage() {
     setPopupModal({ title, text, type });
   };
 
-  const lockCredentials = () => {
+  const lockPortalAccess = () => {
     setCredUnlocked(false);
-    setMgmtPassSession('');
+    setMasterPassSession('');
     setDonorPass('');
-    setNewMgmtPass('');
   };
 
-  const callApi = async (action: string, payload?: any, managementPassword?: string) => {
+  const callApi = async (action: string, payload?: any, masterPassword?: string) => {
     const res = await fetch('/api/cuboid', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
-      body: JSON.stringify({ action, payload, managementPassword }),
+      body: JSON.stringify({ action, payload, masterPassword }),
     });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
@@ -322,6 +334,10 @@ export default function CuboidAutomationPage() {
         ? `/api/cuboid?jobId=${encodeURIComponent(targetJobId)}`
         : '/api/cuboid';
       const res = await fetch(url, { cache: 'no-store' });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load CUBOID monitor');
 
@@ -471,7 +487,6 @@ export default function CuboidAutomationPage() {
     }
   }, [viewedJob?.logs?.length, hasRunningJob]);
 
-  // Trigger Manual Fetch or Test
   const handleTriggerJob = async (
     jobType: 'manual_scrape' | 'test_scrape',
     overrideDate?: string
@@ -510,7 +525,6 @@ export default function CuboidAutomationPage() {
     }
   };
 
-  // Stop Running Job
   const handleStopRunningJob = async () => {
     setStoppingJob(true);
     try {
@@ -526,7 +540,6 @@ export default function CuboidAutomationPage() {
     }
   };
 
-  // Commit Reviewed Manual Data to DB
   const handleConfirmSaveReview = async () => {
     if (!reviewJob) return;
     if (!reviewSaveDate) {
@@ -553,7 +566,6 @@ export default function CuboidAutomationPage() {
     }
   };
 
-  // Discard Reviewed Manual Data
   const handleDiscardReview = async () => {
     if (!reviewJob) return;
     setDiscardingReviewJob(true);
@@ -579,7 +591,7 @@ export default function CuboidAutomationPage() {
     }
   };
 
-  const handleUnlockCredentials = async (e: React.FormEvent) => {
+  const handleUnlockPortalAccess = async (e: React.FormEvent) => {
     e.preventDefault();
     setUnlockError('');
     try {
@@ -587,13 +599,13 @@ export default function CuboidAutomationPage() {
       setDonorUrl(res.credentials?.donor_url || '');
       setDonorUser(res.credentials?.donor_username || '');
       setDonorPass(res.credentials?.donor_password || '');
-      setMgmtPassSession(unlockPassInput);
+      setMasterPassSession(unlockPassInput);
       setCredUnlocked(true);
       setUnlockModalOpen(false);
       setUnlockPassInput('');
-      showNotice('ok', 'Credentials unlocked for editing.');
+      showNotice('ok', 'Portal access unlocked for editing.');
     } catch (err: any) {
-      setUnlockError(err.message || 'Incorrect management password.');
+      setUnlockError(err.message || 'Incorrect Common Master Password.');
     }
   };
 
@@ -622,14 +634,13 @@ export default function CuboidAutomationPage() {
           donor_url: donorUrl,
           donor_username: donorUser,
           donor_password: donorPass,
-          new_management_password: newMgmtPass,
         },
-        credUnlocked ? mgmtPassSession : undefined
+        credUnlocked ? masterPassSession : undefined
       );
       setWaApiKeyInput('');
-      lockCredentials();
+      lockPortalAccess();
       await loadData(false);
-      showPopup('Settings Saved', res.message || 'CUBOID settings updated.', 'success');
+      showPopup('Settings Saved', res.message || 'Automation settings updated.', 'success');
     } catch (err: any) {
       showPopup('Save Error', err.message || 'Failed to save settings.', 'error');
     } finally {
@@ -694,7 +705,7 @@ export default function CuboidAutomationPage() {
     }
   };
 
-  // 2-Step Protected Delete Handlers
+  // 2-Step Protected Delete Handlers (Common Master Password)
   const openDeleteModal = () => {
     setDeleteStep(1);
     setDeletePassInput('');
@@ -720,7 +731,7 @@ export default function CuboidAutomationPage() {
       setDeletePreviewWh(res.warehouse_breakdown || []);
       setDeleteStep(2);
     } catch (err: any) {
-      const msg = err.message || 'Incorrect Management Password!';
+      const msg = err.message || 'Incorrect Common Master Password!';
       setDeleteError(msg);
       showPopup('Verification Failed', msg, 'error');
     } finally {
@@ -855,7 +866,13 @@ export default function CuboidAutomationPage() {
         const stockDate = normalizeExcelDate(rawDate) || manualDate || expectedDate;
         const qtyNum = parseFloat(String(rawQty).replace(/,/g, '').trim());
 
-        if (!stockDate || !/^\d{4}-\d{2}-\d{2}$/.test(stockDate) || !whCode || !prodCode || !Number.isFinite(qtyNum)) {
+        if (
+          !stockDate ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(stockDate) ||
+          !whCode ||
+          !prodCode ||
+          !Number.isFinite(qtyNum)
+        ) {
           skipped++;
           continue;
         }
@@ -878,7 +895,9 @@ export default function CuboidAutomationPage() {
 
       setExcelParsedRows(parsed);
       if (skipped > 0) {
-        setExcelParseError(`Parsed ${parsed.length} valid row(s). (${skipped} incomplete row(s) skipped.)`);
+        setExcelParseError(
+          `Parsed ${parsed.length} valid row(s). (${skipped} incomplete row(s) skipped.)`
+        );
       }
     } catch (err: any) {
       setExcelParseError(err.message || 'Failed to parse Excel/CSV file.');
@@ -922,51 +941,53 @@ export default function CuboidAutomationPage() {
   const excelDatesFound = Array.from(new Set(excelParsedRows.map((r) => r.stock_date))).sort();
 
   return (
-    <div className="min-h-screen bg-slate-50 p-4 md:p-6 text-slate-800">
-      <div className="max-w-7xl mx-auto space-y-4">
-        {/* Top Header */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Sporty Dark Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-base md:text-xl font-black tracking-tight truncate">
               CUBOID Warehouse Automation &amp; Live Monitor
             </h1>
-            <p className="text-xs text-slate-500">
-              Hybrid Google Cloud + Daily Helper PC sync, live logs, Excel backup upload &amp; free WhatsApp alerts
+            <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
+              Hybrid Google Cloud + Daily Helper PC sync, live logs, Excel backup upload &amp; free
+              WhatsApp alerts
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`text-xs font-bold px-3 py-1.5 rounded-full border ${
+              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${
                 cloudIsOnline
-                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                  : 'bg-rose-100 text-rose-800 border-rose-300'
+                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                  : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
               }`}
             >
               Cloud VM: {cloudServer?.status?.toUpperCase() || 'OFFLINE'}
             </span>
             <span
-              className={`text-xs font-bold px-3 py-1.5 rounded-full border ${
+              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${
                 onlinePcs.length > 0
-                  ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
-                  : 'bg-slate-100 text-slate-600 border-slate-300'
+                  ? 'bg-indigo-500/25 text-indigo-100 border-indigo-400/40'
+                  : 'bg-white/10 text-slate-300 border-white/20'
               }`}
             >
               Office PCs: {onlinePcs.length} Online
             </span>
             <Link
               href="/automation/gdt-setup"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25 transition"
             >
               DP Setup &amp; Workers
             </Link>
           </div>
         </div>
+      </header>
 
-        {/* Inline Notice */}
+      <div className="max-w-7xl mx-auto p-3.5 sm:p-5 space-y-4">
         {notice && (
           <div
-            className={`px-4 py-2.5 rounded-xl text-sm font-medium border flex items-center justify-between gap-2 ${
+            className={`px-4 py-3 rounded-2xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
               notice.type === 'ok'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -976,14 +997,14 @@ export default function CuboidAutomationPage() {
             <button
               type="button"
               onClick={() => setNotice(null)}
-              className="text-xs font-bold opacity-70 hover:opacity-100"
+              className="text-xs font-black opacity-70 hover:opacity-100 cursor-pointer"
             >
               ✕
             </button>
           </div>
         )}
 
-        {/* PENDING REVIEW & SAVE BANNER (If extracted manual data is waiting for user approval) */}
+        {/* PENDING REVIEW & SAVE BANNER */}
         {pendingReviewJobs.length > 0 && (
           <div className="bg-emerald-50 border-2 border-emerald-400 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-emerald-950">
@@ -994,12 +1015,13 @@ export default function CuboidAutomationPage() {
                 Extracted {pendingReviewJobs[0].records_count} items for{' '}
                 {pendingReviewJobs[0].target_date}
               </strong>{' '}
-              ({pendingReviewJobs[0].claimed_by || 'Runner'}) — waiting for your review &amp; Save confirmation.
+              ({pendingReviewJobs[0].claimed_by || 'Runner'}) — waiting for your review &amp; Save
+              confirmation.
             </div>
             <button
               type="button"
               onClick={() => openReviewPopupForJob(pendingReviewJobs[0])}
-              className="text-xs font-extrabold px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              className="text-xs font-extrabold px-4 py-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
             >
               Open Review &amp; Save Popup
             </button>
@@ -1022,7 +1044,7 @@ export default function CuboidAutomationPage() {
                 <button
                   type="button"
                   onClick={() => handleAcknowledgeAlerts()}
-                  className="text-xs font-semibold px-3 py-1 rounded-lg bg-white border border-rose-300 text-rose-800 hover:bg-rose-100"
+                  className="text-xs font-semibold px-3 py-1 rounded-lg bg-white border border-rose-300 text-rose-800 hover:bg-rose-100 cursor-pointer"
                 >
                   Dismiss Error Alerts ({criticalAlerts.length})
                 </button>
@@ -1034,7 +1056,8 @@ export default function CuboidAutomationPage() {
                 <div className="text-xs text-rose-900">
                   <p className="font-bold">{missingDateAlert.message}</p>
                   <p className="text-rose-700 mt-0.5">
-                    Fetch live from CUBOID or upload an Excel/CSV sheet to fill {missingDateAlert.date}.
+                    Fetch live from CUBOID or upload an Excel/CSV sheet to fill{' '}
+                    {missingDateAlert.date}.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1046,7 +1069,7 @@ export default function CuboidAutomationPage() {
                       setManualDate(missingDateAlert.date);
                       handleTriggerJob('manual_scrape', missingDateAlert.date);
                     }}
-                    className="text-xs font-extrabold px-3.5 py-2 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50"
+                    className="text-xs font-extrabold px-3.5 py-2 rounded-xl bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
                   >
                     ⚡ Fetch {missingDateAlert.date}
                   </button>
@@ -1056,7 +1079,7 @@ export default function CuboidAutomationPage() {
                       setManualDate(missingDateAlert.date);
                       setExcelModalOpen(true);
                     }}
-                    className="text-xs font-bold px-3.5 py-2 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100"
+                    className="text-xs font-bold px-3.5 py-2 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
                   >
                     📤 Upload Excel
                   </button>
@@ -1088,14 +1111,14 @@ export default function CuboidAutomationPage() {
                       setActiveTab('monitor');
                       setSelectedLogJobId(alertJob.id);
                     }}
-                    className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800"
+                    className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 cursor-pointer"
                   >
                     View Log
                   </button>
                   <button
                     type="button"
                     onClick={() => handleAcknowledgeAlerts(alertJob.id)}
-                    className="text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50"
+                    className="text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 cursor-pointer"
                   >
                     Acknowledge
                   </button>
@@ -1106,17 +1129,17 @@ export default function CuboidAutomationPage() {
         )}
 
         {/* 2-Tab Navigation */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300 pb-2.5">
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => {
-                if (credUnlocked) lockCredentials();
+                if (credUnlocked) lockPortalAccess();
                 setActiveTab('monitor');
               }}
-              className={`px-4 py-2 text-sm font-bold rounded-lg ${
+              className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
                 activeTab === 'monitor'
-                  ? 'bg-slate-900 text-white'
+                  ? 'bg-slate-900 text-white shadow-sm'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
             >
@@ -1125,9 +1148,9 @@ export default function CuboidAutomationPage() {
             <button
               type="button"
               onClick={() => setActiveTab('setup')}
-              className={`px-4 py-2 text-sm font-bold rounded-lg ${
+              className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
                 activeTab === 'setup'
-                  ? 'bg-indigo-600 text-white'
+                  ? 'bg-indigo-600 text-white shadow-sm'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
             >
@@ -1138,14 +1161,14 @@ export default function CuboidAutomationPage() {
           <button
             type="button"
             onClick={() => loadData(false)}
-            className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+            className="text-xs font-bold px-3.5 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
           >
             ↻ Refresh Status
           </button>
         </div>
 
         {loading ? (
-          <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-sm text-slate-500">
+          <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-sm font-bold text-slate-500">
             Loading CUBOID Automation Status...
           </div>
         ) : activeTab === 'monitor' ? (
@@ -1158,7 +1181,7 @@ export default function CuboidAutomationPage() {
               <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-extrabold text-slate-900">
+                    <h3 className="text-sm font-black text-slate-900">
                       Google Cloud VM (24/7 Auto-Schedule)
                     </h3>
                     <p className="text-[11px] text-slate-500">
@@ -1194,7 +1217,7 @@ export default function CuboidAutomationPage() {
                   </div>
                 </div>
                 {cloudServer?.last_error && (
-                  <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5 break-words">
+                  <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-2.5 py-1.5 break-words">
                     Last Error: {cloudServer.last_error}
                   </p>
                 )}
@@ -1203,7 +1226,7 @@ export default function CuboidAutomationPage() {
               <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-extrabold text-slate-900">
+                    <h3 className="text-sm font-black text-slate-900">
                       Daily Helper Office PCs (Backup &amp; Local Runner)
                     </h3>
                     <p className="text-[11px] text-slate-500">
@@ -1248,7 +1271,7 @@ export default function CuboidAutomationPage() {
             {/* Last 7 Days Data Coverage Strip */}
             <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-xs font-extrabold uppercase text-slate-600">
+                <h3 className="text-xs font-black uppercase text-slate-600">
                   Last 7 Days Stock Data Coverage (Click any date to select)
                 </h3>
                 <span className="text-[11px] text-slate-400">
@@ -1271,7 +1294,7 @@ export default function CuboidAutomationPage() {
                         setManualDate(day.date);
                         setDeleteDate(day.date);
                       }}
-                      className={`p-2.5 rounded-xl border text-left transition ${
+                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
                         manualDate === day.date ? 'ring-2 ring-indigo-500 border-indigo-400' : ''
                       } ${
                         hasData
@@ -1308,14 +1331,14 @@ export default function CuboidAutomationPage() {
             </div>
 
             {/* Unified Fetch, Stop, Excel Upload & Delete Controls */}
-            <div className="bg-white border border-indigo-200 rounded-2xl p-4 shadow-sm space-y-4">
+            <div className="bg-white border border-indigo-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-extrabold text-slate-700">Run On:</span>
+                  <span className="font-black text-slate-700">Run On:</span>
                   <select
                     value={selectedRunner}
                     onChange={(e) => setSelectedRunner(e.target.value)}
-                    className="px-3 py-1.5 rounded-lg border-2 border-indigo-300 bg-indigo-50/40 font-bold text-slate-900 text-xs"
+                    className="px-3 py-1.5 rounded-xl border-2 border-indigo-300 bg-indigo-50/40 font-bold text-slate-900 text-xs cursor-pointer"
                   >
                     <option value="AUTO">Auto (Google Cloud → Backup Online PC)</option>
                     <option value="CLOUD">
@@ -1332,7 +1355,7 @@ export default function CuboidAutomationPage() {
                   </select>
 
                   {selectedRunner !== 'CLOUD' && (
-                    <label className="flex items-center gap-1.5 text-slate-600 cursor-pointer ml-2">
+                    <label className="flex items-center gap-1.5 text-slate-600 cursor-pointer ml-2 font-semibold">
                       <input
                         type="checkbox"
                         checked={showBrowser}
@@ -1350,14 +1373,14 @@ export default function CuboidAutomationPage() {
                       setExcelParseError('');
                       setExcelModalOpen(true);
                     }}
-                    className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                    className="text-xs font-bold px-3.5 py-1.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
                   >
                     📤 Upload Missing Data (Excel / CSV)
                   </button>
                   <button
                     type="button"
                     onClick={openDeleteModal}
-                    className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                    className="text-xs font-bold px-3.5 py-1.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer"
                   >
                     🗑 Delete Saved Stock Data...
                   </button>
@@ -1365,29 +1388,31 @@ export default function CuboidAutomationPage() {
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                {/* Manual Fetch All (Review before Save + Stop Option) */}
-                <div className="p-4 rounded-xl bg-slate-900 text-white flex flex-col justify-between gap-3">
+                {/* Manual Fetch All (Dedicated Spacious Row for SportyDatePicker) */}
+                <div className="p-4 rounded-2xl bg-slate-900 text-white flex flex-col justify-between gap-3.5">
                   <div>
-                    <h3 className="text-sm font-extrabold">
+                    <h3 className="text-sm font-black">
                       Fetch All Mapped Warehouses (Review &amp; Save)
                     </h3>
                     <p className="text-[11px] text-slate-300 mt-0.5">
-                      Extracts all {mappings.length} mapped CUBOID warehouse(s) and opens a confirmation popup with warehouse breakdown before saving to database.
+                      Extracts all {mappings.length} mapped CUBOID warehouse(s) and opens a
+                      confirmation popup with warehouse breakdown before saving to database.
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="date"
+
+                  {/* Full-width SportyDatePicker + Full-width Action Button */}
+                  <div className="space-y-2.5 text-slate-900">
+                    <SportyDatePicker
                       value={manualDate}
-                      onChange={(e) => setManualDate(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-slate-800 border border-slate-600 text-xs font-bold text-white"
+                      onChange={setManualDate}
+                      compact
                     />
                     {hasRunningJob ? (
                       <button
                         type="button"
                         disabled={stoppingJob}
                         onClick={handleStopRunningJob}
-                        className="flex-1 min-w-[160px] py-2 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold disabled:opacity-50"
+                        className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black disabled:opacity-50 cursor-pointer"
                       >
                         {stoppingJob ? 'Stopping...' : '⏹ Stop Extraction'}
                       </button>
@@ -1396,7 +1421,7 @@ export default function CuboidAutomationPage() {
                         type="button"
                         disabled={submittingJob || mappings.length === 0 || !hasCreds}
                         onClick={() => handleTriggerJob('manual_scrape')}
-                        className="flex-1 min-w-[160px] py-2 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-extrabold disabled:opacity-45"
+                        className="w-full py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black disabled:opacity-45 cursor-pointer"
                       >
                         {submittingJob ? 'Starting...' : '⚡ Fetch All & Review'}
                       </button>
@@ -1405,20 +1430,21 @@ export default function CuboidAutomationPage() {
                 </div>
 
                 {/* Single Warehouse Test */}
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col justify-between gap-3">
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col justify-between gap-3.5">
                   <div>
-                    <h3 className="text-sm font-extrabold text-slate-900">
+                    <h3 className="text-sm font-black text-slate-900">
                       Test Single Warehouse Connection
                     </h3>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Verifies CUBOID login and table scraping for one warehouse without modifying database stock.
+                      Verifies login and table scraping for one warehouse without modifying
+                      database stock.
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="space-y-2.5">
                     <select
                       value={testWhCode}
                       onChange={(e) => setTestWhCode(e.target.value)}
-                      className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-900"
+                      className="w-full px-3 py-2.5 rounded-xl bg-white border-2 border-slate-300 text-xs font-bold text-slate-900 cursor-pointer"
                     >
                       <option value="">-- Select Mapped WH --</option>
                       {mappings.map((m) => (
@@ -1431,7 +1457,7 @@ export default function CuboidAutomationPage() {
                       type="button"
                       disabled={submittingJob || hasRunningJob || !testWhCode || !hasCreds}
                       onClick={() => handleTriggerJob('test_scrape')}
-                      className="py-2 px-4 rounded-lg bg-slate-900 hover:bg-black text-white text-xs font-extrabold disabled:opacity-45"
+                      className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-black disabled:opacity-45 cursor-pointer"
                     >
                       {hasRunningJob ? 'Running...' : 'Test Connection'}
                     </button>
@@ -1466,7 +1492,7 @@ export default function CuboidAutomationPage() {
                         type="button"
                         disabled={stoppingJob}
                         onClick={handleStopRunningJob}
-                        className="text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white"
+                        className="text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
                       >
                         ⏹ Stop
                       </button>
@@ -1489,7 +1515,8 @@ export default function CuboidAutomationPage() {
                           ? 'text-rose-400'
                           : entry.level === 'ok' || /success|saved|completed|✅/i.test(entry.message)
                           ? 'text-emerald-400'
-                          : entry.level === 'warn' || /warn|retry|stop|discard|⚠️/i.test(entry.message)
+                          : entry.level === 'warn' ||
+                            /warn|retry|stop|discard|⚠️/i.test(entry.message)
                           ? 'text-amber-300'
                           : 'text-slate-200';
                       return (
@@ -1512,7 +1539,9 @@ export default function CuboidAutomationPage() {
                   <span className="text-[10px] text-slate-500">Click to inspect logs</span>
                 </div>
                 {jobs.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-400">No runs recorded yet.</div>
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    No runs recorded yet.
+                  </div>
                 ) : (
                   <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
                     {jobs.map((j) => {
@@ -1549,7 +1578,7 @@ export default function CuboidAutomationPage() {
                               );
                             }
                           }}
-                          className={`w-full text-left p-3 text-xs transition ${
+                          className={`w-full text-left p-3 text-xs transition cursor-pointer ${
                             isSelected ? 'bg-indigo-50/70' : 'hover:bg-slate-50'
                           }`}
                         >
@@ -1601,7 +1630,7 @@ export default function CuboidAutomationPage() {
                   <button
                     type="button"
                     onClick={() => setTestPreviewData(null)}
-                    className="text-xs font-bold text-emerald-800 hover:underline"
+                    className="text-xs font-bold text-emerald-800 hover:underline cursor-pointer"
                   >
                     Close Preview
                   </button>
@@ -1646,7 +1675,7 @@ export default function CuboidAutomationPage() {
               <div className="lg:col-span-6 space-y-4">
                 <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
                   <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                    <h3 className="text-sm font-extrabold text-slate-900">
+                    <h3 className="text-sm font-black text-slate-900">
                       Schedule &amp; Auto-Failover Rules
                     </h3>
                     <label className="flex items-center gap-2 text-xs font-bold cursor-pointer">
@@ -1668,7 +1697,7 @@ export default function CuboidAutomationPage() {
                         type="time"
                         value={fetchTime}
                         onChange={(e) => setFetchTime(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-bold"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl font-bold"
                       />
                     </div>
                     <div>
@@ -1676,7 +1705,7 @@ export default function CuboidAutomationPage() {
                       <select
                         value={timezone}
                         onChange={(e) => setTimezone(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-semibold bg-white"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white cursor-pointer"
                       >
                         <option value="Asia/Dhaka">Asia/Dhaka (GMT+6)</option>
                         <option value="UTC">UTC</option>
@@ -1687,7 +1716,7 @@ export default function CuboidAutomationPage() {
                       <select
                         value={defaultRunner}
                         onChange={(e) => setDefaultRunner(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-semibold bg-white"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white cursor-pointer"
                       >
                         <option value="AUTO">Auto (Cloud VM → Backup PC)</option>
                         <option value="CLOUD">Google Cloud VM Only</option>
@@ -1704,7 +1733,7 @@ export default function CuboidAutomationPage() {
                         max={5}
                         value={retryCount}
                         onChange={(e) => setRetryCount(Number(e.target.value) || 3)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg font-bold"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl font-bold"
                       />
                     </div>
                   </div>
@@ -1725,18 +1754,19 @@ export default function CuboidAutomationPage() {
                         onChange={(e) => setFallbackToPc(e.target.checked)}
                       />
                       <span>
-                        If Google Cloud fails after retries, automatically hand off to an online Daily Helper PC
+                        If Google Cloud fails after retries, automatically hand off to an online
+                        Daily Helper PC
                       </span>
                     </label>
                   </div>
                 </div>
 
-                {/* Locked Credentials */}
+                {/* Locked Portal Access Settings (No "CUBOID Portal Credentials" title & No Master Password Change) */}
                 <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
                   <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
                     <div>
-                      <h3 className="text-sm font-extrabold text-slate-900">
-                        🔒 CUBOID Portal Credentials
+                      <h3 className="text-sm font-black text-slate-900">
+                        🔒 Portal Access Configuration
                       </h3>
                       <p className="text-[11px] text-slate-500">
                         User: {maskedUser} • {hasCreds ? 'Configured' : 'Not set'}
@@ -1750,15 +1780,15 @@ export default function CuboidAutomationPage() {
                           setUnlockPassInput('');
                           setUnlockModalOpen(true);
                         }}
-                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                        className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
                       >
                         Unlock to Edit
                       </button>
                     ) : (
                       <button
                         type="button"
-                        onClick={lockCredentials}
-                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+                        onClick={lockPortalAccess}
+                        className="text-xs font-bold px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200 cursor-pointer"
                       >
                         Lock
                       </button>
@@ -1768,19 +1798,20 @@ export default function CuboidAutomationPage() {
                   {!credUnlocked ? (
                     <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
                       Portal URL, username and password are hidden for security. Click{' '}
-                      <strong>Unlock to Edit</strong> with your management password.
+                      <strong>Unlock to Edit</strong> with your{' '}
+                      <strong>Common Master Password</strong>.
                     </div>
                   ) : (
                     <div className="space-y-3 text-xs">
                       <div>
                         <label className="block font-bold text-slate-600 mb-1">
-                          CUBOID Login URL
+                          Portal Login URL
                         </label>
                         <input
                           type="url"
                           value={donorUrl}
                           onChange={(e) => setDonorUrl(e.target.value)}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                           required
                         />
                       </div>
@@ -1793,7 +1824,7 @@ export default function CuboidAutomationPage() {
                             type="text"
                             value={donorUser}
                             onChange={(e) => setDonorUser(e.target.value)}
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                            className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                             required
                           />
                         </div>
@@ -1803,22 +1834,21 @@ export default function CuboidAutomationPage() {
                             type="password"
                             value={donorPass}
                             onChange={(e) => setDonorPass(e.target.value)}
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                            className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                           />
                         </div>
                       </div>
-                      <div>
-                        <label className="block font-bold text-rose-700 mb-1">
-                          Change Management Password (leave blank to keep current)
-                        </label>
-                        <input
-                          type="password"
-                          value={newMgmtPass}
-                          onChange={(e) => setNewMgmtPass(e.target.value)}
-                          placeholder="New management password..."
-                          className="w-full px-3 py-2 border border-rose-200 bg-rose-50/40 rounded-lg"
-                        />
-                      </div>
+                      <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                        Note: To change the centralized <strong>Common Master Password</strong>,
+                        visit{' '}
+                        <Link
+                          href="/settings/database"
+                          className="font-bold text-indigo-700 hover:underline"
+                        >
+                          Database Management
+                        </Link>
+                        .
+                      </p>
                     </div>
                   )}
                 </div>
@@ -1829,7 +1859,7 @@ export default function CuboidAutomationPage() {
                 <div className="bg-white border border-emerald-200 rounded-2xl p-4 shadow-sm space-y-3">
                   <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
                     <div>
-                      <h3 className="text-sm font-extrabold text-slate-900">
+                      <h3 className="text-sm font-black text-slate-900">
                         Free WhatsApp Alert Bot (Success &amp; Error Reports)
                       </h3>
                       <p className="text-[11px] text-slate-500">
@@ -1854,9 +1884,11 @@ export default function CuboidAutomationPage() {
                       <select
                         value={waProvider}
                         onChange={(e) => setWaProvider(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold cursor-pointer"
                       >
-                        <option value="callmebot">CallMeBot (100% Free Personal WhatsApp API)</option>
+                        <option value="callmebot">
+                          CallMeBot (100% Free Personal WhatsApp API)
+                        </option>
                         <option value="webhook">
                           Custom Free Webhook (Telegram / Self-Hosted Bot)
                         </option>
@@ -1875,7 +1907,7 @@ export default function CuboidAutomationPage() {
                               value={waPhone}
                               onChange={(e) => setWaPhone(e.target.value)}
                               placeholder="e.g., +88017XXXXXXXX"
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
                             />
                           </div>
                           <div>
@@ -1887,7 +1919,7 @@ export default function CuboidAutomationPage() {
                               value={waApiKeyInput}
                               onChange={(e) => setWaApiKeyInput(e.target.value)}
                               placeholder={hasWaApiKey ? '•••••••• (Configured)' : 'Paste API Key'}
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
                             />
                           </div>
                         </div>
@@ -1898,7 +1930,8 @@ export default function CuboidAutomationPage() {
                           </p>
                           <ol className="list-decimal pl-4 space-y-0.5">
                             <li>
-                              Save <code>+34 644 71 98 38</code> in your phone contacts as CallMeBot.
+                              Save <code>+34 644 71 98 38</code> in your phone contacts as
+                              CallMeBot.
                             </li>
                             <li>
                               Send this exact WhatsApp message to that number:{' '}
@@ -1911,15 +1944,15 @@ export default function CuboidAutomationPage() {
                     ) : (
                       <div>
                         <label className="block font-bold text-slate-600 mb-1">
-                          Custom Webhook URL (use <code>{'{message}'}</code> for GET or plain URL for
-                          JSON POST)
+                          Custom Webhook URL (use <code>{'{message}'}</code> for GET or plain URL
+                          for JSON POST)
                         </label>
                         <input
                           type="url"
                           value={waWebhookUrl}
                           onChange={(e) => setWaWebhookUrl(e.target.value)}
                           placeholder="https://api.telegram.org/bot.../sendMessage?chat_id=...&text={message}"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
                         />
                       </div>
                     )}
@@ -1948,14 +1981,14 @@ export default function CuboidAutomationPage() {
                         type="button"
                         disabled={testingWa}
                         onClick={handleTestWhatsApp}
-                        className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50"
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50 cursor-pointer"
                       >
                         {testingWa ? 'Sending Test...' : 'Send Test WhatsApp Alert'}
                       </button>
                       <button
                         type="submit"
                         disabled={savingSettings}
-                        className="flex-1 py-2 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold disabled:opacity-50"
+                        className="flex-1 py-2 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black disabled:opacity-50 cursor-pointer"
                       >
                         {savingSettings ? 'Saving...' : 'Save All Configuration'}
                       </button>
@@ -1969,7 +2002,7 @@ export default function CuboidAutomationPage() {
             <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
               <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-extrabold text-slate-900">
+                  <h3 className="text-sm font-black text-slate-900">
                     Dynamic CUBOID Warehouse Mapping ({mappings.length})
                   </h3>
                   <p className="text-[11px] text-slate-500">
@@ -1980,7 +2013,7 @@ export default function CuboidAutomationPage() {
                   <button
                     type="button"
                     onClick={addMapping}
-                    className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                    className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
                   >
                     + Add Mapping
                   </button>
@@ -1988,7 +2021,7 @@ export default function CuboidAutomationPage() {
                     type="button"
                     disabled={savingMappings}
                     onClick={handleSaveMappings}
-                    className="text-xs font-bold px-4 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                    className="text-xs font-bold px-4 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                   >
                     {savingMappings ? 'Saving...' : 'Save Mappings'}
                   </button>
@@ -2037,7 +2070,7 @@ export default function CuboidAutomationPage() {
                             <select
                               value={m.system_wh_id}
                               onChange={(e) => updateMapping(m.id, 'system_wh_id', e.target.value)}
-                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold"
+                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold cursor-pointer"
                             >
                               <option value="">-- Select System WH --</option>
                               {warehouses.map((w) => (
@@ -2052,7 +2085,7 @@ export default function CuboidAutomationPage() {
                             <button
                               type="button"
                               onClick={() => removeMapping(m.id)}
-                              className="px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-bold"
+                              className="px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-bold cursor-pointer"
                             >
                               ✕
                             </button>
@@ -2098,30 +2131,27 @@ export default function CuboidAutomationPage() {
                 type="button"
                 disabled={savingReviewJob || discardingReviewJob}
                 onClick={() => setReviewJob(null)}
-                className="text-emerald-800 font-bold px-2 py-1"
+                className="text-emerald-800 font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
-              {/* Save Date Selector & Summary Chips */}
-              <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
-                <div className="flex items-center gap-2">
-                  <label className="font-bold text-slate-700">Save Under Stock Date:</label>
-                  <input
-                    type="date"
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div className="max-w-sm">
+                  <SportyDatePicker
+                    label="Save Under Stock Date (GMT+6)"
                     value={reviewSaveDate}
-                    onChange={(e) => setReviewSaveDate(e.target.value)}
-                    className="px-3 py-1.5 border border-indigo-300 rounded-lg font-bold bg-white text-slate-900"
+                    onChange={setReviewSaveDate}
+                    compact
                   />
                 </div>
-                <span className="text-[11px] text-amber-800 font-semibold">
+                <p className="text-[11px] text-amber-800 font-semibold">
                   Existing records for {reviewSaveDate || 'this date'} will be overwritten on save.
-                </span>
+                </p>
               </div>
 
-              {/* Warehouse Breakdown List */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <h4 className="font-extrabold text-slate-800 uppercase text-[11px]">
@@ -2131,7 +2161,7 @@ export default function CuboidAutomationPage() {
                     <button
                       type="button"
                       onClick={() => setReviewFilterWh('ALL')}
-                      className="text-[11px] font-bold text-indigo-600 hover:underline"
+                      className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
                     >
                       Show All Warehouses
                     </button>
@@ -2145,7 +2175,7 @@ export default function CuboidAutomationPage() {
                       onClick={() =>
                         setReviewFilterWh((prev) => (prev === wh.code ? 'ALL' : wh.code))
                       }
-                      className={`p-2.5 rounded-xl border text-left transition ${
+                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
                         reviewFilterWh === wh.code
                           ? 'bg-indigo-50 border-indigo-400 ring-1 ring-indigo-400'
                           : 'bg-white border-slate-200 hover:bg-slate-50'
@@ -2168,7 +2198,6 @@ export default function CuboidAutomationPage() {
                 </div>
               </div>
 
-              {/* Detailed Items Table */}
               <div className="border border-slate-200 rounded-xl overflow-hidden">
                 <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 font-bold text-slate-700 flex items-center justify-between">
                   <span>
@@ -2212,7 +2241,7 @@ export default function CuboidAutomationPage() {
                 type="button"
                 disabled={savingReviewJob || discardingReviewJob}
                 onClick={handleDiscardReview}
-                className="text-xs font-bold px-4 py-2 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-50"
+                className="text-xs font-bold px-4 py-2 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
               >
                 {discardingReviewJob ? 'Discarding...' : 'Discard (Do Not Save)'}
               </button>
@@ -2221,7 +2250,7 @@ export default function CuboidAutomationPage() {
                   type="button"
                   disabled={savingReviewJob || discardingReviewJob}
                   onClick={() => setReviewJob(null)}
-                  className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                  className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
                 >
                   Close for Now
                 </button>
@@ -2229,7 +2258,7 @@ export default function CuboidAutomationPage() {
                   type="button"
                   disabled={savingReviewJob || discardingReviewJob || !reviewSaveDate}
                   onClick={handleConfirmSaveReview}
-                  className="text-xs font-extrabold px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm disabled:opacity-50"
+                  className="text-xs font-extrabold px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm disabled:opacity-50 cursor-pointer"
                 >
                   {savingReviewJob
                     ? 'Saving to Database...'
@@ -2259,14 +2288,15 @@ export default function CuboidAutomationPage() {
                   Upload Missing Date Stock via Excel / CSV
                 </h3>
                 <p className="text-xs text-indigo-800 mt-0.5">
-                  Download the simple demo Excel sheet, fill in Date, Warehouse Code, Product Code, Product Name &amp; Quantity, then upload here.
+                  Download the simple demo Excel sheet, fill in Date, Warehouse Code, Product Code,
+                  Product Name &amp; Quantity, then upload here.
                 </p>
               </div>
               <button
                 type="button"
                 disabled={uploadingExcel}
                 onClick={() => setExcelModalOpen(false)}
-                className="text-indigo-800 font-bold px-2 py-1"
+                className="text-indigo-800 font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -2285,7 +2315,7 @@ export default function CuboidAutomationPage() {
                 <button
                   type="button"
                   onClick={handleDownloadDemoExcel}
-                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
+                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0 cursor-pointer"
                 >
                   ⬇ Download Demo Excel (.xlsx)
                 </button>
@@ -2387,7 +2417,7 @@ export default function CuboidAutomationPage() {
                 type="button"
                 disabled={uploadingExcel}
                 onClick={() => setExcelModalOpen(false)}
-                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
               >
                 Cancel
               </button>
@@ -2395,7 +2425,7 @@ export default function CuboidAutomationPage() {
                 type="button"
                 disabled={uploadingExcel || excelParsedRows.length === 0}
                 onClick={handleConfirmExcelUpload}
-                className="text-xs font-extrabold px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-45"
+                className="text-xs font-extrabold px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-45 cursor-pointer"
               >
                 {uploadingExcel
                   ? 'Uploading...'
@@ -2407,7 +2437,7 @@ export default function CuboidAutomationPage() {
       )}
 
       {/* ================================================================= */}
-      {/* MODAL 3: 2-STEP PROTECTED DELETE STOCK DATA                       */}
+      {/* MODAL 3: 2-STEP PROTECTED DELETE STOCK DATA (COMMON MASTER PASS)  */}
       {/* ================================================================= */}
       {deleteModalOpen && (
         <div
@@ -2415,14 +2445,14 @@ export default function CuboidAutomationPage() {
           onClick={() => !deletingStock && setDeleteModalOpen(false)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden"
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-md overflow-visible"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 flex items-start justify-between gap-2">
+            <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 rounded-t-2xl flex items-start justify-between gap-2">
               <div>
                 <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-rose-600 text-white">
                   {deleteStep === 1
-                    ? 'Step 1 of 2: Verify Password'
+                    ? 'Step 1 of 2: Common Master Password'
                     : 'Step 2 of 2: Final Confirmation'}
                 </span>
                 <h3 className="text-base font-extrabold text-rose-950 mt-1">
@@ -2433,30 +2463,26 @@ export default function CuboidAutomationPage() {
                 type="button"
                 disabled={deletingStock}
                 onClick={() => setDeleteModalOpen(false)}
-                className="text-rose-800 font-bold px-2 py-1"
+                className="text-rose-800 font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
             {deleteStep === 1 ? (
-              <form onSubmit={handleDeleteStep1Verify} className="p-5 space-y-3 text-xs">
-                <div>
-                  <label className="block font-bold text-slate-700 mb-1">Stock Date</label>
-                  <input
-                    type="date"
-                    value={deleteDate}
-                    onChange={(e) => setDeleteDate(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg font-bold"
-                  />
-                </div>
+              <form onSubmit={handleDeleteStep1Verify} className="p-5 space-y-3.5 text-xs">
+                <SportyDatePicker
+                  label="Stock Date (GMT+6)"
+                  value={deleteDate}
+                  onChange={setDeleteDate}
+                  compact
+                />
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">Warehouse</label>
                   <select
                     value={deleteWhCode}
                     onChange={(e) => setDeleteWhCode(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold cursor-pointer"
                   >
                     <option value="ALL">ALL Warehouses</option>
                     {mappings.map((m) => (
@@ -2468,21 +2494,21 @@ export default function CuboidAutomationPage() {
                 </div>
                 <div>
                   <label className="block font-bold text-rose-700 mb-1">
-                    Management Password *
+                    Common Master Password *
                   </label>
                   <input
                     type="password"
                     value={deletePassInput}
                     onChange={(e) => setDeletePassInput(e.target.value)}
-                    placeholder="Enter management password..."
+                    placeholder="Enter Common Master Password..."
                     autoFocus
                     required
-                    className="w-full px-3 py-2 border border-rose-300 rounded-lg"
+                    className="w-full px-3 py-2 border border-rose-300 rounded-xl"
                   />
                 </div>
 
                 {deleteError && (
-                  <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2">
+                  <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-2">
                     {deleteError}
                   </p>
                 )}
@@ -2492,14 +2518,14 @@ export default function CuboidAutomationPage() {
                     type="button"
                     disabled={deletingStock}
                     onClick={() => setDeleteModalOpen(false)}
-                    className="px-4 py-2 rounded-lg border border-slate-300 font-semibold"
+                    className="px-4 py-2 rounded-xl border border-slate-300 font-semibold cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={deletingStock || !deleteDate || !deletePassInput}
-                    className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-black text-white font-bold disabled:opacity-50"
+                    className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-black text-white font-bold disabled:opacity-50 cursor-pointer"
                   >
                     {deletingStock ? 'Checking...' : 'Verify & Preview →'}
                   </button>
@@ -2543,14 +2569,14 @@ export default function CuboidAutomationPage() {
                         onChange={(e) => setDeleteConfirmText(e.target.value)}
                         placeholder="Type DELETE..."
                         autoFocus
-                        className="w-full px-3 py-2 border border-rose-300 rounded-lg font-bold"
+                        className="w-full px-3 py-2 border border-rose-300 rounded-xl font-bold"
                       />
                     </div>
                   </>
                 )}
 
                 {deleteError && (
-                  <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2">
+                  <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-2">
                     {deleteError}
                   </p>
                 )}
@@ -2564,7 +2590,7 @@ export default function CuboidAutomationPage() {
                       setDeleteConfirmText('');
                       setDeleteError('');
                     }}
-                    className="px-3 py-2 rounded-lg border border-slate-300 font-semibold"
+                    className="px-3 py-2 rounded-xl border border-slate-300 font-semibold cursor-pointer"
                   >
                     ← Back
                   </button>
@@ -2573,7 +2599,7 @@ export default function CuboidAutomationPage() {
                       type="button"
                       disabled={deletingStock}
                       onClick={() => setDeleteModalOpen(false)}
-                      className="px-4 py-2 rounded-lg border border-slate-300 font-semibold"
+                      className="px-4 py-2 rounded-xl border border-slate-300 font-semibold cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -2583,7 +2609,7 @@ export default function CuboidAutomationPage() {
                         disabled={
                           deletingStock || deleteConfirmText.trim().toUpperCase() !== 'DELETE'
                         }
-                        className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-extrabold disabled:opacity-40"
+                        className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold disabled:opacity-40 cursor-pointer"
                       >
                         {deletingStock ? 'Deleting...' : `Delete ${deletePreviewCount} Records`}
                       </button>
@@ -2597,7 +2623,7 @@ export default function CuboidAutomationPage() {
       )}
 
       {/* ================================================================= */}
-      {/* MODAL 4: UNLOCK CREDENTIALS                                       */}
+      {/* MODAL 4: UNLOCK PORTAL ACCESS (COMMON MASTER PASSWORD)            */}
       {/* ================================================================= */}
       {unlockModalOpen && (
         <div
@@ -2609,33 +2635,35 @@ export default function CuboidAutomationPage() {
             onClick={(e) => e.stopPropagation()}
           >
             <div>
-              <h3 className="text-base font-bold text-slate-900">Unlock CUBOID Credentials</h3>
+              <h3 className="text-base font-black text-slate-900">Unlock Portal Access</h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Enter your management password to view or update login details.
+                Enter your <strong>Common Master Password</strong> to view or update login details.
               </p>
             </div>
-            <form onSubmit={handleUnlockCredentials} className="space-y-3">
+            <form onSubmit={handleUnlockPortalAccess} className="space-y-3">
               <input
                 type="password"
                 value={unlockPassInput}
                 onChange={(e) => setUnlockPassInput(e.target.value)}
-                placeholder="Management password..."
+                placeholder="Common Master Password..."
                 autoFocus
                 required
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
               />
-              {unlockError && <p className="text-xs text-rose-600 font-semibold">{unlockError}</p>}
+              {unlockError && (
+                <p className="text-xs text-rose-600 font-bold">{unlockError}</p>
+              )}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setUnlockModalOpen(false)}
-                  className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300"
+                  className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                  className="text-xs font-bold px-4 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
                 >
                   Unlock
                 </button>
@@ -2677,7 +2705,7 @@ export default function CuboidAutomationPage() {
             <button
               type="button"
               onClick={() => setPopupModal(null)}
-              className={`w-full py-2.5 rounded-xl text-white text-xs font-extrabold ${
+              className={`w-full py-2.5 rounded-xl text-white text-xs font-extrabold cursor-pointer ${
                 popupModal.type === 'success'
                   ? 'bg-emerald-600 hover:bg-emerald-700'
                   : popupModal.type === 'error'

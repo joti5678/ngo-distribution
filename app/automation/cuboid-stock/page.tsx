@@ -1,40 +1,56 @@
-"use client";
+'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
-import { Icons } from './../../components/Icons';
-import { createClient } from '@supabase/supabase-js';
+import React, { useEffect, useRef, useState } from 'react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
+import SportyDatePicker from '@/app/components/SportyDatePicker';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Database,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  RefreshCw,
+  Search,
+  XCircle,
+} from 'lucide-react';
 
 const normalizeCode = (code: any) => String(code || '').trim().toLowerCase();
 
-// টাইমজোন শিফট ছাড়াই পূর্ববর্তী দিনের তারিখ (YYYY-MM-DD) বের করার হেল্পার
 const getPreviousDateStr = (dateStr: string): string => {
   if (!dateStr) return '';
   const [y, m, d] = dateStr.split('-').map(Number);
   if (!y || !m || !d) return '';
   const dt = new Date(Date.UTC(y, m - 1, d));
   dt.setUTCDate(dt.getUTCDate() - 1);
-  const py = dt.getUTCFullYear();
-  const pm = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const pd = String(dt.getUTCDate()).padStart(2, '0');
-  return `${py}-${pm}-${pd}`;
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    dt.getUTCDate()
+  ).padStart(2, '0')}`;
 };
 
-// YYYY-MM-DD কে DD.MM.YYYY ফরম্যাটে দেখানোর হেল্পার
 const formatDisplayDate = (dateStr: string): string => {
   if (!dateStr) return '';
   const clean = dateStr.split('T')[0];
   const [y, m, d] = clean.split('-');
   return y && m && d ? `${d}.${m}.${y}` : clean;
 };
+
+function getGmt6NowDisplay(): string {
+  return (
+    new Date().toLocaleString('en-GB', {
+      timeZone: 'Asia/Dhaka',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }) + ' (GMT+6)'
+  );
+}
 
 interface CuboidWarehouseOption {
   code: string;
@@ -44,6 +60,8 @@ interface CuboidWarehouseOption {
 export default function CuboidStockPage() {
   const [cuboidWarehouses, setCuboidWarehouses] = useState<CuboidWarehouseOption[]>([]);
   const [recentDates, setRecentDates] = useState<string[]>([]);
+  const [todayGmt6, setTodayGmt6] = useState<string>('');
+  const [monthStartGmt6, setMonthStartGmt6] = useState<string>('');
 
   // Main Filters (Date Range)
   const [selectedWh, setSelectedWh] = useState('ALL_SUM');
@@ -57,15 +75,20 @@ export default function CuboidStockPage() {
 
   const [filterProductName, setFilterProductName] = useState('');
   const [filterProductCode, setFilterProductCode] = useState('');
-  const [filterDiffMode, setFilterDiffMode] = useState<'ALL' | 'CHANGED' | 'INCREASED' | 'DECREASED' | 'UNCHANGED'>('ALL');
+  const [filterDiffMode, setFilterDiffMode] = useState<
+    'ALL' | 'CHANGED' | 'INCREASED' | 'DECREASED' | 'UNCHANGED'
+  >('ALL');
 
   // Raw & Processed Data States
   const [rawOpeningRows, setRawOpeningRows] = useState<any[]>([]);
   const [rawClosingRows, setRawClosingRows] = useState<any[]>([]);
   const [displayData, setDisplayData] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
-  const [msg, setMsg] = useState({ text: '', type: '' });
+  const [msg, setMsg] = useState<{ text: string; type: 'success' | 'error' | '' }>({
+    text: '',
+    type: '',
+  });
 
   const [summary, setSummary] = useState({
     totalRows: 0,
@@ -75,25 +98,15 @@ export default function CuboidStockPage() {
     closingSourceDate: '',
     openingHasData: false,
     closingHasData: false,
-    lastFetched: '' as string | null
+    lastFetched: '' as string | null,
   });
 
-  const uniqueProductNames = Array.from(new Set(displayData.map(item => item.product_name))).sort();
+  const uniqueProductNames = Array.from(new Set(displayData.map((item) => item.product_name))).sort();
 
-  const getDefaultMonthDates = () => {
-    const today = new Date();
-    const localToday = new Date(today.getTime() - today.getTimezoneOffset() * 60000);
-    const todayStr = localToday.toISOString().split('T')[0];
-    const firstDayStr = `${todayStr.substring(0, 7)}-01`;
-    return { firstDayStr, todayStr };
+  const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
+    setMsg({ text, type });
+    setTimeout(() => setMsg({ text: '', type: '' }), 4500);
   };
-
-  useEffect(() => {
-    const { firstDayStr, todayStr } = getDefaultMonthDates();
-    setFromDate(firstDayStr);
-    setToDate(todayStr);
-    fetchInitialMetadata(firstDayStr, todayStr);
-  }, []);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -101,93 +114,10 @@ export default function CuboidStockPage() {
         setIsProductDropdownOpen(false);
       }
     }
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
-    setMsg({ text, type });
-    setTimeout(() => setMsg({ text: '', type: '' }), 4500);
-  };
-
-  // ১,০০০ রো-এর লিমিট এড়াতে ব্যাচ ফেচিং
-  const fetchAllCuboidStocksForDate = async (targetDate: string) => {
-    if (!targetDate) return [];
-    const allRows: any[] = [];
-    const batchSize = 1000;
-    let from = 0;
-    let hasMore = true;
-
-    while (hasMore) {
-      const { data, error } = await supabase
-        .from('donor_warehouse_stock')
-        .select('id, warehouse_code, warehouse_name, product_code, product_name, quantity, stock_date, fetch_date')
-        .eq('stock_date', targetDate)
-        .range(from, from + batchSize - 1);
-
-      if (error) throw error;
-      if (data && data.length > 0) {
-        allRows.push(...data);
-        from += batchSize;
-        if (data.length < batchSize) hasMore = false;
-      } else {
-        hasMore = false;
-      }
-    }
-    return allRows;
-  };
-
-  const fetchInitialMetadata = async (defaultFrom: string, defaultTo: string) => {
-    setIsLoading(true);
-    try {
-      const [mapRes, recentRes] = await Promise.all([
-        supabase.from('warehouse_mappings').select('donor_wh_code, donor_wh_name'),
-        supabase
-          .from('donor_warehouse_stock')
-          .select('warehouse_code, warehouse_name, stock_date')
-          .order('stock_date', { ascending: false })
-          .limit(1000)
-      ]);
-
-      const whMap = new Map<string, string>();
-
-      (mapRes.data || []).forEach((m: any) => {
-        const code = String(m.donor_wh_code || '').trim();
-        if (code) {
-          whMap.set(code, String(m.donor_wh_name || code).trim());
-        }
-      });
-
-      const dateSet = new Set<string>();
-      (recentRes.data || []).forEach((r: any) => {
-        const code = String(r.warehouse_code || '').trim();
-        const name = String(r.warehouse_name || code).trim();
-        if (code && !whMap.has(code)) {
-          whMap.set(code, name);
-        }
-        if (r.stock_date) {
-          dateSet.add(String(r.stock_date).split('T')[0]);
-        }
-      });
-
-      const sortedWhs: CuboidWarehouseOption[] = Array.from(whMap.entries())
-        .map(([code, name]) => ({ code, name }))
-        .sort((a, b) => a.name.localeCompare(b.name));
-
-      const sortedDates = Array.from(dateSet).sort((a, b) => b.localeCompare(a)).slice(0, 7);
-
-      setCuboidWarehouses(sortedWhs);
-      setRecentDates(sortedDates);
-
-      await loadCuboidStockRange(defaultFrom, defaultTo, 'ALL_SUM', sortedWhs);
-    } catch (err: any) {
-      console.error("Error loading initial CUBOID metadata:", err);
-      showMessage(`Failed to load CUBOID data: ${err.message || 'Unknown error'}`, "error");
-    }
-    setIsLoading(false);
-  };
-
-  // Opening (FromDate - 1 day) এবং Closing (ToDate) ডেটা একসাথে প্রসেস করা
   const processViewData = (
     openingRows: any[],
     closingRows: any[],
@@ -197,23 +127,28 @@ export default function CuboidStockPage() {
     closingSourceDate: string
   ) => {
     const whNameLookup = new Map<string, string>();
-    whOptions.forEach(w => whNameLookup.set(w.code, w.name));
+    whOptions.forEach((w) => whNameLookup.set(w.code, w.name));
 
     const isSum = whSelection === 'ALL_SUM';
     const isSep = whSelection === 'ALL_SEP';
 
-    const scopedOpening = (isSum || isSep)
-      ? openingRows
-      : openingRows.filter(r => String(r.warehouse_code || '').trim() === String(whSelection).trim());
+    const scopedOpening =
+      isSum || isSep
+        ? openingRows
+        : openingRows.filter(
+            (r) => String(r.warehouse_code || '').trim() === String(whSelection).trim()
+          );
 
-    const scopedClosing = (isSum || isSep)
-      ? closingRows
-      : closingRows.filter(r => String(r.warehouse_code || '').trim() === String(whSelection).trim());
+    const scopedClosing =
+      isSum || isSep
+        ? closingRows
+        : closingRows.filter(
+            (r) => String(r.warehouse_code || '').trim() === String(whSelection).trim()
+          );
 
     const processed: any[] = [];
 
     if (isSum) {
-      // সব ওয়্যারহাউসের স্টক প্রোডাক্ট কোড অনুযায়ী Sum করে Opening, Closing ও Difference বের করা
       const sumMap = new Map<string, any>();
 
       const addRecord = (r: any, type: 'opening' | 'closing') => {
@@ -234,33 +169,36 @@ export default function CuboidStockPage() {
             product_name: String(r.product_name || pCodeRaw).trim(),
             opening_qty: type === 'opening' ? qty : 0,
             closing_qty: type === 'closing' ? qty : 0,
-            fetch_date: type === 'closing' ? (r.fetch_date || null) : null
+            fetch_date: type === 'closing' ? r.fetch_date || null : null,
           });
         } else {
           const existing = sumMap.get(key);
           if (type === 'opening') existing.opening_qty += qty;
           else existing.closing_qty += qty;
           if (wCode) existing.warehouse_codes_set.add(wCode);
-          if (type === 'closing' && r.fetch_date && (!existing.fetch_date || r.fetch_date > existing.fetch_date)) {
+          if (
+            type === 'closing' &&
+            r.fetch_date &&
+            (!existing.fetch_date || r.fetch_date > existing.fetch_date)
+          ) {
             existing.fetch_date = r.fetch_date;
           }
         }
       };
 
-      scopedOpening.forEach(r => addRecord(r, 'opening'));
-      scopedClosing.forEach(r => addRecord(r, 'closing'));
+      scopedOpening.forEach((r) => addRecord(r, 'opening'));
+      scopedClosing.forEach((r) => addRecord(r, 'closing'));
 
-      sumMap.forEach(item => {
+      sumMap.forEach((item) => {
         const whCount = item.warehouse_codes_set.size;
         processed.push({
           ...item,
           warehouse_code: whCount > 0 ? `${whCount} WH(s)` : 'Multiple',
           wh_list_text: Array.from(item.warehouse_codes_set).sort().join(', '),
-          difference: item.closing_qty - item.opening_qty
+          difference: item.closing_qty - item.opening_qty,
         });
       });
     } else {
-      // Separate অথবা নির্দিষ্ট একটি ওয়্যারহাউস
       const sepMap = new Map<string, any>();
 
       const addRecord = (r: any, type: 'opening' | 'closing') => {
@@ -282,45 +220,56 @@ export default function CuboidStockPage() {
             product_name: String(r.product_name || pCodeRaw).trim(),
             opening_qty: type === 'opening' ? qty : 0,
             closing_qty: type === 'closing' ? qty : 0,
-            fetch_date: type === 'closing' ? (r.fetch_date || null) : null
+            fetch_date: type === 'closing' ? r.fetch_date || null : null,
           });
         } else {
           const existing = sepMap.get(key);
           if (type === 'opening') existing.opening_qty += qty;
           else existing.closing_qty += qty;
-          if (type === 'closing' && r.fetch_date && (!existing.fetch_date || r.fetch_date > existing.fetch_date)) {
+          if (
+            type === 'closing' &&
+            r.fetch_date &&
+            (!existing.fetch_date || r.fetch_date > existing.fetch_date)
+          ) {
             existing.fetch_date = r.fetch_date;
           }
         }
       };
 
-      scopedOpening.forEach(r => addRecord(r, 'opening'));
-      scopedClosing.forEach(r => addRecord(r, 'closing'));
+      scopedOpening.forEach((r) => addRecord(r, 'opening'));
+      scopedClosing.forEach((r) => addRecord(r, 'closing'));
 
-      sepMap.forEach(item => {
+      sepMap.forEach((item) => {
         processed.push({
           ...item,
-          difference: item.closing_qty - item.opening_qty
+          difference: item.closing_qty - item.opening_qty,
         });
       });
     }
 
-    // WH Code ও Product Code অনুযায়ী সর্ট
     processed.sort((a, b) => {
-      const codeCmp = String(a.product_code || '').localeCompare(String(b.product_code || ''), undefined, { numeric: true });
+      const codeCmp = String(a.product_code || '').localeCompare(
+        String(b.product_code || ''),
+        undefined,
+        { numeric: true }
+      );
       if (codeCmp !== 0) return codeCmp;
-      return String(a.warehouse_code || '').localeCompare(String(b.warehouse_code || ''), undefined, { numeric: true });
+      return String(a.warehouse_code || '').localeCompare(
+        String(b.warehouse_code || ''),
+        undefined,
+        { numeric: true }
+      );
     });
 
-    const uniqueProdSet = new Set(processed.map(i => normalizeCode(i.product_code)));
+    const uniqueProdSet = new Set(processed.map((i) => normalizeCode(i.product_code)));
     const uniqueWhSet = new Set(
       [...scopedOpening, ...scopedClosing]
-        .map(r => String(r.warehouse_code || '').trim())
+        .map((r) => String(r.warehouse_code || '').trim())
         .filter(Boolean)
     );
 
     let latestFetch: string | null = null;
-    scopedClosing.forEach(r => {
+    scopedClosing.forEach((r) => {
       if (r.fetch_date && (!latestFetch || r.fetch_date > latestFetch)) {
         latestFetch = r.fetch_date;
       }
@@ -336,7 +285,7 @@ export default function CuboidStockPage() {
       closingSourceDate,
       openingHasData: scopedOpening.length > 0,
       closingHasData: scopedClosing.length > 0,
-      lastFetched: latestFetch
+      lastFetched: latestFetch,
     });
   };
 
@@ -347,31 +296,39 @@ export default function CuboidStockPage() {
     currentWhOptions = cuboidWarehouses
   ) => {
     if (!targetFrom || !targetTo) {
-      showMessage("Please select both From Date and To Date.", "error");
+      showMessage('Please select both From Date and To Date.', 'error');
       return;
     }
     if (targetFrom > targetTo) {
-      showMessage("From Date cannot be later than To Date.", "error");
+      showMessage('From Date cannot be later than To Date.', 'error');
       return;
     }
 
     setIsLoading(true);
     try {
-      // Starting date-এর আগের দিনের Closing Balance-ই হলো Starting date-এর Opening Balance
-      const prevDateForOpening = getPreviousDateStr(targetFrom);
+      const res = await fetch(
+        `/api/automation/stock-analytics?mode=cuboid_range&fromDate=${encodeURIComponent(
+          targetFrom
+        )}&toDate=${encodeURIComponent(targetTo)}`,
+        { cache: 'no-store' }
+      );
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load CUBOID stock.');
 
-      const [openingRows, closingRows] = await Promise.all([
-        fetchAllCuboidStocksForDate(prevDateForOpening),
-        fetchAllCuboidStocksForDate(targetTo)
-      ]);
+      const openingRows: any[] = data.opening_rows || [];
+      const closingRows: any[] = data.closing_rows || [];
+      const prevDateForOpening: string = data.opening_source_date || getPreviousDateStr(targetFrom);
 
       setRawOpeningRows(openingRows);
       setRawClosingRows(closingRows);
 
-      // নতুন কোনো ওয়্যারহাউস পাওয়া গেলে ড্রপডাউনে আপডেট করা
       const updatedMap = new Map<string, string>();
-      currentWhOptions.forEach(w => updatedMap.set(w.code, w.name));
-      [...openingRows, ...closingRows].forEach(r => {
+      currentWhOptions.forEach((w) => updatedMap.set(w.code, w.name));
+      [...openingRows, ...closingRows].forEach((r) => {
         const code = String(r.warehouse_code || '').trim();
         const name = String(r.warehouse_name || code).trim();
         if (code && !updatedMap.has(code)) {
@@ -383,46 +340,88 @@ export default function CuboidStockPage() {
         .sort((a, b) => a.name.localeCompare(b.name));
       setCuboidWarehouses(updatedWhList);
 
-      processViewData(openingRows, closingRows, targetWh, updatedWhList, prevDateForOpening, targetTo);
+      processViewData(
+        openingRows,
+        closingRows,
+        targetWh,
+        updatedWhList,
+        prevDateForOpening,
+        targetTo
+      );
 
       if (openingRows.length === 0 && closingRows.length === 0) {
         showMessage(
-          `No CUBOID stock found for Opening (${formatDisplayDate(prevDateForOpening)}) or Closing (${formatDisplayDate(targetTo)}).`,
-          "error"
+          `No CUBOID stock found for Opening (${formatDisplayDate(
+            prevDateForOpening
+          )}) or Closing (${formatDisplayDate(targetTo)}).`,
+          'error'
         );
       }
     } catch (err: any) {
-      console.error("Error fetching CUBOID stock:", err);
-      showMessage(`Error loading CUBOID stock: ${err.message || 'Unknown error'}`, "error");
+      showMessage(err?.message || 'Error loading CUBOID stock.', 'error');
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
+
+  useEffect(() => {
+    const init = async () => {
+      setIsLoading(true);
+      try {
+        const res = await fetch('/api/automation/stock-analytics?mode=cuboid_meta', {
+          cache: 'no-store',
+        });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to initialize CUBOID Stock page.');
+
+        const whs: CuboidWarehouseOption[] = data.cuboid_warehouses || [];
+        const dates: string[] = data.recent_dates || [];
+        const mStart = data.month_start_gmt6 || '';
+        const tToday = data.today_gmt6 || '';
+
+        setCuboidWarehouses(whs);
+        setRecentDates(dates);
+        setTodayGmt6(tToday);
+        setMonthStartGmt6(mStart);
+        setFromDate(mStart);
+        setToDate(tToday);
+
+        await loadCuboidStockRange(mStart, tToday, 'ALL_SUM', whs);
+      } catch (err: any) {
+        showMessage(err?.message || 'Unable to load CUBOID metadata.', 'error');
+        setIsLoading(false);
+      }
+    };
+    init();
+  }, []);
 
   const handleApplyFilters = () => {
     loadCuboidStockRange(fromDate, toDate, selectedWh);
   };
 
-  // ১ দিনের রিপোর্ট দেখার জন্য (From = d, To = d -> Opening হবে d-1 এর Closing)
   const handleQuickSingleDayClick = (dateStr: string) => {
     setFromDate(dateStr);
     setToDate(dateStr);
     loadCuboidStockRange(dateStr, dateStr, selectedWh);
   };
 
-  // মাসের ১ তারিখ থেকে আজকের তারিখ পর্যন্ত কুইক বাটন
   const handleThisMonthClick = () => {
-    const { firstDayStr, todayStr } = getDefaultMonthDates();
-    setFromDate(firstDayStr);
-    setToDate(todayStr);
-    loadCuboidStockRange(firstDayStr, todayStr, selectedWh);
+    if (!monthStartGmt6 || !todayGmt6) return;
+    setFromDate(monthStartGmt6);
+    setToDate(todayGmt6);
+    loadCuboidStockRange(monthStartGmt6, todayGmt6, selectedWh);
   };
 
   const handleProductSelect = (productName: string) => {
-    if (selectedProducts.includes(productName)) {
-      setSelectedProducts(selectedProducts.filter(p => p !== productName));
-    } else {
-      setSelectedProducts([...selectedProducts, productName]);
-    }
+    setSelectedProducts((prev) =>
+      prev.includes(productName)
+        ? prev.filter((p) => p !== productName)
+        : [...prev, productName]
+    );
   };
 
   const handleSelectAllProducts = () => {
@@ -446,8 +445,7 @@ export default function CuboidStockPage() {
     filterProductCode.trim() !== '' ||
     filterDiffMode !== 'ALL';
 
-  // Client-side Filtering
-  const filteredData = displayData.filter(item => {
+  const filteredData = displayData.filter((item) => {
     const matchSelectedProducts =
       selectedProducts.length === 0 || selectedProducts.includes(item.product_name);
 
@@ -460,11 +458,11 @@ export default function CuboidStockPage() {
     const codeQueries = filterProductCode
       .toLowerCase()
       .split(',')
-      .map(s => s.trim())
+      .map((s) => s.trim())
       .filter(Boolean);
     const matchCode =
       codeQueries.length === 0 ||
-      codeQueries.some(q => String(item.product_code || '').toLowerCase().includes(q));
+      codeQueries.some((q) => String(item.product_code || '').toLowerCase().includes(q));
 
     let matchDiff = true;
     if (filterDiffMode === 'CHANGED') matchDiff = item.difference !== 0;
@@ -475,8 +473,14 @@ export default function CuboidStockPage() {
     return matchSelectedProducts && matchNameSearch && matchCode && matchDiff;
   });
 
-  const filteredTotalOpening = filteredData.reduce((acc, item) => acc + (Number(item.opening_qty) || 0), 0);
-  const filteredTotalClosing = filteredData.reduce((acc, item) => acc + (Number(item.closing_qty) || 0), 0);
+  const filteredTotalOpening = filteredData.reduce(
+    (acc, item) => acc + (Number(item.opening_qty) || 0),
+    0
+  );
+  const filteredTotalClosing = filteredData.reduce(
+    (acc, item) => acc + (Number(item.closing_qty) || 0),
+    0
+  );
   const filteredTotalDiff = filteredTotalClosing - filteredTotalOpening;
 
   const isSingleDay = fromDate === toDate;
@@ -484,10 +488,12 @@ export default function CuboidStockPage() {
     ? formatDisplayDate(toDate)
     : `${formatDisplayDate(fromDate)} to ${formatDisplayDate(toDate)}`;
   const openingDateLabel = formatDisplayDate(fromDate);
-  const openingPrevLabel = formatDisplayDate(summary.openingSourceDate || getPreviousDateStr(fromDate));
+  const openingPrevLabel = formatDisplayDate(
+    summary.openingSourceDate || getPreviousDateStr(fromDate)
+  );
   const closingDateLabel = formatDisplayDate(toDate);
 
-  // 🚀 Excel Export: ওপরের ১-৪ রো ছাড়া সরাসরি Row 1 থেকে হেডার + SL এর পরে Stock Date + নতুন কলাম স্ট্রাকচার
+  // ExcelJS Export (Direct Row 1 Header, AutoFilter, Zebra Stripes, SUBTOTAL)
   const handleExportExcel = async () => {
     if (filteredData.length === 0) return;
     setIsExportingExcel(true);
@@ -504,25 +510,24 @@ export default function CuboidStockPage() {
           orientation: 'landscape',
           fitToPage: true,
           fitToWidth: 1,
-          fitToHeight: 0
-        }
+          fitToHeight: 0,
+        },
       });
 
       const thinBorder: Partial<ExcelJS.Borders> = {
         top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
         left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
         bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        right: { style: 'thin', color: { argb: 'FFCBD5E1' } }
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
       };
 
       const headerBorder: Partial<ExcelJS.Borders> = {
         top: { style: 'medium', color: { argb: 'FF064E3B' } },
         left: { style: 'thin', color: { argb: 'FF047857' } },
         bottom: { style: 'medium', color: { argb: 'FF064E3B' } },
-        right: { style: 'thin', color: { argb: 'FF047857' } }
+        right: { style: 'thin', color: { argb: 'FF047857' } },
       };
 
-      // কলাম স্ট্রাকচার: SL | Stock Date | WH Code | Warehouse Name | Product Code | Product Name | Opening Balance | CUBOID Qty (Closing) | Difference
       sheet.columns = [
         { key: 'sl', width: 7 },
         { key: 'stock_date', width: isSingleDay ? 14 : 24 },
@@ -532,10 +537,9 @@ export default function CuboidStockPage() {
         { key: 'product_name', width: 38 },
         { key: 'opening_qty', width: 20 },
         { key: 'closing_qty', width: 22 },
-        { key: 'difference', width: 16 }
+        { key: 'difference', width: 16 },
       ];
 
-      // Row 1: সরাসরি টেবিল হেডার (কোনো টপ ব্যানার রো নেই)
       const headerRow = sheet.addRow([
         'SL',
         'Stock Date',
@@ -545,7 +549,7 @@ export default function CuboidStockPage() {
         'Product Name',
         `Opening Balance (${openingDateLabel})`,
         `CUBOID Qty / Closing (${closingDateLabel})`,
-        'Difference'
+        'Difference',
       ]);
       headerRow.height = 32;
 
@@ -560,18 +564,18 @@ export default function CuboidStockPage() {
         cell.border = headerBorder;
         cell.alignment = {
           vertical: 'middle',
-          horizontal: colNumber === 4 || colNumber === 6 ? 'left' : colNumber >= 7 ? 'right' : 'center',
-          wrapText: true
+          horizontal:
+            colNumber === 4 || colNumber === 6 ? 'left' : colNumber >= 7 ? 'right' : 'center',
+          wrapText: true,
         };
       });
 
-      // Row 2 থেকে ডেটা রো
       const firstDataRowIdx = 2;
       filteredData.forEach((item, idx) => {
         const currentRowNum = firstDataRowIdx + idx;
         const whCodeDisplay =
           selectedWh === 'ALL_SUM'
-            ? (item.wh_list_text || item.warehouse_code)
+            ? item.wh_list_text || item.warehouse_code
             : item.warehouse_code;
 
         const openingVal = Number(item.opening_qty) || 0;
@@ -587,15 +591,15 @@ export default function CuboidStockPage() {
           String(item.product_name || ''),
           openingVal,
           closingVal,
-          { formula: `H${currentRowNum}-G${currentRowNum}`, result: diffVal }
+          { formula: `H${currentRowNum}-G${currentRowNum}`, result: diffVal },
         ]);
 
-        // টেক্সট র‍্যাপ অনুযায়ী ডাইনামিক রো হাইট
         const whLines = Math.ceil(String(item.warehouse_name || '').length / 30);
         const nameLines = Math.ceil(String(item.product_name || '').length / 34);
-        const codeLines = Math.ceil(String(whCodeDisplay || '').length / (selectedWh === 'ALL_SUM' ? 18 : 11));
-        const maxLines = Math.max(1, whLines, nameLines, codeLines);
-        dataRow.height = Math.max(24, maxLines * 16 + 8);
+        const codeLines = Math.ceil(
+          String(whCodeDisplay || '').length / (selectedWh === 'ALL_SUM' ? 18 : 11)
+        );
+        dataRow.height = Math.max(24, Math.max(1, whLines, nameLines, codeLines) * 16 + 8);
 
         const isEven = idx % 2 === 0;
         const rowBgArgb = isEven ? 'FFFFFFFF' : 'FFEFF6FF';
@@ -645,14 +649,11 @@ export default function CuboidStockPage() {
       });
 
       const lastDataRowIdx = firstDataRowIdx + filteredData.length - 1;
-
-      // AutoFilter শুধুমাত্র ডেটা রেঞ্জের ওপর (যাতে Total রো ফিল্টার না হয়)
       sheet.autoFilter = {
         from: { row: 1, column: 1 },
-        to: { row: lastDataRowIdx, column: 9 }
+        to: { row: lastDataRowIdx, column: 9 },
       };
 
-      // Total Footer Row (ডাইনামিক SUBTOTAL ফর্মুলা)
       const totalRow = sheet.addRow([
         'TOTAL',
         '',
@@ -660,9 +661,18 @@ export default function CuboidStockPage() {
         '',
         '',
         '',
-        { formula: `SUBTOTAL(9,G${firstDataRowIdx}:G${lastDataRowIdx})`, result: filteredTotalOpening },
-        { formula: `SUBTOTAL(9,H${firstDataRowIdx}:H${lastDataRowIdx})`, result: filteredTotalClosing },
-        { formula: `SUBTOTAL(9,I${firstDataRowIdx}:I${lastDataRowIdx})`, result: filteredTotalDiff }
+        {
+          formula: `SUBTOTAL(9,G${firstDataRowIdx}:G${lastDataRowIdx})`,
+          result: filteredTotalOpening,
+        },
+        {
+          formula: `SUBTOTAL(9,H${firstDataRowIdx}:H${lastDataRowIdx})`,
+          result: filteredTotalClosing,
+        },
+        {
+          formula: `SUBTOTAL(9,I${firstDataRowIdx}:I${lastDataRowIdx})`,
+          result: filteredTotalDiff,
+        },
       ]);
       const totalRowNum = totalRow.number;
       sheet.mergeCells(`A${totalRowNum}:F${totalRowNum}`);
@@ -693,7 +703,7 @@ export default function CuboidStockPage() {
         name: 'Calibri',
         size: 11.5,
         bold: true,
-        color: { argb: filteredTotalDiff >= 0 ? 'FF34D399' : 'FFFB7185' }
+        color: { argb: filteredTotalDiff >= 0 ? 'FF34D399' : 'FFFB7185' },
       };
       totalDiffCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
       totalDiffCell.alignment = { vertical: 'middle', horizontal: 'right' };
@@ -704,52 +714,53 @@ export default function CuboidStockPage() {
       const buffer = await workbook.xlsx.writeBuffer();
       saveAs(
         new Blob([buffer], {
-          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         }),
         `CUBOID_Stock_${selectedWh}_${fileDateSuffix}.xlsx`
       );
-      showMessage("Excel report exported successfully!", "success");
+      showMessage('Excel report exported successfully!', 'success');
     } catch (err: any) {
-      console.error("Excel Export Error:", err);
-      showMessage(`Failed to export Excel: ${err.message || 'Unknown error'}`, "error");
+      showMessage(`Failed to export Excel: ${err?.message || 'Unknown error'}`, 'error');
     } finally {
       setIsExportingExcel(false);
     }
   };
 
-  // PDF Export (নতুন কলাম স্ট্রাকচার সহ Landscape মোড)
+  // Landscape PDF Export
   const handleExportPDF = () => {
     if (filteredData.length === 0) return;
 
     const doc = new jsPDF('landscape');
+    doc.setFont('helvetica', 'bold');
     doc.setFontSize(14);
     doc.setTextColor(15, 23, 42);
     doc.text(`CUBOID Warehouse Stock & Difference Report (${stockDateRangeLabel})`, 14, 15);
 
-    let whTitle = "All Warehouses (Sum)";
-    if (selectedWh === 'ALL_SEP') whTitle = "All Warehouses (Separate)";
+    let whTitle = 'All Warehouses (Sum)';
+    if (selectedWh === 'ALL_SEP') whTitle = 'All Warehouses (Separate)';
     else if (selectedWh !== 'ALL_SUM') {
-      const found = cuboidWarehouses.find(w => w.code === selectedWh);
+      const found = cuboidWarehouses.find((w) => w.code === selectedWh);
       whTitle = found ? `[${found.code}] ${found.name}` : selectedWh;
     }
 
+    doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      `CUBOID Warehouse: ${whTitle}  |  Opening Base (Prev Closing): ${openingPrevLabel}  |  Closing: ${closingDateLabel}  |  Generated: ${new Date().toLocaleString()}`,
+      `CUBOID Warehouse: ${whTitle}  |  Opening Base (Prev Closing): ${openingPrevLabel}  |  Closing: ${closingDateLabel}  |  Generated: ${getGmt6NowDisplay()}`,
       14,
       21
     );
 
     const tableColumn = [
-      "SL",
-      "WH Code",
-      "Warehouse Name",
-      "Product Code",
-      "Product Name",
+      'SL',
+      'WH Code',
+      'Warehouse Name',
+      'Product Code',
+      'Product Name',
       `Opening Balance\n(${openingDateLabel})`,
       `CUBOID Qty / Closing\n(${closingDateLabel})`,
-      "Difference"
+      'Difference',
     ];
 
     const tableRows = filteredData.map((item, idx) => {
@@ -757,37 +768,51 @@ export default function CuboidStockPage() {
       const diffText = diff > 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString();
       return [
         idx + 1,
-        selectedWh === 'ALL_SUM' ? (item.wh_list_text || item.warehouse_code) : item.warehouse_code,
+        selectedWh === 'ALL_SUM' ? item.wh_list_text || item.warehouse_code : item.warehouse_code,
         item.warehouse_name,
         item.product_code,
         item.product_name,
         Number(item.opening_qty).toLocaleString(),
         Number(item.closing_qty).toLocaleString(),
-        diffText
+        diffText,
       ];
     });
 
     const totalDiffText =
-      filteredTotalDiff > 0 ? `+${filteredTotalDiff.toLocaleString()}` : filteredTotalDiff.toLocaleString();
+      filteredTotalDiff > 0
+        ? `+${filteredTotalDiff.toLocaleString()}`
+        : filteredTotalDiff.toLocaleString();
 
     autoTable(doc, {
       head: [tableColumn],
       body: tableRows,
-      foot: [[
-        '',
-        '',
-        '',
-        '',
-        `TOTAL (${filteredData.length} Items)`,
-        filteredTotalOpening.toLocaleString(),
-        filteredTotalClosing.toLocaleString(),
-        totalDiffText
-      ]],
+      foot: [
+        [
+          '',
+          '',
+          '',
+          '',
+          `TOTAL (${filteredData.length} Items)`,
+          filteredTotalOpening.toLocaleString(),
+          filteredTotalClosing.toLocaleString(),
+          totalDiffText,
+        ],
+      ],
       startY: 26,
       theme: 'grid',
       styles: { fontSize: 8, cellPadding: 2.5, overflow: 'linebreak', valign: 'middle' },
-      headStyles: { fillColor: [5, 150, 105], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'center' },
-      footStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'right' },
+      headStyles: {
+        fillColor: [5, 150, 105],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        halign: 'center',
+      },
+      footStyles: {
+        fillColor: [15, 23, 42],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        halign: 'right',
+      },
       alternateRowStyles: { fillColor: [239, 246, 255] },
       columnStyles: {
         0: { halign: 'center', cellWidth: 12 },
@@ -797,7 +822,7 @@ export default function CuboidStockPage() {
         4: { halign: 'left' },
         5: { halign: 'right', cellWidth: 30, fontStyle: 'bold' },
         6: { halign: 'right', cellWidth: 32, fontStyle: 'bold', textColor: [4, 120, 87] },
-        7: { halign: 'right', cellWidth: 26, fontStyle: 'bold' }
+        7: { halign: 'right', cellWidth: 26, fontStyle: 'bold' },
       },
       didParseCell: (data) => {
         if (data.section === 'body' && data.column.index === 7) {
@@ -806,7 +831,7 @@ export default function CuboidStockPage() {
           else if (rawStr.startsWith('-')) data.cell.styles.textColor = [225, 29, 72];
           else data.cell.styles.textColor = [100, 116, 139];
         }
-      }
+      },
     });
 
     const fileDateSuffix = isSingleDay ? toDate : `${fromDate}_to_${toDate}`;
@@ -814,65 +839,92 @@ export default function CuboidStockPage() {
   };
 
   return (
-    <div className="flex flex-col min-h-screen bg-slate-50 w-full animate-in fade-in duration-500 relative">
-
-      {/* Header */}
-      <header className="flex flex-col sm:flex-row min-h-16 md:h-20 bg-white border-b border-slate-200 items-start sm:items-center px-4 md:px-6 pr-16 md:pr-20 py-3 md:py-0 shrink-0 shadow-sm justify-between sticky top-0 z-30 gap-3">
-        <div className="flex items-center min-w-0">
-          <button
-            onClick={() => window.history.back()}
-            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors flex items-center justify-center shrink-0"
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Floating Gradient Toast */}
+      {msg.text && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              msg.type === 'error'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
           >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-            </svg>
-          </button>
-          <div className="min-w-0">
-            <h2 className="text-lg md:text-2xl font-bold text-slate-900 leading-tight truncate">CUBOID Warehouse Stock</h2>
-            <p className="text-[11px] md:text-xs text-slate-500 hidden sm:block">
-              View CUBOID stock &amp; identify opening-to-closing balance difference across any date range
-            </p>
+            <div className="flex items-center gap-2">
+              {msg.type === 'error' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{msg.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMsg({ text: '', type: '' })}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
           </div>
         </div>
+      )}
 
-        <div className="flex w-full sm:w-auto space-x-2 shrink-0">
-          <button
-            onClick={handleExportExcel}
-            disabled={filteredData.length === 0 || isExportingExcel}
-            className="flex-1 sm:flex-none justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold rounded-xl hover:bg-emerald-100 transition-colors flex items-center shadow-sm disabled:opacity-50"
-          >
-            {isExportingExcel ? <Icons.Spinner /> : <Icons.Download />}
-            <span className="ml-1.5">{isExportingExcel ? 'Exporting...' : 'Excel'}</span>
-          </button>
-          <button
-            onClick={handleExportPDF}
-            disabled={filteredData.length === 0}
-            className="flex-1 sm:flex-none justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl hover:bg-rose-100 transition-colors flex items-center shadow-sm disabled:opacity-50"
-          >
-            <Icons.Download /> <span className="ml-1.5">PDF</span>
-          </button>
+      {/* Sporty Dark Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950 text-white border-b border-emerald-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1580px] mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => window.history.back()}
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0 cursor-pointer"
+              title="Go Back"
+            >
+              <ArrowLeft size={18} />
+            </button>
+            <div className="w-9 h-9 rounded-xl bg-emerald-500/25 border border-emerald-400/50 flex items-center justify-center text-emerald-300 shrink-0">
+              <Database size={20} />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base md:text-xl font-black tracking-tight truncate">
+                CUBOID Warehouse Stock
+              </h1>
+              <p className="text-[11px] font-semibold text-emerald-200/85 truncate">
+                Opening vs Closing balance &amp; movement differences across any date range
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              disabled={filteredData.length === 0 || isExportingExcel}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black shadow-sm transition disabled:opacity-40 cursor-pointer"
+            >
+              {isExportingExcel ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <FileSpreadsheet size={14} />
+              )}
+              <span>{isExportingExcel ? 'Exporting...' : 'Excel'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportPDF}
+              disabled={filteredData.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black shadow-sm transition disabled:opacity-40 cursor-pointer"
+            >
+              <FileText size={14} />
+              <span>PDF</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <div className="flex-1 p-3 md:p-6 space-y-4 max-w-7xl w-full mx-auto">
-
-        {/* Toast Message */}
-        {msg.text && (
-          <div className={`p-3.5 rounded-xl shadow-md border text-xs md:text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center ${msg.type === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
-            <span className="flex items-center">
-              <span className="mr-2 text-base">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}
-            </span>
-            <button onClick={() => setMsg({ text: '', type: '' })} className="p-1 rounded-md hover:bg-black/5">
-              <Icons.Close />
-            </button>
-          </div>
-        )}
-
-        {/* 1. SINGLE COLUMN TOP SECTION: Compact Filter Bar (Date From & Date To) */}
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
-            <div className="sm:col-span-2 lg:col-span-4">
-              <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">CUBOID Warehouse</label>
+      <div className="max-w-[1580px] mx-auto p-3.5 sm:p-5 space-y-4">
+        {/* 1. FILTER BAR WITH INTERACTIVE SPORTY DATE PICKER */}
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
+            <div className="md:col-span-12 lg:col-span-4">
+              <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
+                CUBOID Warehouse
+              </label>
               <select
                 value={selectedWh}
                 onChange={(e) => {
@@ -887,9 +939,9 @@ export default function CuboidStockPage() {
                     summary.closingSourceDate || toDate
                   );
                 }}
-                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs md:text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-emerald-500 focus:bg-white cursor-pointer"
               >
-                {cuboidWarehouses.map(w => (
+                {cuboidWarehouses.map((w) => (
                   <option key={w.code} value={w.code}>
                     [{w.code}] {w.name}
                   </option>
@@ -900,37 +952,39 @@ export default function CuboidStockPage() {
               </select>
             </div>
 
-            <div className="lg:col-span-3">
-              <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-                From Date <span className="text-slate-400 font-normal normal-case">(Opening = Prev Day)</span>
-              </label>
-              <input
-                type="date"
+            <div className="md:col-span-5 lg:col-span-3">
+              <SportyDatePicker
+                label="From Date (Opening = Prev)"
                 value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
-                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs md:text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white transition-colors cursor-pointer"
+                onChange={setFromDate}
+                compact
               />
             </div>
 
-            <div className="lg:col-span-3">
-              <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-                To Date <span className="text-slate-400 font-normal normal-case">(Closing Balance)</span>
-              </label>
-              <input
-                type="date"
+            <div className="md:col-span-5 lg:col-span-3">
+              <SportyDatePicker
+                label="To Date (Closing)"
                 value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
-                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs md:text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white transition-colors cursor-pointer"
+                onChange={setToDate}
+                compact
               />
             </div>
 
-            <div className="sm:col-span-2 lg:col-span-2">
+            <div className="md:col-span-2 lg:col-span-2">
               <button
+                type="button"
                 onClick={handleApplyFilters}
                 disabled={isLoading || !fromDate || !toDate}
-                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 px-4 rounded-xl shadow-sm transition-all text-xs md:text-sm disabled:opacity-50 flex justify-center items-center h-[42px]"
+                className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-black shadow-md transition text-xs sm:text-sm disabled:opacity-45 flex justify-center items-center gap-1.5 h-[46px] cursor-pointer"
               >
-                {isLoading ? <Icons.Spinner /> : <><Icons.Search /> <span className="ml-2">Load</span></>}
+                {isLoading ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <>
+                    <RefreshCw size={14} />
+                    <span>Load</span>
+                  </>
+                )}
               </button>
             </div>
           </div>
@@ -940,19 +994,21 @@ export default function CuboidStockPage() {
             <button
               type="button"
               onClick={handleThisMonthClick}
-              className="px-2.5 py-1 rounded-lg text-[11px] font-bold border bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 transition-colors mr-1"
+              className="px-2.5 py-1 rounded-xl text-[11px] font-extrabold border bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 transition mr-1 cursor-pointer"
             >
               This Month
             </button>
             {recentDates.length > 0 && (
               <>
-                <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Single Day (Recent):</span>
-                {recentDates.map(d => (
+                <span className="text-[10px] font-black text-slate-400 uppercase mr-1">
+                  Single Day (Recent):
+                </span>
+                {recentDates.map((d) => (
                   <button
                     key={d}
                     type="button"
                     onClick={() => handleQuickSingleDayClick(d)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                    className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition cursor-pointer ${
                       fromDate === d && toDate === d
                         ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
                         : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200'
@@ -966,58 +1022,62 @@ export default function CuboidStockPage() {
           </div>
         </div>
 
-{/* 2. SINGLE COLUMN THIN SUMMARY BAR */}
-        <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-slate-900 px-4 md:px-5 py-3 rounded-2xl border border-slate-800 shadow-md text-white">
+        {/* 2. COMPACT SUMMARY BAR */}
+        <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-slate-900 px-4 md:px-5 py-3.5 rounded-2xl border border-slate-800 shadow-md text-white">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            {/* Left: Date Range & Opening Base */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <span className="text-xs font-black text-emerald-400 uppercase tracking-wider whitespace-nowrap">
-                {stockDateRangeLabel}
+                {stockDateRangeLabel || 'Select Dates'}
               </span>
               <span className="text-[11px] font-semibold bg-white/10 text-slate-200 px-2.5 py-0.5 rounded-full whitespace-nowrap">
-                Opening: {openingPrevLabel}
+                Opening Base: {openingPrevLabel}
                 {!summary.openingHasData && !isLoading ? ' (No data)' : ''}
               </span>
             </div>
 
-            {/* Right: Metrics (Natural flex spacing — zero overlap) */}
-            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 sm:gap-x-5 sm:gap-y-2">
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 sm:gap-x-5 sm:gap-y-2 tabular-nums">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-slate-400 font-bold uppercase">Records</span>
-                <span className="text-base md:text-lg font-black text-white">{filteredData.length}</span>
+                <span className="text-base md:text-lg font-black text-white">
+                  {filteredData.length}
+                </span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-amber-400 font-bold uppercase">WHs</span>
-                <span className="text-base md:text-lg font-black text-amber-400">{summary.warehouseCount}</span>
+                <span className="text-base md:text-lg font-black text-amber-400">
+                  {summary.warehouseCount}
+                </span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-cyan-400 font-bold uppercase">Opening</span>
-                <span className="text-base md:text-lg font-black text-cyan-400">{filteredTotalOpening.toLocaleString()}</span>
+                <span className="text-base md:text-lg font-black text-cyan-400">
+                  {filteredTotalOpening.toLocaleString()}
+                </span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-emerald-400 font-bold uppercase">Closing</span>
-                <span className="text-base md:text-lg font-black text-emerald-400">{filteredTotalClosing.toLocaleString()}</span>
+                <span className="text-base md:text-lg font-black text-emerald-400">
+                  {filteredTotalClosing.toLocaleString()}
+                </span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="col-span-2 sm:col-span-1 flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="col-span-2 sm:col-span-1 flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-slate-300 font-bold uppercase">Diff</span>
                 <span
                   className={`text-base md:text-lg font-black ${
-                    filteredTotalDiff > 0 ? 'text-emerald-400' : filteredTotalDiff < 0 ? 'text-rose-400' : 'text-slate-300'
+                    filteredTotalDiff > 0
+                      ? 'text-emerald-400'
+                      : filteredTotalDiff < 0
+                      ? 'text-rose-400'
+                      : 'text-slate-300'
                   }`}
                 >
-                  {filteredTotalDiff > 0 ? `+${filteredTotalDiff.toLocaleString()}` : filteredTotalDiff.toLocaleString()}
+                  {filteredTotalDiff > 0
+                    ? `+${filteredTotalDiff.toLocaleString()}`
+                    : filteredTotalDiff.toLocaleString()}
                 </span>
               </div>
             </div>
@@ -1026,17 +1086,16 @@ export default function CuboidStockPage() {
 
         {/* 3. PRODUCT LIST CARD */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col w-full">
-
-          {/* Clean Responsive Filter Toolbar */}
           <div className="p-4 border-b border-slate-200 bg-slate-50/80 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
             <div className="flex items-center justify-between">
-              <h3 className="font-bold text-slate-900 text-xs md:text-sm uppercase tracking-wide flex items-center">
-                <span className="text-base mr-2">📋</span> CUBOID Warehouse Stock &amp; Difference
+              <h3 className="font-black text-slate-900 text-xs md:text-sm uppercase tracking-wide flex items-center gap-2">
+                <span>📋</span> CUBOID Warehouse Stock &amp; Difference
               </h3>
               {hasActiveTableFilters && (
                 <button
+                  type="button"
                   onClick={clearTableFilters}
-                  className="xl:hidden text-[11px] font-bold text-rose-600 hover:text-rose-700 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-200"
+                  className="xl:hidden text-[11px] font-bold text-rose-600 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-200 cursor-pointer"
                 >
                   Clear Filters
                 </button>
@@ -1049,11 +1108,11 @@ export default function CuboidStockPage() {
                 <button
                   type="button"
                   onClick={() => setIsProductDropdownOpen(!isProductDropdownOpen)}
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-bold text-slate-700 bg-white hover:border-emerald-500 transition-colors flex justify-between items-center shadow-xs"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-bold text-slate-700 bg-white hover:border-emerald-500 transition flex justify-between items-center shadow-2xs cursor-pointer"
                 >
                   <span className="truncate">
                     {selectedProducts.length === 0
-                      ? "All Products"
+                      ? 'All Products'
                       : `${selectedProducts.length} Selected`}
                   </span>
                   <span className="text-[10px] text-slate-400 ml-2">▼</span>
@@ -1067,16 +1126,23 @@ export default function CuboidStockPage() {
                     >
                       <input
                         type="checkbox"
-                        checked={selectedProducts.length === uniqueProductNames.length && uniqueProductNames.length > 0}
-                        onChange={() => {}}
-                        className="mr-2.5 accent-emerald-600 cursor-pointer"
+                        checked={
+                          selectedProducts.length === uniqueProductNames.length &&
+                          uniqueProductNames.length > 0
+                        }
+                        readOnly
+                        className="mr-2.5 accent-emerald-600 pointer-events-none"
                       />
-                      <span className="text-xs font-bold text-slate-800">Select All ({uniqueProductNames.length})</span>
+                      <span className="text-xs font-bold text-slate-800">
+                        Select All ({uniqueProductNames.length})
+                      </span>
                     </div>
                     {uniqueProductNames.length === 0 ? (
-                      <div className="p-3 text-xs text-slate-400 text-center">No products loaded</div>
+                      <div className="p-3 text-xs text-slate-400 text-center">
+                        No products loaded
+                      </div>
                     ) : (
-                      uniqueProductNames.map(name => (
+                      uniqueProductNames.map((name) => (
                         <div
                           key={name}
                           className="p-2.5 border-b border-slate-50 hover:bg-emerald-50/40 cursor-pointer flex items-center"
@@ -1085,10 +1151,12 @@ export default function CuboidStockPage() {
                           <input
                             type="checkbox"
                             checked={selectedProducts.includes(name)}
-                            onChange={() => {}}
-                            className="mr-2.5 accent-emerald-600 cursor-pointer shrink-0"
+                            readOnly
+                            className="mr-2.5 accent-emerald-600 shrink-0 pointer-events-none"
                           />
-                          <span className="text-xs font-medium text-slate-700 truncate">{name}</span>
+                          <span className="text-xs font-medium text-slate-700 truncate">
+                            {name}
+                          </span>
                         </div>
                       ))
                     )}
@@ -1096,29 +1164,32 @@ export default function CuboidStockPage() {
                 )}
               </div>
 
-              {/* Search Product Name */}
-              <input
-                type="text"
-                placeholder="Search Product / WH..."
-                value={filterProductName}
-                onChange={e => setFilterProductName(e.target.value)}
-                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-emerald-500 font-bold text-slate-700 shadow-xs"
-              />
+              <div className="relative w-full xl:w-44">
+                <Search
+                  size={13}
+                  className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                />
+                <input
+                  type="text"
+                  placeholder="Search Product / WH..."
+                  value={filterProductName}
+                  onChange={(e) => setFilterProductName(e.target.value)}
+                  className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-emerald-500 font-bold text-slate-700"
+                />
+              </div>
 
-              {/* Search Product Code */}
               <input
                 type="text"
                 placeholder="Code (e.g. 2303, 2306)..."
                 value={filterProductCode}
-                onChange={e => setFilterProductCode(e.target.value)}
-                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-emerald-500 font-bold text-slate-700 shadow-xs"
+                onChange={(e) => setFilterProductCode(e.target.value)}
+                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-emerald-500 font-bold text-slate-700"
               />
 
-              {/* Difference Filter */}
               <select
                 value={filterDiffMode}
-                onChange={e => setFilterDiffMode(e.target.value as any)}
-                className="w-full xl:w-40 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-emerald-500 font-bold text-slate-700 shadow-xs cursor-pointer"
+                onChange={(e) => setFilterDiffMode(e.target.value as any)}
+                className="w-full xl:w-40 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-emerald-500 font-bold text-slate-700 cursor-pointer"
               >
                 <option value="ALL">All Differences</option>
                 <option value="CHANGED">Changed Only (≠ 0)</option>
@@ -1129,8 +1200,9 @@ export default function CuboidStockPage() {
 
               {hasActiveTableFilters && (
                 <button
+                  type="button"
                   onClick={clearTableFilters}
-                  className="hidden xl:inline-flex items-center px-3 py-2 text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition-colors shrink-0"
+                  className="hidden xl:inline-flex items-center px-3 py-2 text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition shrink-0 cursor-pointer"
                 >
                   Clear
                 </button>
@@ -1138,27 +1210,40 @@ export default function CuboidStockPage() {
             </div>
           </div>
 
-          {/* Loading / Empty State */}
           {isLoading ? (
-            <div className="p-12 text-center flex justify-center"><Icons.Spinner /></div>
+            <div className="p-14 text-center flex flex-col items-center justify-center gap-2 text-slate-500">
+              <Loader2 size={26} className="animate-spin text-emerald-600" />
+              <span className="text-xs font-black uppercase tracking-wider">
+                Loading CUBOID warehouse stock...
+              </span>
+            </div>
           ) : filteredData.length === 0 ? (
-            <div className="p-12 text-center flex flex-col items-center justify-center">
-              <span className="text-4xl opacity-30 mb-2">📦</span>
+            <div className="p-14 text-center flex flex-col items-center justify-center">
+              <span className="text-4xl opacity-35 mb-2">📦</span>
               <p className="text-sm font-bold text-slate-500">
-                No CUBOID stock records found for <span className="text-emerald-700">{stockDateRangeLabel}</span>.
+                No CUBOID stock records found for{' '}
+                <span className="text-emerald-700">{stockDateRangeLabel}</span>.
               </p>
             </div>
           ) : (
             <>
-              {/* DESKTOP TABLE (Requested Column Structure) */}
-              <div className="hidden md:block w-full overflow-x-auto">
+              {/* DESKTOP TABLE */}
+              <div className="hidden md:block w-full overflow-x-auto custom-scrollbar">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-100 border-b border-slate-200 text-[10px] font-black text-slate-600 uppercase tracking-wider">
-                      <th className="py-3.5 px-3 w-14 text-center border-r border-slate-200/70">SL</th>
-                      <th className="py-3.5 px-3 w-28 text-center border-r border-slate-200/70">WH Code</th>
-                      <th className="py-3.5 px-3.5 w-60 border-r border-slate-200/70">Warehouse Name</th>
-                      <th className="py-3.5 px-3 w-28 text-center border-r border-slate-200/70">Product Code</th>
+                      <th className="py-3.5 px-3 w-14 text-center border-r border-slate-200/70">
+                        SL
+                      </th>
+                      <th className="py-3.5 px-3 w-28 text-center border-r border-slate-200/70">
+                        WH Code
+                      </th>
+                      <th className="py-3.5 px-3.5 w-60 border-r border-slate-200/70">
+                        Warehouse Name
+                      </th>
+                      <th className="py-3.5 px-3 w-28 text-center border-r border-slate-200/70">
+                        Product Code
+                      </th>
                       <th className="py-3.5 px-3.5 border-r border-slate-200/70">Product Name</th>
                       <th className="py-3.5 px-3.5 w-36 text-right border-r border-slate-200/70 bg-cyan-50/60 text-cyan-900">
                         <div>Opening Balance</div>
@@ -1172,7 +1257,9 @@ export default function CuboidStockPage() {
                           Closing ({closingDateLabel})
                         </div>
                       </th>
-                      <th className="py-3.5 px-4 w-32 text-right bg-slate-200/70 text-slate-800">Difference</th>
+                      <th className="py-3.5 px-4 w-32 text-right bg-slate-200/70 text-slate-800">
+                        Difference
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/70">
@@ -1192,16 +1279,23 @@ export default function CuboidStockPage() {
                           <td className="py-3 px-3 text-center border-r border-slate-200/50">
                             <span
                               className="inline-block text-[11px] font-mono font-bold text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded-md shadow-2xs"
-                              title={item.wh_list_text ? `WH Codes: ${item.wh_list_text}` : undefined}
+                              title={
+                                item.wh_list_text ? `WH Codes: ${item.wh_list_text}` : undefined
+                              }
                             >
                               {item.warehouse_code}
                             </span>
                           </td>
 
                           <td className="py-3 px-3.5 border-r border-slate-200/50">
-                            <p className="text-xs font-bold text-slate-800 leading-snug">{item.warehouse_name}</p>
+                            <p className="text-xs font-bold text-slate-800 leading-snug">
+                              {item.warehouse_name}
+                            </p>
                             {selectedWh === 'ALL_SUM' && item.wh_list_text && (
-                              <p className="text-[10px] text-slate-400 font-mono mt-0.5 truncate max-w-[220px]" title={`WH Codes: ${item.wh_list_text}`}>
+                              <p
+                                className="text-[10px] text-slate-400 font-mono mt-0.5 truncate max-w-[220px]"
+                                title={`WH Codes: ${item.wh_list_text}`}
+                              >
                                 {item.wh_list_text}
                               </p>
                             )}
@@ -1214,22 +1308,24 @@ export default function CuboidStockPage() {
                           </td>
 
                           <td className="py-3 px-3.5 border-r border-slate-200/50">
-                            <p className="font-bold text-slate-900 text-sm leading-snug">{item.product_name}</p>
+                            <p className="font-bold text-slate-900 text-sm leading-snug">
+                              {item.product_name}
+                            </p>
                           </td>
 
-                          <td className="py-3 px-3.5 text-right border-r border-slate-200/50 bg-cyan-50/20">
+                          <td className="py-3 px-3.5 text-right border-r border-slate-200/50 bg-cyan-50/20 tabular-nums">
                             <span className="text-sm font-bold text-slate-700">
                               {Number(item.opening_qty).toLocaleString()}
                             </span>
                           </td>
 
-                          <td className="py-3 px-3.5 text-right border-r border-slate-200/50 bg-emerald-50/25">
+                          <td className="py-3 px-3.5 text-right border-r border-slate-200/50 bg-emerald-50/25 tabular-nums">
                             <span className="text-base font-black text-emerald-700">
                               {Number(item.closing_qty).toLocaleString()}
                             </span>
                           </td>
 
-                          <td className="py-3 px-4 text-right">
+                          <td className="py-3 px-4 text-right tabular-nums">
                             {diff === 0 ? (
                               <span className="text-xs font-bold text-slate-400">0</span>
                             ) : (
@@ -1249,8 +1345,11 @@ export default function CuboidStockPage() {
                     })}
                   </tbody>
                   <tfoot>
-                    <tr className="bg-slate-900 text-white font-bold">
-                      <td colSpan={5} className="py-3 px-4 text-right text-xs uppercase tracking-wider text-slate-300">
+                    <tr className="bg-slate-900 text-white font-bold tabular-nums">
+                      <td
+                        colSpan={5}
+                        className="py-3 px-4 text-right text-xs uppercase tracking-wider text-slate-300"
+                      >
                         Total ({filteredData.length} Items)
                       </td>
                       <td className="py-3 px-3.5 text-right text-sm font-black text-cyan-300">
@@ -1261,10 +1360,16 @@ export default function CuboidStockPage() {
                       </td>
                       <td
                         className={`py-3 px-4 text-right text-base font-black ${
-                          filteredTotalDiff > 0 ? 'text-emerald-400' : filteredTotalDiff < 0 ? 'text-rose-400' : 'text-slate-300'
+                          filteredTotalDiff > 0
+                            ? 'text-emerald-400'
+                            : filteredTotalDiff < 0
+                            ? 'text-rose-400'
+                            : 'text-slate-300'
                         }`}
                       >
-                        {filteredTotalDiff > 0 ? `+${filteredTotalDiff.toLocaleString()}` : filteredTotalDiff.toLocaleString()}
+                        {filteredTotalDiff > 0
+                          ? `+${filteredTotalDiff.toLocaleString()}`
+                          : filteredTotalDiff.toLocaleString()}
                       </td>
                     </tr>
                   </tfoot>
@@ -1280,35 +1385,37 @@ export default function CuboidStockPage() {
                       key={`${item.key}-${idx}`}
                       className={`p-3.5 space-y-2.5 ${idx % 2 === 0 ? 'bg-white' : 'bg-blue-50/40'}`}
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                            <span className="text-[10px] font-black text-slate-400">#{idx + 1}</span>
-                            <span className="text-[10px] font-mono font-bold bg-white border border-slate-200 text-slate-700 px-1.5 py-0.5 rounded">
-                              WH: {item.warehouse_code}
-                            </span>
-                            <span className="text-[10px] font-mono font-bold bg-white border border-slate-200 text-indigo-700 px-1.5 py-0.5 rounded">
-                              Code: {item.product_code}
-                            </span>
-                          </div>
-                          <p className="font-bold text-slate-900 text-sm leading-snug break-words">
-                            {item.product_name}
-                          </p>
-                          <p className="text-[11px] font-semibold text-slate-600 truncate mt-0.5">
-                            🏢 {item.warehouse_name}
-                          </p>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                          <span className="text-[10px] font-black text-slate-400">#{idx + 1}</span>
+                          <span className="text-[10px] font-mono font-bold bg-white border border-slate-200 text-slate-700 px-1.5 py-0.5 rounded">
+                            WH: {item.warehouse_code}
+                          </span>
+                          <span className="text-[10px] font-mono font-bold bg-white border border-slate-200 text-indigo-700 px-1.5 py-0.5 rounded">
+                            Code: {item.product_code}
+                          </span>
                         </div>
+                        <p className="font-bold text-slate-900 text-sm leading-snug break-words">
+                          {item.product_name}
+                        </p>
+                        <p className="text-[11px] font-semibold text-slate-600 truncate mt-0.5">
+                          🏢 {item.warehouse_name}
+                        </p>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70">
+                      <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 tabular-nums">
                         <div className="bg-cyan-50/60 border border-cyan-100 rounded-xl px-2.5 py-1.5 text-center">
-                          <span className="block text-[9px] font-bold text-cyan-800 uppercase">Opening</span>
+                          <span className="block text-[9px] font-bold text-cyan-800 uppercase">
+                            Opening
+                          </span>
                           <span className="text-sm font-black text-slate-800">
                             {Number(item.opening_qty).toLocaleString()}
                           </span>
                         </div>
                         <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-2.5 py-1.5 text-center">
-                          <span className="block text-[9px] font-bold text-emerald-800 uppercase">CUBOID Qty</span>
+                          <span className="block text-[9px] font-bold text-emerald-800 uppercase">
+                            CUBOID Qty
+                          </span>
                           <span className="text-sm font-black text-emerald-700">
                             {Number(item.closing_qty).toLocaleString()}
                           </span>
@@ -1322,7 +1429,9 @@ export default function CuboidStockPage() {
                               : 'bg-slate-50 border-slate-200 text-slate-500'
                           }`}
                         >
-                          <span className="block text-[9px] font-bold uppercase opacity-80">Difference</span>
+                          <span className="block text-[9px] font-bold uppercase opacity-80">
+                            Difference
+                          </span>
                           <span className="text-sm font-black">
                             {diff > 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString()}
                           </span>
@@ -1332,20 +1441,35 @@ export default function CuboidStockPage() {
                   );
                 })}
 
-                {/* Mobile Total Footer */}
-                <div className="p-3.5 bg-slate-900 text-white grid grid-cols-3 gap-2 text-center">
+                <div className="p-3.5 bg-slate-900 text-white grid grid-cols-3 gap-2 text-center tabular-nums">
                   <div>
-                    <span className="block text-[9px] font-bold text-cyan-400 uppercase">Total Opening</span>
-                    <span className="text-sm font-black text-cyan-300">{filteredTotalOpening.toLocaleString()}</span>
+                    <span className="block text-[9px] font-bold text-cyan-400 uppercase">
+                      Total Opening
+                    </span>
+                    <span className="text-sm font-black text-cyan-300">
+                      {filteredTotalOpening.toLocaleString()}
+                    </span>
                   </div>
                   <div>
-                    <span className="block text-[9px] font-bold text-emerald-400 uppercase">Total Closing</span>
-                    <span className="text-sm font-black text-emerald-400">{filteredTotalClosing.toLocaleString()}</span>
+                    <span className="block text-[9px] font-bold text-emerald-400 uppercase">
+                      Total Closing
+                    </span>
+                    <span className="text-sm font-black text-emerald-400">
+                      {filteredTotalClosing.toLocaleString()}
+                    </span>
                   </div>
                   <div>
-                    <span className="block text-[9px] font-bold text-slate-300 uppercase">Total Diff</span>
-                    <span className={`text-sm font-black ${filteredTotalDiff >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                      {filteredTotalDiff > 0 ? `+${filteredTotalDiff.toLocaleString()}` : filteredTotalDiff.toLocaleString()}
+                    <span className="block text-[9px] font-bold text-slate-300 uppercase">
+                      Total Diff
+                    </span>
+                    <span
+                      className={`text-sm font-black ${
+                        filteredTotalDiff >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {filteredTotalDiff > 0
+                        ? `+${filteredTotalDiff.toLocaleString()}`
+                        : filteredTotalDiff.toLocaleString()}
                     </span>
                   </div>
                 </div>
@@ -1353,7 +1477,6 @@ export default function CuboidStockPage() {
             </>
           )}
         </div>
-
       </div>
     </div>
   );

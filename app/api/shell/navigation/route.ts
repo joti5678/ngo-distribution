@@ -36,16 +36,17 @@ export async function GET(req: NextRequest) {
     if (menusRes.error) throw menusRes.error;
     if (accessRes.error) throw accessRes.error;
 
-    const rawLogoText = String(brandRes.data?.settings?.logoText || '').trim();
-    const branding = rawLogoText
-      ? {
-          appName: rawLogoText,
-          logoText: rawLogoText.substring(0, 2).toUpperCase(),
-        }
-      : {
-          appName: 'Distribution System',
-          logoText: 'DS',
-        };
+    const designSettings = brandRes.data?.settings || {};
+    const rawLogoText = String(designSettings.logoText || '').trim();
+    const logoType = designSettings.logoType === 'image' ? 'image' : 'text';
+    const logoUrl = String(designSettings.logoUrl || '').trim();
+
+    const branding = {
+      appName: rawLogoText,
+      logoText: rawLogoText ? rawLogoText.substring(0, 2).toUpperCase() : '',
+      logoType,
+      logoUrl,
+    };
 
     const allMenus = menusRes.data || [];
     const allParents = allMenus.filter((m: any) => m.is_parent);

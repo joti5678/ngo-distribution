@@ -1,34 +1,46 @@
-"use client";
+'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
-import { Icons } from './../../components/Icons';
-import { createClient } from '@supabase/supabase-js';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  FileSpreadsheet,
+  FileText,
+  GitCompare,
+  Loader2,
+  RefreshCw,
+  Search,
+  XCircle,
+} from 'lucide-react';
 
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
-
-// Extract YYYY-MM-DD without timezone shifting
-const extractYYYYMMDD = (dateString: string): string => {
+const toGmt6DateKey = (dateString: string): string => {
   if (!dateString) return '';
-  const match = String(dateString).match(/^\d{4}-\d{2}-\d{2}/);
-  return match ? match[0] : String(dateString).substring(0, 10);
+  const str = String(dateString).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const dt = new Date(str);
+  if (isNaN(dt.getTime())) {
+    const match = str.match(/^\d{4}-\d{2}-\d{2}/);
+    return match ? match[0] : str.substring(0, 10);
+  }
+  const shifted = new Date(dt.getTime() + 6 * 60 * 60 * 1000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
 };
 
-// Format YYYY-MM-DD as DD.MM.YYYY
 const formatDisplayDate = (dateStr: string): string => {
   if (!dateStr) return '';
-  const clean = extractYYYYMMDD(dateStr);
+  const clean = String(dateStr).split('T')[0];
   const [y, m, d] = clean.split('-');
   return y && m && d ? `${d}.${m}.${y}` : clean;
 };
 
-// Normalize product code for matching (handles spaces, casing, and leading zeros on numeric codes)
 const normalizeProductKey = (code: any): string => {
   const cleaned = String(code || '').trim().toLowerCase();
   if (!cleaned) return '';
@@ -61,7 +73,7 @@ export default function StockComparisonPage() {
   const [productsById, setProductsById] = useState<AnyDict>({});
   const [recentDates, setRecentDates] = useState<string[]>([]);
 
-  // Main Filters (Single Date + Warehouse)
+  // Main Filters
   const [selectedWh, setSelectedWh] = useState('ALL_SUM');
   const [stockDate, setStockDate] = useState('');
   const [showZeroRows, setShowZeroRows] = useState(false);
@@ -81,24 +93,17 @@ export default function StockComparisonPage() {
   const [rawTxnRows, setRawTxnRows] = useState<any[]>([]);
   const [comparisonData, setComparisonData] = useState<any[]>([]);
 
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
-  const [msg, setMsg] = useState({ text: '', type: '' });
-
-  // Deduplicate product names for multi-select dropdown
-  const uniqueNameDict: BoolDict = {};
-  comparisonData.forEach(item => {
-    const label = item.display_product_name;
-    if (label && label !== '-') uniqueNameDict[label] = true;
+  const [msg, setMsg] = useState<{ text: string; type: 'success' | 'error' | '' }>({
+    text: '',
+    type: '',
   });
-  const uniqueProductNames = Object.keys(uniqueNameDict).sort();
 
-  useEffect(() => {
-    const today = new Date();
-    const todayStr = new Date(today.getTime() - today.getTimezoneOffset() * 60000).toISOString().split('T')[0];
-    setStockDate(todayStr);
-    fetchInitialMetadata(todayStr);
-  }, []);
+  const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
+    setMsg({ text, type });
+    setTimeout(() => setMsg({ text: '', type: '' }), 4500);
+  };
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -106,253 +111,10 @@ export default function StockComparisonPage() {
         setIsProductDropdownOpen(false);
       }
     }
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
-    setMsg({ text, type });
-    setTimeout(() => setMsg({ text: '', type: '' }), 4500);
-  };
-
-  // Batch fetch: donor_warehouse_stock for a single closing date
-  const fetchAllCuboidForDate = async (targetDate: string) => {
-    if (!targetDate) return [];
-    const allRows: any[] = [];
-    const batchSize = 1000;
-    let from = 0;
-    let hasMore = true;
-
-    while (hasMore) {
-      const { data, error } = await supabase
-        .from('donor_warehouse_stock')
-        .select('id, warehouse_code, warehouse_name, product_code, product_name, quantity, stock_date')
-        .eq('stock_date', targetDate)
-        .range(from, from + batchSize - 1);
-
-      if (error) throw error;
-      if (data && data.length > 0) {
-        allRows.push(...data);
-        from += batchSize;
-        if (data.length < batchSize) hasMore = false;
-      } else {
-        hasMore = false;
-      }
-    }
-    return allRows;
-  };
-
-  // Batch fetch: inventory records for assigned warehouses
-  const fetchAllInventory = async (whIds: string[]) => {
-    if (whIds.length === 0) return [];
-    const allRows: any[] = [];
-    const batchSize = 1000;
-    let from = 0;
-    let hasMore = true;
-
-    while (hasMore) {
-      const { data, error } = await supabase
-        .from('inventory')
-        .select('warehouse_id, product_id, quantity')
-        .in('warehouse_id', whIds)
-        .range(from, from + batchSize - 1);
-
-      if (error) throw error;
-      if (data && data.length > 0) {
-        allRows.push(...data);
-        from += batchSize;
-        if (data.length < batchSize) hasMore = false;
-      } else {
-        hasMore = false;
-      }
-    }
-    return allRows;
-  };
-
-  // Batch fetch: inventory_transactions up to the selected closing date
-  const fetchAllTransactionsUpToDate = async (whIds: string[], targetDate: string) => {
-    if (whIds.length === 0 || !targetDate) return [];
-    const allRows: any[] = [];
-    const batchSize = 1000;
-    let from = 0;
-    let hasMore = true;
-
-    while (hasMore) {
-      const { data, error } = await supabase
-        .from('inventory_transactions')
-        .select('warehouse_id, product_id, transaction_type, quantity, created_at')
-        .in('warehouse_id', whIds)
-        .lte('created_at', `${targetDate}T23:59:59.999Z`)
-        .range(from, from + batchSize - 1);
-
-      if (error) throw error;
-      if (data && data.length > 0) {
-        allRows.push(...data);
-        from += batchSize;
-        if (data.length < batchSize) hasMore = false;
-      } else {
-        hasMore = false;
-      }
-    }
-    return allRows;
-  };
-
-  const fetchInitialMetadata = async (defaultDate: string) => {
-    setIsLoading(true);
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-
-      const sessionStr = localStorage.getItem('user_session');
-      const sessionUser = sessionStr ? JSON.parse(sessionStr) : null;
-
-      let profile: any = null;
-      if (user?.id) {
-        const { data } = await supabase
-          .from('profiles')
-          .select('role, assigned_wh_ids, user_roles(role_name)')
-          .eq('id', user.id)
-          .single();
-        profile = data;
-      }
-
-      const roleData: any = profile?.user_roles;
-      const roleName = String(
-        roleData?.role_name ||
-          profile?.role ||
-          sessionUser?.user_roles?.role_name ||
-          sessionUser?.role ||
-          ''
-      ).toUpperCase();
-      const isSuperAdmin =
-        roleName.includes('SUPER ADMIN') || roleName === 'ADMIN' || roleName.includes('WEB ADMIN');
-
-      let rawIds = sessionUser?.assigned_wh_ids ?? profile?.assigned_wh_ids;
-      if (!rawIds && user?.id) {
-        const { data: uData } = await supabase.from('users').select('assigned_wh_ids').eq('id', user.id).single();
-        if (uData?.assigned_wh_ids) rawIds = uData.assigned_wh_ids;
-      }
-      if (!rawIds && user?.user_metadata?.assigned_wh_ids) {
-        rawIds = user.user_metadata.assigned_wh_ids;
-      }
-
-      let assignedIds: string[] = [];
-      if (typeof rawIds === 'string') {
-        try {
-          assignedIds = JSON.parse(rawIds);
-        } catch {
-          assignedIds = rawIds.split(',');
-        }
-      } else if (Array.isArray(rawIds)) {
-        assignedIds = rawIds;
-      } else if (rawIds && typeof rawIds === 'object') {
-        assignedIds = Object.values(rawIds);
-      }
-      assignedIds = assignedIds.map(id => String(id).trim()).filter(Boolean);
-
-      const [whRes, mapRes, prodRes, recentCuboidRes] = await Promise.all([
-        supabase.from('warehouses').select('id, name, code').order('name'),
-        supabase.from('warehouse_mappings').select('system_wh_id, donor_wh_code, donor_wh_name'),
-        supabase.from('products').select('id, name, code, unit_type, product_type, status'),
-        supabase
-          .from('donor_warehouse_stock')
-          .select('warehouse_code, warehouse_name, stock_date')
-          .order('stock_date', { ascending: false })
-          .limit(1000)
-      ]);
-
-      const allSysWhs = whRes.data || [];
-      const mySysWhs = isSuperAdmin
-        ? allSysWhs
-        : allSysWhs.filter((w: any) => assignedIds.includes(String(w.id).trim()));
-
-      const mapRows = mapRes.data || [];
-
-      // Build unified warehouse list linking system WH -> donor_wh_codes (with code fallback)
-      const unifiedList: UnifiedWhOption[] = [];
-      const claimedDonorCodeDict: BoolDict = {};
-
-      mySysWhs.forEach((w: any) => {
-        const sysId = String(w.id).trim();
-        const sysCode = String(w.code || '').trim();
-        const sysName = String(w.name || sysCode || 'Unknown Warehouse').trim();
-
-        const donorCodeDict: BoolDict = {};
-        mapRows.forEach((m: any) => {
-          if (String(m.system_wh_id || '').trim() === sysId && m.donor_wh_code) {
-            const dc = String(m.donor_wh_code).trim();
-            donorCodeDict[dc] = true;
-            claimedDonorCodeDict[normalizeWhCode(dc)] = true;
-          }
-        });
-
-        // Always include system WH code as fallback link if no explicit mapping exists
-        if (Object.keys(donorCodeDict).length === 0 && sysCode) {
-          donorCodeDict[sysCode] = true;
-          claimedDonorCodeDict[normalizeWhCode(sysCode)] = true;
-        } else if (sysCode) {
-          claimedDonorCodeDict[normalizeWhCode(sysCode)] = true;
-        }
-
-        const donorCodes = Object.keys(donorCodeDict);
-        unifiedList.push({
-          key: `SYS__${sysId}`,
-          system_wh_id: sysId,
-          code: sysCode || donorCodes[0] || 'N/A',
-          name: sysName,
-          donor_codes: donorCodes
-        });
-      });
-
-      // Extract recent CUBOID dates + any unmapped CUBOID warehouses (for Super Admin)
-      const dateDict: BoolDict = {};
-      const unmappedCuboidDict: AnyDict = {};
-
-      (recentCuboidRes.data || []).forEach((r: any) => {
-        if (r.stock_date) {
-          const d = extractYYYYMMDD(r.stock_date);
-          if (d) dateDict[d] = true;
-        }
-        if (isSuperAdmin && r.warehouse_code) {
-          const rawCode = String(r.warehouse_code).trim();
-          const normCode = normalizeWhCode(rawCode);
-          if (normCode && !claimedDonorCodeDict[normCode] && !unmappedCuboidDict[normCode]) {
-            unmappedCuboidDict[normCode] = {
-              key: `CUBOID__${rawCode}`,
-              system_wh_id: null,
-              code: rawCode,
-              name: String(r.warehouse_name || rawCode).trim(),
-              donor_codes: [rawCode]
-            };
-          }
-        }
-      });
-
-      Object.values(unmappedCuboidDict).forEach((u: any) => unifiedList.push(u));
-      unifiedList.sort((a, b) => a.name.localeCompare(b.name));
-
-      const sortedDates = Object.keys(dateDict).sort((a, b) => b.localeCompare(a)).slice(0, 7);
-
-      const pDict: AnyDict = {};
-      (prodRes.data || []).forEach((p: any) => {
-        pDict[String(p.id)] = p;
-      });
-
-      setWarehouseOptions(unifiedList);
-      setProductsById(pDict);
-      setRecentDates(sortedDates);
-
-      const initialDate = dateDict[defaultDate] ? defaultDate : (sortedDates[0] || defaultDate);
-      setStockDate(initialDate);
-
-      await loadComparisonData(initialDate, 'ALL_SUM', unifiedList, pDict, false);
-    } catch (err: any) {
-      console.error("Error loading initial comparison metadata:", err);
-      showMessage(`Failed to initialize: ${err.message || 'Unknown error'}`, "error");
-    }
-    setIsLoading(false);
-  };
-
-  // Core comparison engine: CUBOID Stock vs Our WH Stock for a single date
   const buildComparisonData = (
     cuboidRows: any[],
     invRows: any[],
@@ -366,10 +128,7 @@ export default function StockComparisonPage() {
     const isSum = whSelection === 'ALL_SUM';
     const isSep = whSelection === 'ALL_SEP';
 
-    const targetWhList = (isSum || isSep)
-      ? whOpts
-      : whOpts.filter(w => w.key === whSelection);
-
+    const targetWhList = isSum || isSep ? whOpts : whOpts.filter((w) => w.key === whSelection);
     const results: any[] = [];
 
     const compareScope = (
@@ -380,9 +139,8 @@ export default function StockComparisonPage() {
       scopedInv: any[],
       scopedTxns: any[]
     ) => {
-      // 1. Aggregate CUBOID stock by normalized product code
       const cuboidMap: AnyDict = {};
-      scopedCuboid.forEach(r => {
+      scopedCuboid.forEach((r) => {
         const rawCode = String(r.product_code || '').trim();
         const pKey = normalizeProductKey(rawCode);
         if (!pKey) return;
@@ -397,7 +155,7 @@ export default function StockComparisonPage() {
             code: rawCode,
             name: String(r.product_name || rawCode).trim(),
             qty,
-            wh_codes_dict: whSet
+            wh_codes_dict: whSet,
           };
         } else {
           cuboidMap[pKey].qty += qty;
@@ -405,9 +163,7 @@ export default function StockComparisonPage() {
         }
       });
 
-      // 2. Aggregate Our WH stock (closing balance up to targetDate) by normalized product code
       const ourMap: AnyDict = {};
-
       const ensureOurProd = (productId: string) => {
         const prod = pDict[String(productId)];
         if (!prod) return null;
@@ -421,18 +177,18 @@ export default function StockComparisonPage() {
             name: String(prod.name || rawCode).trim(),
             unit: prod.unit_type || '',
             status: prod.status || 'Active',
-            qty: 0
+            qty: 0,
           };
         }
         return ourMap[pKey];
       };
 
-      scopedInv.forEach(inv => {
+      scopedInv.forEach((inv) => {
         ensureOurProd(inv.product_id);
       });
 
-      scopedTxns.forEach(t => {
-        const txnDateStr = extractYYYYMMDD(t.created_at);
+      scopedTxns.forEach((t) => {
+        const txnDateStr = toGmt6DateKey(t.created_at);
         if (txnDateStr > targetDate) return;
 
         const rec = ensureOurProd(t.product_id);
@@ -446,25 +202,24 @@ export default function StockComparisonPage() {
         }
       });
 
-      // 3. Union of all product keys from both CUBOID and Our WH
       const allKeyDict: BoolDict = {};
-      Object.keys(cuboidMap).forEach(k => { allKeyDict[k] = true; });
-      Object.keys(ourMap).forEach(k => { allKeyDict[k] = true; });
+      Object.keys(cuboidMap).forEach((k) => {
+        allKeyDict[k] = true;
+      });
+      Object.keys(ourMap).forEach((k) => {
+        allKeyDict[k] = true;
+      });
 
-      Object.keys(allKeyDict).forEach(pKey => {
+      Object.keys(allKeyDict).forEach((pKey) => {
         const cRec = cuboidMap[pKey];
         const oRec = ourMap[pKey];
-
         const hasCuboid = Boolean(cRec);
         const hasOur = Boolean(oRec);
 
         const cuboidQty = hasCuboid ? Number(cRec.qty) || 0 : 0;
         const ourQty = hasOur ? Number(oRec.qty) || 0 : 0;
 
-        // Hide rows that are 0 on both sides unless "Show 0-Balance Items" is enabled
-        if (!includeZeroRows && cuboidQty === 0 && ourQty === 0) {
-          return;
-        }
+        if (!includeZeroRows && cuboidQty === 0 && ourQty === 0) return;
 
         const difference = ourQty - cuboidQty;
         let status = 'MATCHED';
@@ -496,71 +251,55 @@ export default function StockComparisonPage() {
           difference,
           status,
           sort_code: primaryCode,
-          display_product_name: displayProductName
+          display_product_name: displayProductName,
         });
       });
     };
 
     if (isSum) {
-      // Combine all allowed warehouses
       const allowedDonorDict: BoolDict = {};
       const allowedSysIdDict: BoolDict = {};
 
-      targetWhList.forEach(w => {
+      targetWhList.forEach((w) => {
         if (w.system_wh_id) allowedSysIdDict[w.system_wh_id] = true;
-        w.donor_codes.forEach(dc => {
+        w.donor_codes.forEach((dc) => {
           allowedDonorDict[normalizeWhCode(dc)] = true;
         });
       });
 
-      const scopedCuboid = cuboidRows.filter(r => allowedDonorDict[normalizeWhCode(r.warehouse_code)]);
-      const scopedInv = invRows.filter(r => allowedSysIdDict[String(r.warehouse_id)]);
-      const scopedTxns = txnRows.filter(r => allowedSysIdDict[String(r.warehouse_id)]);
+      const scopedCuboid = cuboidRows.filter((r) => allowedDonorDict[normalizeWhCode(r.warehouse_code)]);
+      const scopedInv = invRows.filter((r) => allowedSysIdDict[String(r.warehouse_id)]);
+      const scopedTxns = txnRows.filter((r) => allowedSysIdDict[String(r.warehouse_id)]);
 
-      compareScope(
-        'ALL_SUM',
-        'ALL',
-        'All Warehouses (Sum)',
-        scopedCuboid,
-        scopedInv,
-        scopedTxns
-      );
+      compareScope('ALL_SUM', 'ALL', 'All Warehouses (Sum)', scopedCuboid, scopedInv, scopedTxns);
     } else {
-      // Specific warehouse OR All Warehouses (Separate)
-      targetWhList.forEach(wh => {
+      targetWhList.forEach((wh) => {
         const whDonorDict: BoolDict = {};
-        wh.donor_codes.forEach(dc => {
+        wh.donor_codes.forEach((dc) => {
           whDonorDict[normalizeWhCode(dc)] = true;
         });
 
-        const scopedCuboid = cuboidRows.filter(r => whDonorDict[normalizeWhCode(r.warehouse_code)]);
+        const scopedCuboid = cuboidRows.filter((r) => whDonorDict[normalizeWhCode(r.warehouse_code)]);
         const scopedInv = wh.system_wh_id
-          ? invRows.filter(r => String(r.warehouse_id) === wh.system_wh_id)
+          ? invRows.filter((r) => String(r.warehouse_id) === wh.system_wh_id)
           : [];
         const scopedTxns = wh.system_wh_id
-          ? txnRows.filter(r => String(r.warehouse_id) === wh.system_wh_id)
+          ? txnRows.filter((r) => String(r.warehouse_id) === wh.system_wh_id)
           : [];
 
-        if (scopedCuboid.length === 0 && scopedInv.length === 0 && scopedTxns.length === 0) {
-          return;
-        }
-
-        compareScope(
-          wh.key,
-          wh.code,
-          wh.name,
-          scopedCuboid,
-          scopedInv,
-          scopedTxns
-        );
+        if (scopedCuboid.length === 0 && scopedInv.length === 0 && scopedTxns.length === 0) return;
+        compareScope(wh.key, wh.code, wh.name, scopedCuboid, scopedInv, scopedTxns);
       });
     }
 
-    // Sort by Warehouse Code, then Product Code (natural numeric order)
     results.sort((a, b) => {
-      const whCmp = String(a.wh_code || '').localeCompare(String(b.wh_code || ''), undefined, { numeric: true });
+      const whCmp = String(a.wh_code || '').localeCompare(String(b.wh_code || ''), undefined, {
+        numeric: true,
+      });
       if (whCmp !== 0) return whCmp;
-      return String(a.sort_code || '').localeCompare(String(b.sort_code || ''), undefined, { numeric: true });
+      return String(a.sort_code || '').localeCompare(String(b.sort_code || ''), undefined, {
+        numeric: true,
+      });
     });
 
     setComparisonData(results);
@@ -575,21 +314,28 @@ export default function StockComparisonPage() {
     includeZero = showZeroRows
   ) => {
     if (!targetDate) {
-      showMessage("Please select a date first.", "error");
+      showMessage('Please select a closing date first.', 'error');
       return;
     }
 
     setIsLoading(true);
     try {
-      const sysWhIds = currentWhOpts
-        .map(w => w.system_wh_id)
-        .filter((id): id is string => Boolean(id));
+      const res = await fetch(
+        `/api/automation/stock-analytics?mode=comparison_data&date=${encodeURIComponent(
+          targetDate
+        )}`,
+        { cache: 'no-store' }
+      );
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load stock comparison data.');
 
-      const [cuboidRows, invRows, txnRows] = await Promise.all([
-        fetchAllCuboidForDate(targetDate),
-        fetchAllInventory(sysWhIds),
-        fetchAllTransactionsUpToDate(sysWhIds, targetDate)
-      ]);
+      const cuboidRows = data.cuboid_rows || [];
+      const invRows = data.inv_rows || [];
+      const txnRows = data.txn_rows || [];
 
       setRawCuboidRows(cuboidRows);
       setRawInvRows(invRows);
@@ -607,14 +353,65 @@ export default function StockComparisonPage() {
       );
 
       if (cuboidRows.length === 0 && txnRows.length === 0) {
-        showMessage(`No CUBOID or internal stock found for ${formatDisplayDate(targetDate)}.`, "error");
+        showMessage(
+          `No CUBOID or internal stock found for ${formatDisplayDate(targetDate)}.`,
+          'error'
+        );
       }
     } catch (err: any) {
-      console.error("Error loading comparison data:", err);
-      showMessage(`Error loading data: ${err.message || 'Unknown error'}`, "error");
+      showMessage(err?.message || 'Error loading comparison data.', 'error');
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
+
+  useEffect(() => {
+    const init = async () => {
+      setIsLoading(true);
+      try {
+        const res = await fetch('/api/automation/stock-analytics?mode=comparison_meta', {
+          cache: 'no-store',
+        });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to initialize stock comparison.');
+
+        const whOpts: UnifiedWhOption[] = data.warehouse_options || [];
+        const pDict: AnyDict = data.products_by_id || {};
+        const dates: string[] = data.recent_dates || [];
+        const todayStr: string = data.today_gmt6 || '';
+        const initialDate = dates.includes(todayStr) ? todayStr : dates[0] || todayStr;
+
+        setWarehouseOptions(whOpts);
+        setProductsById(pDict);
+        setRecentDates(dates);
+        setStockDate(initialDate);
+
+        if (initialDate) {
+          await loadComparisonData(initialDate, 'ALL_SUM', whOpts, pDict, false);
+        } else {
+          setIsLoading(false);
+        }
+      } catch (err: any) {
+        showMessage(err?.message || 'Unable to initialize comparison page.', 'error');
+        setIsLoading(false);
+      }
+    };
+    init();
+  }, []);
+
+  const uniqueProductNames = useMemo(() => {
+    const set = new Set<string>();
+    comparisonData.forEach((item) => {
+      if (item.display_product_name && item.display_product_name !== '-') {
+        set.add(item.display_product_name);
+      }
+    });
+    return Array.from(set).sort();
+  }, [comparisonData]);
 
   const handleApplyFilters = () => {
     loadComparisonData(stockDate, selectedWh);
@@ -654,11 +451,9 @@ export default function StockComparisonPage() {
   };
 
   const handleProductSelect = (productName: string) => {
-    if (selectedProducts.includes(productName)) {
-      setSelectedProducts(selectedProducts.filter(p => p !== productName));
-    } else {
-      setSelectedProducts([...selectedProducts, productName]);
-    }
+    setSelectedProducts((prev) =>
+      prev.includes(productName) ? prev.filter((p) => p !== productName) : [...prev, productName]
+    );
   };
 
   const handleSelectAllProducts = () => {
@@ -690,40 +485,38 @@ export default function StockComparisonPage() {
     return status;
   };
 
-  // Client-side filtering
-  const filteredData = comparisonData.filter(item => {
-    const matchSelectedProd =
-      selectedProducts.length === 0 || selectedProducts.includes(item.display_product_name);
-
+  const filteredData = useMemo(() => {
     const q = filterSearch.trim().toLowerCase();
-    const matchSearch =
-      !q ||
-      String(item.cuboid_product_name || '').toLowerCase().includes(q) ||
-      String(item.wh_product_name || '').toLowerCase().includes(q) ||
-      String(item.wh_name || '').toLowerCase().includes(q) ||
-      String(item.wh_code || '').toLowerCase().includes(q);
-
     const codeQueries = filterProductCode
       .toLowerCase()
       .split(',')
-      .map(s => s.trim())
+      .map((s) => s.trim())
       .filter(Boolean);
-    const matchCode =
-      codeQueries.length === 0 ||
-      codeQueries.some(
-        c =>
-          String(item.cuboid_product_code || '').toLowerCase().includes(c) ||
-          String(item.wh_product_code || '').toLowerCase().includes(c)
-      );
 
-    let matchStatus = true;
-    if (filterStatus === 'ISSUES_ONLY') matchStatus = item.status !== 'MATCHED';
-    else if (filterStatus !== 'ALL') matchStatus = item.status === filterStatus;
+    return comparisonData.filter((item) => {
+      const matchSelectedProd =
+        selectedProducts.length === 0 || selectedProducts.includes(item.display_product_name);
+      const matchSearch =
+        !q ||
+        String(item.cuboid_product_name || '').toLowerCase().includes(q) ||
+        String(item.wh_product_name || '').toLowerCase().includes(q) ||
+        String(item.wh_name || '').toLowerCase().includes(q) ||
+        String(item.wh_code || '').toLowerCase().includes(q);
+      const matchCode =
+        codeQueries.length === 0 ||
+        codeQueries.some(
+          (c) =>
+            String(item.cuboid_product_code || '').toLowerCase().includes(c) ||
+            String(item.wh_product_code || '').toLowerCase().includes(c)
+        );
+      let matchStatus = true;
+      if (filterStatus === 'ISSUES_ONLY') matchStatus = item.status !== 'MATCHED';
+      else if (filterStatus !== 'ALL') matchStatus = item.status === filterStatus;
 
-    return matchSelectedProd && matchSearch && matchCode && matchStatus;
-  });
+      return matchSelectedProd && matchSearch && matchCode && matchStatus;
+    });
+  }, [comparisonData, selectedProducts, filterSearch, filterProductCode, filterStatus]);
 
-  // Live filtered summary counts
   let matchedCount = 0;
   let mismatchedCount = 0;
   let missingInCuboidCount = 0;
@@ -731,12 +524,11 @@ export default function StockComparisonPage() {
   let totalCuboidQty = 0;
   let totalOurWhQty = 0;
 
-  filteredData.forEach(item => {
+  filteredData.forEach((item) => {
     if (item.status === 'MATCHED') matchedCount++;
     else if (item.status === 'MISMATCHED') mismatchedCount++;
     else if (item.status === 'MISSING_IN_CUBOID') missingInCuboidCount++;
     else if (item.status === 'MISSING_IN_OUR_WH') missingInOurWhCount++;
-
     totalCuboidQty += Number(item.cuboid_stock) || 0;
     totalOurWhQty += Number(item.our_wh_stock) || 0;
   });
@@ -744,7 +536,7 @@ export default function StockComparisonPage() {
   const totalNetDiff = totalOurWhQty - totalCuboidQty;
   const formattedDate = formatDisplayDate(stockDate);
 
-  // Interactive Excel Export (All 12 columns, Row 1 Header, AutoFilter, Zebra Rows, Cell Borders, Text Wrap, SUBTOTAL)
+  // ExcelJS Export (All 12 Columns, Row 1 Header, AutoFilter, SUBTOTAL)
   const handleExportExcel = async () => {
     if (filteredData.length === 0) return;
     setIsExportingExcel(true);
@@ -761,22 +553,22 @@ export default function StockComparisonPage() {
           orientation: 'landscape',
           fitToPage: true,
           fitToWidth: 1,
-          fitToHeight: 0
-        }
+          fitToHeight: 0,
+        },
       });
 
       const thinBorder: any = {
         top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
         left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
         bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        right: { style: 'thin', color: { argb: 'FFCBD5E1' } }
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
       };
 
       const headerBorder: any = {
         top: { style: 'medium', color: { argb: 'FF0F172A' } },
         left: { style: 'thin', color: { argb: 'FF334155' } },
         bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
-        right: { style: 'thin', color: { argb: 'FF334155' } }
+        right: { style: 'thin', color: { argb: 'FF334155' } },
       };
 
       sheet.columns = [
@@ -791,10 +583,9 @@ export default function StockComparisonPage() {
         { key: 'cuboid_stock', width: 15 },
         { key: 'our_wh_stock', width: 15 },
         { key: 'difference', width: 14 },
-        { key: 'status', width: 20 }
+        { key: 'status', width: 20 },
       ];
 
-      // Row 1: Direct Table Header
       const headerRow = sheet.addRow([
         'SL',
         'Date',
@@ -807,7 +598,7 @@ export default function StockComparisonPage() {
         'CUBOID Stock',
         'Our WH Stock',
         'Difference',
-        'Status'
+        'Status',
       ]);
       headerRow.height = 32;
 
@@ -828,7 +619,7 @@ export default function StockComparisonPage() {
               : colNumber >= 9 && colNumber <= 11
               ? 'right'
               : 'center',
-          wrapText: true
+          wrapText: true,
         };
       });
 
@@ -852,14 +643,13 @@ export default function StockComparisonPage() {
           cuboidVal,
           ourVal,
           { formula: `J${currentRowNum}-I${currentRowNum}`, result: diffVal },
-          statusText
+          statusText,
         ]);
 
         const whLines = Math.ceil(String(item.wh_name || '').length / 28);
         const cLines = Math.ceil(String(item.cuboid_product_name || '').length / 28);
         const oLines = Math.ceil(String(item.wh_product_name || '').length / 28);
-        const maxLines = Math.max(1, whLines, cLines, oLines);
-        dataRow.height = Math.max(24, maxLines * 16 + 8);
+        dataRow.height = Math.max(24, Math.max(1, whLines, cLines, oLines) * 16 + 8);
 
         const isEven = idx % 2 === 0;
         const baseBg = isEven ? 'FFFFFFFF' : 'FFF1F5F9';
@@ -881,17 +671,22 @@ export default function StockComparisonPage() {
 
         dataRow.eachCell((cell, colNumber) => {
           cell.border = thinBorder;
-
           let bg = baseBg;
           if (colNumber === 9) bg = cuboidBg;
           else if (colNumber === 10) bg = ourBg;
-          else if (colNumber === 11) bg = diffVal === 0 ? baseBg : diffVal > 0 ? 'FFFFFBEB' : 'FFFFF1F2';
+          else if (colNumber === 11)
+            bg = diffVal === 0 ? baseBg : diffVal > 0 ? 'FFFFFBEB' : 'FFFFF1F2';
           else if (colNumber === 12) bg = statusBg;
 
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
 
           if (colNumber === 1 || colNumber === 2) {
-            cell.font = { name: 'Calibri', size: 10, bold: colNumber === 2, color: { argb: 'FF475569' } };
+            cell.font = {
+              name: 'Calibri',
+              size: 10,
+              bold: colNumber === 2,
+              color: { argb: 'FF475569' },
+            };
             cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
           } else if (colNumber === 3 || colNumber === 5 || colNumber === 7) {
             cell.font = { name: 'Consolas', size: 10, bold: true, color: { argb: 'FF334155' } };
@@ -905,9 +700,13 @@ export default function StockComparisonPage() {
               name: 'Calibri',
               size: 10,
               bold: !isMissing,
-              color: { argb: isMissing ? 'FF94A3B8' : 'FF0F172A' }
+              color: { argb: isMissing ? 'FF94A3B8' : 'FF0F172A' },
             };
-            cell.alignment = { vertical: 'middle', horizontal: isMissing ? 'center' : 'left', wrapText: true };
+            cell.alignment = {
+              vertical: 'middle',
+              horizontal: isMissing ? 'center' : 'left',
+              wrapText: true,
+            };
           } else if (colNumber === 9) {
             cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF047857' } };
             cell.alignment = { vertical: 'middle', horizontal: 'right', wrapText: true };
@@ -929,10 +728,9 @@ export default function StockComparisonPage() {
       });
 
       const lastDataRowIdx = firstDataRowIdx + filteredData.length - 1;
-
       sheet.autoFilter = {
         from: { row: 1, column: 1 },
-        to: { row: lastDataRowIdx, column: 12 }
+        to: { row: lastDataRowIdx, column: 12 },
       };
 
       const totalRow = sheet.addRow([
@@ -944,10 +742,19 @@ export default function StockComparisonPage() {
         '',
         '',
         '',
-        { formula: `SUBTOTAL(9,I${firstDataRowIdx}:I${lastDataRowIdx})`, result: totalCuboidQty },
-        { formula: `SUBTOTAL(9,J${firstDataRowIdx}:J${lastDataRowIdx})`, result: totalOurWhQty },
-        { formula: `SUBTOTAL(9,K${firstDataRowIdx}:K${lastDataRowIdx})`, result: totalNetDiff },
-        ''
+        {
+          formula: `SUBTOTAL(9,I${firstDataRowIdx}:I${lastDataRowIdx})`,
+          result: totalCuboidQty,
+        },
+        {
+          formula: `SUBTOTAL(9,J${firstDataRowIdx}:J${lastDataRowIdx})`,
+          result: totalOurWhQty,
+        },
+        {
+          formula: `SUBTOTAL(9,K${firstDataRowIdx}:K${lastDataRowIdx})`,
+          result: totalNetDiff,
+        },
+        '',
       ]);
       const totalRowNum = totalRow.number;
       sheet.mergeCells(`A${totalRowNum}:H${totalRowNum}`);
@@ -978,7 +785,9 @@ export default function StockComparisonPage() {
         name: 'Calibri',
         size: 11,
         bold: true,
-        color: { argb: totalNetDiff === 0 ? 'FF34D399' : totalNetDiff > 0 ? 'FFFBBF24' : 'FFFB7185' }
+        color: {
+          argb: totalNetDiff === 0 ? 'FF34D399' : totalNetDiff > 0 ? 'FFFBBF24' : 'FFFB7185',
+        },
       };
       totalDiffCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
       totalDiffCell.alignment = { vertical: 'middle', horizontal: 'right' };
@@ -992,40 +801,41 @@ export default function StockComparisonPage() {
       const whFileLabel =
         selectedWh === 'ALL_SUM' || selectedWh === 'ALL_SEP'
           ? selectedWh
-          : (warehouseOptions.find(w => w.key === selectedWh)?.code || 'WH');
+          : warehouseOptions.find((w) => w.key === selectedWh)?.code || 'WH';
 
       const buffer = await workbook.xlsx.writeBuffer();
       saveAs(
         new Blob([buffer], {
-          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         }),
         `CUBOID_vs_OurWH_${whFileLabel}_${stockDate}.xlsx`
       );
-      showMessage("Comparison Excel exported successfully!", "success");
+      showMessage('Comparison Excel exported successfully!', 'success');
     } catch (err: any) {
-      console.error("Excel Export Error:", err);
-      showMessage(`Failed to export Excel: ${err.message || 'Unknown error'}`, "error");
+      showMessage(`Failed to export Excel: ${err?.message || 'Unknown error'}`, 'error');
     } finally {
       setIsExportingExcel(false);
     }
   };
 
-  // Landscape PDF Export (All 12 columns)
+  // Landscape PDF Export
   const handleExportPDF = () => {
     if (filteredData.length === 0) return;
 
     const doc = new jsPDF('landscape');
+    doc.setFont('helvetica', 'bold');
     doc.setFontSize(13);
     doc.setTextColor(15, 23, 42);
     doc.text(`CUBOID vs Our Warehouse Stock Comparison (${formattedDate})`, 14, 14);
 
-    let whTitle = "All Warehouses (Sum)";
-    if (selectedWh === 'ALL_SEP') whTitle = "All Warehouses (Separate)";
+    let whTitle = 'All Warehouses (Sum)';
+    if (selectedWh === 'ALL_SEP') whTitle = 'All Warehouses (Separate)';
     else if (selectedWh !== 'ALL_SUM') {
-      const found = warehouseOptions.find(w => w.key === selectedWh);
+      const found = warehouseOptions.find((w) => w.key === selectedWh);
       whTitle = found ? `[${found.code}] ${found.name}` : selectedWh;
     }
 
+    doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.5);
     doc.setTextColor(100, 116, 139);
     doc.text(
@@ -1034,24 +844,8 @@ export default function StockComparisonPage() {
       20
     );
 
-    const tableColumn = [
-      "SL",
-      "Date",
-      "WH Code",
-      "Warehouse Name",
-      "CUBOID Code",
-      "CUBOID Product",
-      "WH Code",
-      "WH Product",
-      "CUBOID",
-      "Our WH",
-      "Diff",
-      "Status"
-    ];
-
     const tableRows = filteredData.map((item, idx) => {
       const diff = Number(item.difference) || 0;
-      const diffStr = diff > 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString();
       return [
         idx + 1,
         formattedDate,
@@ -1063,35 +857,63 @@ export default function StockComparisonPage() {
         item.wh_product_name,
         Number(item.cuboid_stock).toLocaleString(),
         Number(item.our_wh_stock).toLocaleString(),
-        diffStr,
-        getStatusLabel(item.status)
+        diff > 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString(),
+        getStatusLabel(item.status),
       ];
     });
 
-    const totalDiffStr = totalNetDiff > 0 ? `+${totalNetDiff.toLocaleString()}` : totalNetDiff.toLocaleString();
+    const totalDiffStr =
+      totalNetDiff > 0 ? `+${totalNetDiff.toLocaleString()}` : totalNetDiff.toLocaleString();
 
     autoTable(doc, {
-      head: [tableColumn],
+      head: [
+        [
+          'SL',
+          'Date',
+          'WH Code',
+          'Warehouse Name',
+          'CUBOID Code',
+          'CUBOID Product',
+          'WH Code',
+          'WH Product',
+          'CUBOID',
+          'Our WH',
+          'Diff',
+          'Status',
+        ],
+      ],
       body: tableRows,
-      foot: [[
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        `TOTAL (${filteredData.length})`,
-        totalCuboidQty.toLocaleString(),
-        totalOurWhQty.toLocaleString(),
-        totalDiffStr,
-        ''
-      ]],
+      foot: [
+        [
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          `TOTAL (${filteredData.length})`,
+          totalCuboidQty.toLocaleString(),
+          totalOurWhQty.toLocaleString(),
+          totalDiffStr,
+          '',
+        ],
+      ],
       startY: 25,
       theme: 'grid',
       styles: { fontSize: 7, cellPadding: 2, overflow: 'linebreak', valign: 'middle' },
-      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'center' },
-      footStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'right' },
+      headStyles: {
+        fillColor: [30, 41, 59],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        halign: 'center',
+      },
+      footStyles: {
+        fillColor: [15, 23, 42],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        halign: 'right',
+      },
       alternateRowStyles: { fillColor: [241, 245, 249] },
       columnStyles: {
         0: { halign: 'center', cellWidth: 9 },
@@ -1105,7 +927,7 @@ export default function StockComparisonPage() {
         8: { halign: 'right', cellWidth: 16, fontStyle: 'bold', textColor: [4, 120, 87] },
         9: { halign: 'right', cellWidth: 16, fontStyle: 'bold', textColor: [55, 48, 163] },
         10: { halign: 'right', cellWidth: 15, fontStyle: 'bold' },
-        11: { halign: 'center', cellWidth: 26, fontStyle: 'bold' }
+        11: { halign: 'center', cellWidth: 26, fontStyle: 'bold' },
       },
       didParseCell: (data) => {
         if (data.section === 'body' && data.column.index === 11) {
@@ -1115,89 +937,113 @@ export default function StockComparisonPage() {
           else if (val === 'Missing in CUBOID') data.cell.styles.textColor = [180, 83, 9];
           else if (val === 'Missing in Our WH') data.cell.styles.textColor = [126, 34, 206];
         }
-      }
+      },
     });
 
     const whFileLabel =
       selectedWh === 'ALL_SUM' || selectedWh === 'ALL_SEP'
         ? selectedWh
-        : (warehouseOptions.find(w => w.key === selectedWh)?.code || 'WH');
+        : warehouseOptions.find((w) => w.key === selectedWh)?.code || 'WH';
 
     doc.save(`CUBOID_vs_OurWH_${whFileLabel}_${stockDate}.pdf`);
   };
 
   return (
-    <div className="flex flex-col min-h-screen bg-slate-50 w-full animate-in fade-in duration-500 relative">
-
-      {/* Header */}
-      <header className="flex flex-col sm:flex-row min-h-16 md:h-20 bg-white border-b border-slate-200 items-start sm:items-center px-4 md:px-6 pr-16 md:pr-20 py-3 md:py-0 shrink-0 shadow-sm justify-between sticky top-0 z-30 gap-3">
-        <div className="flex items-center min-w-0">
-          <button
-            onClick={() => window.history.back()}
-            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors flex items-center justify-center shrink-0"
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Floating Gradient Toast */}
+      {msg.text && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              msg.type === 'error'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
           >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-            </svg>
-          </button>
-          <div className="min-w-0">
-            <h2 className="text-lg md:text-2xl font-bold text-slate-900 leading-tight truncate">
-              CUBOID vs Our WH Stock
-            </h2>
-            <p className="text-[11px] md:text-xs text-slate-500 hidden sm:block">
-              Side-by-side daily closing balance comparison linked by Warehouse Code &amp; Product Code
-            </p>
+            <div className="flex items-center gap-2">
+              {msg.type === 'error' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{msg.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMsg({ text: '', type: '' })}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
           </div>
         </div>
+      )}
 
-        <div className="flex w-full sm:w-auto space-x-2 shrink-0">
-          <button
-            onClick={handleExportExcel}
-            disabled={filteredData.length === 0 || isExportingExcel}
-            className="flex-1 sm:flex-none justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold rounded-xl hover:bg-emerald-100 transition-colors flex items-center shadow-sm disabled:opacity-50"
-          >
-            {isExportingExcel ? <Icons.Spinner /> : <Icons.Download />}
-            <span className="ml-1.5">{isExportingExcel ? 'Exporting...' : 'Excel'}</span>
-          </button>
-          <button
-            onClick={handleExportPDF}
-            disabled={filteredData.length === 0}
-            className="flex-1 sm:flex-none justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl hover:bg-rose-100 transition-colors flex items-center shadow-sm disabled:opacity-50"
-          >
-            <Icons.Download /> <span className="ml-1.5">PDF</span>
-          </button>
+      {/* Sporty Dark Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1640px] mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => window.history.back()}
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0 cursor-pointer"
+              title="Go Back"
+            >
+              <ArrowLeft size={18} />
+            </button>
+            <div className="w-9 h-9 rounded-xl bg-cyan-500/25 border border-cyan-400/50 flex items-center justify-center text-cyan-300 shrink-0">
+              <GitCompare size={20} />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base md:text-xl font-black tracking-tight truncate">
+                CUBOID vs Our WH Stock
+              </h1>
+              <p className="text-[11px] font-semibold text-cyan-200/85 truncate">
+                Side-by-side daily closing comparison linked by Warehouse Code &amp; Product Code
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              disabled={filteredData.length === 0 || isExportingExcel}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black shadow-sm transition disabled:opacity-40 cursor-pointer"
+            >
+              {isExportingExcel ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <FileSpreadsheet size={14} />
+              )}
+              <span>{isExportingExcel ? 'Exporting...' : 'Excel'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportPDF}
+              disabled={filteredData.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black shadow-sm transition disabled:opacity-40 cursor-pointer"
+            >
+              <FileText size={14} />
+              <span>PDF</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <div className="flex-1 p-3 md:p-6 space-y-4 max-w-[1600px] w-full mx-auto">
-
-        {/* Toast Message */}
-        {msg.text && (
-          <div className={`p-3.5 rounded-xl shadow-md border text-xs md:text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center ${msg.type === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
-            <span className="flex items-center">
-              <span className="mr-2 text-base">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}
-            </span>
-            <button onClick={() => setMsg({ text: '', type: '' })} className="p-1 rounded-md hover:bg-black/5">
-              <Icons.Close />
-            </button>
-          </div>
-        )}
-
-        {/* 1. SINGLE COLUMN COMPACT FILTER BAR */}
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+      <div className="max-w-[1640px] mx-auto p-3.5 sm:p-5 space-y-4">
+        {/* 1. FILTER BAR WITH SPORTY DATE PICKER */}
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
             <div className="md:col-span-5">
-              <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+              <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
                 Linked Warehouse
               </label>
               <select
                 value={selectedWh}
                 onChange={(e) => handleWarehouseChange(e.target.value)}
-                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs md:text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 focus:bg-white transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-indigo-500 focus:bg-white cursor-pointer"
               >
-                {warehouseOptions.map(w => (
+                {warehouseOptions.map((w) => (
                   <option key={w.key} value={w.key}>
-                    [{w.code}] {w.name}{!w.system_wh_id ? ' (CUBOID Only)' : ''}
+                    [{w.code}] {w.name}
+                    {!w.system_wh_id ? ' (CUBOID Only)' : ''}
                   </option>
                 ))}
                 <option disabled>──────────</option>
@@ -1207,40 +1053,46 @@ export default function StockComparisonPage() {
             </div>
 
             <div className="md:col-span-4">
-              <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-                Closing Date
-              </label>
-              <input
-                type="date"
+              <SportyDatePicker
+                label="Closing Date (GMT+6)"
                 value={stockDate}
-                onChange={(e) => setStockDate(e.target.value)}
-                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs md:text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 focus:bg-white transition-colors cursor-pointer"
+                onChange={setStockDate}
+                compact
               />
             </div>
 
             <div className="md:col-span-3">
               <button
+                type="button"
                 onClick={handleApplyFilters}
                 disabled={isLoading || !stockDate}
-                className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold py-2.5 px-4 rounded-xl shadow-sm transition-all text-xs md:text-sm disabled:opacity-50 flex justify-center items-center h-[42px]"
+                className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-slate-900 to-indigo-900 hover:from-black hover:to-indigo-950 text-white font-black shadow-md transition text-xs sm:text-sm disabled:opacity-45 flex justify-center items-center gap-2 h-[46px] cursor-pointer"
               >
-                {isLoading ? <Icons.Spinner /> : <><Icons.Search /> <span className="ml-2">Compare Stock</span></>}
+                {isLoading ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <>
+                    <RefreshCw size={14} />
+                    <span>Compare Stock</span>
+                  </>
+                )}
               </button>
             </div>
           </div>
 
-          {/* Recent CUBOID Dates + Zero Rows Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-1.5">
               {recentDates.length > 0 && (
                 <>
-                  <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Recent CUBOID Dates:</span>
-                  {recentDates.map(d => (
+                  <span className="text-[10px] font-black text-slate-400 uppercase mr-1">
+                    Recent CUBOID Dates:
+                  </span>
+                  {recentDates.map((d) => (
                     <button
                       key={d}
                       type="button"
                       onClick={() => handleQuickDateClick(d)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                      className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition cursor-pointer ${
                         stockDate === d
                           ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
                           : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200'
@@ -1253,7 +1105,7 @@ export default function StockComparisonPage() {
               )}
             </div>
 
-            <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 cursor-pointer select-none">
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={showZeroRows}
@@ -1265,10 +1117,9 @@ export default function StockComparisonPage() {
           </div>
         </div>
 
-        {/* 2. SINGLE COLUMN THIN SUMMARY BAR (Non-overlapping) */}
-        <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950 px-4 md:px-5 py-3 rounded-2xl border border-slate-800 shadow-md text-white">
+        {/* 2. THIN SUMMARY BAR */}
+        <div className="bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 px-4 md:px-5 py-3.5 rounded-2xl border border-slate-800 shadow-md text-white">
           <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-            {/* Left: Date */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <span className="text-xs font-black text-emerald-400 uppercase tracking-wider whitespace-nowrap">
                 Closing: {formattedDate || 'N/A'}
@@ -1278,58 +1129,55 @@ export default function StockComparisonPage() {
               </span>
             </div>
 
-            {/* Right: Status & Qty Metrics */}
-            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 sm:gap-x-4 sm:gap-y-2">
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 sm:gap-x-4 sm:gap-y-2 tabular-nums">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-emerald-400 font-bold uppercase">Matched</span>
                 <span className="text-base font-black text-emerald-400">{matchedCount}</span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-rose-400 font-bold uppercase">Mismatched</span>
                 <span className="text-base font-black text-rose-400">{mismatchedCount}</span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-amber-400 font-bold uppercase">Miss CUBOID</span>
                 <span className="text-base font-black text-amber-400">{missingInCuboidCount}</span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-purple-400 font-bold uppercase">Miss Our WH</span>
                 <span className="text-base font-black text-purple-400">{missingInOurWhCount}</span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-emerald-300 font-bold uppercase">CUBOID</span>
-                <span className="text-base font-black text-emerald-300">{totalCuboidQty.toLocaleString()}</span>
+                <span className="text-base font-black text-emerald-300">
+                  {totalCuboidQty.toLocaleString()}
+                </span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-indigo-300 font-bold uppercase">Our WH</span>
-                <span className="text-base font-black text-indigo-300">{totalOurWhQty.toLocaleString()}</span>
+                <span className="text-base font-black text-indigo-300">
+                  {totalOurWhQty.toLocaleString()}
+                </span>
               </div>
-
               <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
-
-              <div className="col-span-2 sm:col-span-1 flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg whitespace-nowrap">
+              <div className="col-span-2 sm:col-span-1 flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
                 <span className="text-[10px] text-slate-300 font-bold uppercase">Diff</span>
                 <span
                   className={`text-base font-black ${
-                    totalNetDiff === 0 ? 'text-emerald-400' : totalNetDiff > 0 ? 'text-amber-400' : 'text-rose-400'
+                    totalNetDiff === 0
+                      ? 'text-emerald-400'
+                      : totalNetDiff > 0
+                      ? 'text-amber-400'
+                      : 'text-rose-400'
                   }`}
                 >
-                  {totalNetDiff > 0 ? `+${totalNetDiff.toLocaleString()}` : totalNetDiff.toLocaleString()}
+                  {totalNetDiff > 0
+                    ? `+${totalNetDiff.toLocaleString()}`
+                    : totalNetDiff.toLocaleString()}
                 </span>
               </div>
             </div>
@@ -1338,20 +1186,21 @@ export default function StockComparisonPage() {
 
         {/* 3. COMPARISON TABLE CARD */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col w-full">
-
-          {/* Filter Toolbar */}
           <div className="p-4 border-b border-slate-200 bg-slate-50/80 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="font-bold text-slate-900 text-xs md:text-sm uppercase tracking-wide flex items-center">
-                  <span className="text-base mr-2">⚖️</span> Stock Comparison Details
+                <h3 className="font-black text-slate-900 text-xs md:text-sm uppercase tracking-wide flex items-center gap-2">
+                  <span>⚖️</span> Stock Comparison Details
                 </h3>
-                <p className="text-[10px] text-slate-500 mt-0.5">Difference = Our WH Stock − CUBOID Stock</p>
+                <p className="text-[10.5px] text-slate-500 font-semibold mt-0.5">
+                  Difference = Our WH Stock − CUBOID Stock
+                </p>
               </div>
               {hasActiveTableFilters && (
                 <button
+                  type="button"
                   onClick={clearTableFilters}
-                  className="xl:hidden text-[11px] font-bold text-rose-600 hover:text-rose-700 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-200"
+                  className="xl:hidden text-[11px] font-bold text-rose-600 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-200 cursor-pointer"
                 >
                   Clear Filters
                 </button>
@@ -1359,15 +1208,16 @@ export default function StockComparisonPage() {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:flex xl:flex-row items-stretch sm:items-center gap-2.5 w-full xl:w-auto">
-              {/* Multi-Select Product Dropdown */}
               <div className="relative w-full xl:w-48" ref={productDropdownRef}>
                 <button
                   type="button"
                   onClick={() => setIsProductDropdownOpen(!isProductDropdownOpen)}
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-bold text-slate-700 bg-white hover:border-indigo-500 transition-colors flex justify-between items-center shadow-xs"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-bold text-slate-700 bg-white hover:border-indigo-500 transition flex justify-between items-center shadow-2xs cursor-pointer"
                 >
                   <span className="truncate">
-                    {selectedProducts.length === 0 ? "All Products" : `${selectedProducts.length} Selected`}
+                    {selectedProducts.length === 0
+                      ? 'All Products'
+                      : `${selectedProducts.length} Selected`}
                   </span>
                   <span className="text-[10px] text-slate-400 ml-2">▼</span>
                 </button>
@@ -1380,16 +1230,23 @@ export default function StockComparisonPage() {
                     >
                       <input
                         type="checkbox"
-                        checked={selectedProducts.length === uniqueProductNames.length && uniqueProductNames.length > 0}
-                        onChange={() => {}}
-                        className="mr-2.5 accent-indigo-600 cursor-pointer"
+                        checked={
+                          selectedProducts.length === uniqueProductNames.length &&
+                          uniqueProductNames.length > 0
+                        }
+                        readOnly
+                        className="mr-2.5 accent-indigo-600 pointer-events-none"
                       />
-                      <span className="text-xs font-bold text-slate-800">Select All ({uniqueProductNames.length})</span>
+                      <span className="text-xs font-bold text-slate-800">
+                        Select All ({uniqueProductNames.length})
+                      </span>
                     </div>
                     {uniqueProductNames.length === 0 ? (
-                      <div className="p-3 text-xs text-slate-400 text-center">No products loaded</div>
+                      <div className="p-3 text-xs text-slate-400 text-center">
+                        No products loaded
+                      </div>
                     ) : (
-                      uniqueProductNames.map(name => (
+                      uniqueProductNames.map((name) => (
                         <div
                           key={name}
                           className="p-2.5 border-b border-slate-50 hover:bg-indigo-50/40 cursor-pointer flex items-center"
@@ -1398,10 +1255,12 @@ export default function StockComparisonPage() {
                           <input
                             type="checkbox"
                             checked={selectedProducts.includes(name)}
-                            onChange={() => {}}
-                            className="mr-2.5 accent-indigo-600 cursor-pointer shrink-0"
+                            readOnly
+                            className="mr-2.5 accent-indigo-600 shrink-0 pointer-events-none"
                           />
-                          <span className="text-xs font-medium text-slate-700 truncate">{name}</span>
+                          <span className="text-xs font-medium text-slate-700 truncate">
+                            {name}
+                          </span>
                         </div>
                       ))
                     )}
@@ -1409,29 +1268,32 @@ export default function StockComparisonPage() {
                 )}
               </div>
 
-              {/* Search Product / Warehouse */}
-              <input
-                type="text"
-                placeholder="Search Product / WH..."
-                value={filterSearch}
-                onChange={e => setFilterSearch(e.target.value)}
-                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700 shadow-xs"
-              />
+              <div className="relative w-full xl:w-44">
+                <Search
+                  size={13}
+                  className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                />
+                <input
+                  type="text"
+                  placeholder="Search Product / WH..."
+                  value={filterSearch}
+                  onChange={(e) => setFilterSearch(e.target.value)}
+                  className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700"
+                />
+              </div>
 
-              {/* Search Product Code */}
               <input
                 type="text"
                 placeholder="Code (e.g. 2303, 0035)..."
                 value={filterProductCode}
-                onChange={e => setFilterProductCode(e.target.value)}
-                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700 shadow-xs"
+                onChange={(e) => setFilterProductCode(e.target.value)}
+                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700"
               />
 
-              {/* Status Filter */}
               <select
                 value={filterStatus}
-                onChange={e => setFilterStatus(e.target.value)}
-                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700 shadow-xs cursor-pointer"
+                onChange={(e) => setFilterStatus(e.target.value)}
+                className="w-full xl:w-44 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700 cursor-pointer"
               >
                 <option value="ALL">All Status</option>
                 <option value="ISSUES_ONLY">All Issues (≠ Matched)</option>
@@ -1443,8 +1305,9 @@ export default function StockComparisonPage() {
 
               {hasActiveTableFilters && (
                 <button
+                  type="button"
                   onClick={clearTableFilters}
-                  className="hidden xl:inline-flex items-center px-3 py-2 text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition-colors shrink-0"
+                  className="hidden xl:inline-flex items-center px-3 py-2 text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition shrink-0 cursor-pointer"
                 >
                   Clear
                 </button>
@@ -1452,14 +1315,19 @@ export default function StockComparisonPage() {
             </div>
           </div>
 
-          {/* Loading / Empty State */}
           {isLoading ? (
-            <div className="p-12 text-center flex justify-center"><Icons.Spinner /></div>
+            <div className="p-14 text-center flex flex-col items-center justify-center gap-2 text-slate-500">
+              <Loader2 size={26} className="animate-spin text-indigo-600" />
+              <span className="text-xs font-black uppercase tracking-wider">
+                Comparing CUBOID vs Our WH stock...
+              </span>
+            </div>
           ) : filteredData.length === 0 ? (
-            <div className="p-12 text-center flex flex-col items-center justify-center">
-              <span className="text-4xl opacity-30 mb-2">📊</span>
+            <div className="p-14 text-center flex flex-col items-center justify-center">
+              <span className="text-4xl opacity-35 mb-2">📊</span>
               <p className="text-sm font-bold text-slate-500">
-                No comparison records found for <span className="text-slate-900">{formattedDate}</span>.
+                No comparison records found for{' '}
+                <span className="text-slate-900">{formattedDate}</span>.
               </p>
             </div>
           ) : (
@@ -1469,8 +1337,12 @@ export default function StockComparisonPage() {
                 <table className="w-full table-fixed text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-100 border-b border-slate-200 text-[10px] font-black text-slate-600 uppercase tracking-wider">
-                      <th className="py-3 px-2 w-[8%] text-center border-r border-slate-200/70">SL / Date</th>
-                      <th className="py-3 px-2.5 w-[15%] border-r border-slate-200/70">Warehouse</th>
+                      <th className="py-3 px-2 w-[8%] text-center border-r border-slate-200/70">
+                        SL / Date
+                      </th>
+                      <th className="py-3 px-2.5 w-[15%] border-r border-slate-200/70">
+                        Warehouse
+                      </th>
                       <th className="py-3 px-2.5 w-[19%] border-r border-slate-200/70 bg-emerald-50/70 text-emerald-900">
                         CUBOID Product
                       </th>
@@ -1486,7 +1358,9 @@ export default function StockComparisonPage() {
                       <th className="py-3 px-2.5 w-[10%] text-right border-r border-slate-200/70 bg-slate-200/70 text-slate-800">
                         Diff
                       </th>
-                      <th className="py-3 px-2 w-[11%] text-center bg-slate-200/70 text-slate-800">Status</th>
+                      <th className="py-3 px-2 w-[11%] text-center bg-slate-200/70 text-slate-800">
+                        Status
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/70">
@@ -1499,15 +1373,15 @@ export default function StockComparisonPage() {
                             idx % 2 === 0 ? 'bg-white' : 'bg-slate-100/60'
                           } hover:bg-indigo-50/40 transition-colors`}
                         >
-                          {/* SL + Date */}
                           <td className="py-2.5 px-2 text-center border-r border-slate-200/50 align-middle">
-                            <p className="text-xs font-black text-slate-500 leading-none">{idx + 1}</p>
+                            <p className="text-xs font-black text-slate-500 leading-none">
+                              {idx + 1}
+                            </p>
                             <p className="text-[10px] font-semibold text-slate-400 mt-1 whitespace-nowrap">
                               {formattedDate}
                             </p>
                           </td>
 
-                          {/* Warehouse Code + Name */}
                           <td className="py-2.5 px-2.5 border-r border-slate-200/50 align-middle">
                             <span className="inline-block text-[10px] font-mono font-bold text-slate-700 bg-white border border-slate-200 px-1.5 py-0.5 rounded mb-1">
                               {item.wh_code}
@@ -1517,7 +1391,6 @@ export default function StockComparisonPage() {
                             </p>
                           </td>
 
-                          {/* CUBOID Code + Product Name */}
                           <td className="py-2.5 px-2.5 border-r border-slate-200/50 bg-emerald-50/20 align-middle">
                             {item.has_cuboid ? (
                               <>
@@ -1533,7 +1406,6 @@ export default function StockComparisonPage() {
                             )}
                           </td>
 
-                          {/* Our WH Code + Product Name */}
                           <td className="py-2.5 px-2.5 border-r border-slate-200/50 bg-indigo-50/20 align-middle">
                             {item.has_our ? (
                               <>
@@ -1549,8 +1421,7 @@ export default function StockComparisonPage() {
                             )}
                           </td>
 
-                          {/* CUBOID Stock */}
-                          <td className="py-2.5 px-2.5 text-right border-r border-slate-200/50 bg-emerald-50/35 align-middle">
+                          <td className="py-2.5 px-2.5 text-right border-r border-slate-200/50 bg-emerald-50/35 align-middle tabular-nums">
                             <span
                               className={`text-xs xl:text-sm font-black whitespace-nowrap ${
                                 item.has_cuboid ? 'text-emerald-700' : 'text-slate-400'
@@ -1560,8 +1431,7 @@ export default function StockComparisonPage() {
                             </span>
                           </td>
 
-                          {/* Our WH Stock */}
-                          <td className="py-2.5 px-2.5 text-right border-r border-slate-200/50 bg-indigo-50/35 align-middle">
+                          <td className="py-2.5 px-2.5 text-right border-r border-slate-200/50 bg-indigo-50/35 align-middle tabular-nums">
                             <span
                               className={`text-xs xl:text-sm font-black whitespace-nowrap ${
                                 item.our_wh_stock < 0
@@ -1575,8 +1445,7 @@ export default function StockComparisonPage() {
                             </span>
                           </td>
 
-                          {/* Difference */}
-                          <td className="py-2.5 px-2 text-right border-r border-slate-200/50 align-middle">
+                          <td className="py-2.5 px-2 text-right border-r border-slate-200/50 align-middle tabular-nums">
                             {diff === 0 ? (
                               <span className="text-xs font-bold text-slate-400">0</span>
                             ) : (
@@ -1592,7 +1461,6 @@ export default function StockComparisonPage() {
                             )}
                           </td>
 
-                          {/* Status */}
                           <td className="py-2.5 px-2 text-center align-middle">
                             {item.status === 'MATCHED' && (
                               <span className="inline-block text-[9px] xl:text-[10px] font-black bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-1 rounded-md uppercase leading-tight">
@@ -1620,8 +1488,11 @@ export default function StockComparisonPage() {
                     })}
                   </tbody>
                   <tfoot>
-                    <tr className="bg-slate-900 text-white font-bold">
-                      <td colSpan={4} className="py-3 px-4 text-right text-xs uppercase tracking-wider text-slate-300">
+                    <tr className="bg-slate-900 text-white font-bold tabular-nums">
+                      <td
+                        colSpan={4}
+                        className="py-3 px-4 text-right text-xs uppercase tracking-wider text-slate-300"
+                      >
                         Total ({filteredData.length} Items)
                       </td>
                       <td className="py-3 px-2.5 text-right text-xs xl:text-sm font-black text-emerald-400 whitespace-nowrap">
@@ -1632,12 +1503,20 @@ export default function StockComparisonPage() {
                       </td>
                       <td
                         className={`py-3 px-2.5 text-right text-xs xl:text-sm font-black whitespace-nowrap ${
-                          totalNetDiff === 0 ? 'text-emerald-400' : totalNetDiff > 0 ? 'text-amber-400' : 'text-rose-400'
+                          totalNetDiff === 0
+                            ? 'text-emerald-400'
+                            : totalNetDiff > 0
+                            ? 'text-amber-400'
+                            : 'text-rose-400'
                         }`}
                       >
-                        {totalNetDiff > 0 ? `+${totalNetDiff.toLocaleString()}` : totalNetDiff.toLocaleString()}
+                        {totalNetDiff > 0
+                          ? `+${totalNetDiff.toLocaleString()}`
+                          : totalNetDiff.toLocaleString()}
                       </td>
-                      <td className="py-3 px-2 text-center text-[10px] text-slate-400 uppercase">Summary</td>
+                      <td className="py-3 px-2 text-center text-[10px] text-slate-400 uppercase">
+                        Summary
+                      </td>
                     </tr>
                   </tfoot>
                 </table>
@@ -1652,11 +1531,12 @@ export default function StockComparisonPage() {
                       key={`${item.row_key}-${idx}`}
                       className={`p-3.5 space-y-2.5 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-100/70'}`}
                     >
-                      {/* Top row: SL, Date, WH & Status */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="text-[10px] font-black text-slate-400">#{idx + 1}</span>
-                          <span className="text-[10px] font-bold text-slate-500">{formattedDate}</span>
+                          <span className="text-[10px] font-bold text-slate-500">
+                            {formattedDate}
+                          </span>
                           <span className="text-[10px] font-mono font-bold bg-white border border-slate-200 text-slate-700 px-1.5 py-0.5 rounded">
                             WH: {item.wh_code}
                           </span>
@@ -1685,14 +1565,16 @@ export default function StockComparisonPage() {
                         </div>
                       </div>
 
-                      {/* Warehouse Name */}
-                      <p className="text-[11px] font-bold text-slate-600 truncate">🏢 {item.wh_name}</p>
+                      <p className="text-[11px] font-bold text-slate-600 truncate">
+                        🏢 {item.wh_name}
+                      </p>
 
-                      {/* Side-by-side CUBOID vs Our WH Product Info */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <div className="bg-emerald-50/50 border border-emerald-200/70 rounded-xl p-2.5">
                           <div className="flex items-center justify-between mb-0.5">
-                            <span className="text-[9px] font-black text-emerald-800 uppercase">CUBOID Product</span>
+                            <span className="text-[9px] font-black text-emerald-800 uppercase">
+                              CUBOID Product
+                            </span>
                             <span className="text-[10px] font-mono font-bold text-emerald-700">
                               {item.cuboid_product_code}
                             </span>
@@ -1704,7 +1586,9 @@ export default function StockComparisonPage() {
 
                         <div className="bg-indigo-50/50 border border-indigo-200/70 rounded-xl p-2.5">
                           <div className="flex items-center justify-between mb-0.5">
-                            <span className="text-[9px] font-black text-indigo-800 uppercase">Our WH Product</span>
+                            <span className="text-[9px] font-black text-indigo-800 uppercase">
+                              Our WH Product
+                            </span>
                             <span className="text-[10px] font-mono font-bold text-indigo-700">
                               {item.wh_product_code}
                             </span>
@@ -1715,16 +1599,19 @@ export default function StockComparisonPage() {
                         </div>
                       </div>
 
-                      {/* Quantities & Difference */}
-                      <div className="grid grid-cols-3 gap-2 pt-1">
+                      <div className="grid grid-cols-3 gap-2 pt-1 tabular-nums">
                         <div className="bg-emerald-50 border border-emerald-200/80 rounded-xl px-2 py-1.5 text-center">
-                          <span className="block text-[9px] font-bold text-emerald-800 uppercase">CUBOID</span>
+                          <span className="block text-[9px] font-bold text-emerald-800 uppercase">
+                            CUBOID
+                          </span>
                           <span className="text-sm font-black text-emerald-700">
                             {Number(item.cuboid_stock).toLocaleString()}
                           </span>
                         </div>
                         <div className="bg-indigo-50 border border-indigo-200/80 rounded-xl px-2 py-1.5 text-center">
-                          <span className="block text-[9px] font-bold text-indigo-800 uppercase">Our WH</span>
+                          <span className="block text-[9px] font-bold text-indigo-800 uppercase">
+                            Our WH
+                          </span>
                           <span className="text-sm font-black text-indigo-700">
                             {Number(item.our_wh_stock).toLocaleString()}
                           </span>
@@ -1738,7 +1625,9 @@ export default function StockComparisonPage() {
                               : 'bg-rose-50 border-rose-200 text-rose-700'
                           }`}
                         >
-                          <span className="block text-[9px] font-bold uppercase opacity-80">Difference</span>
+                          <span className="block text-[9px] font-bold uppercase opacity-80">
+                            Difference
+                          </span>
                           <span className="text-sm font-black">
                             {diff > 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString()}
                           </span>
@@ -1748,24 +1637,39 @@ export default function StockComparisonPage() {
                   );
                 })}
 
-                {/* Mobile Total Footer */}
-                <div className="p-3.5 bg-slate-900 text-white grid grid-cols-3 gap-2 text-center">
+                <div className="p-3.5 bg-slate-900 text-white grid grid-cols-3 gap-2 text-center tabular-nums">
                   <div>
-                    <span className="block text-[9px] font-bold text-emerald-400 uppercase">Total CUBOID</span>
-                    <span className="text-sm font-black text-emerald-400">{totalCuboidQty.toLocaleString()}</span>
+                    <span className="block text-[9px] font-bold text-emerald-400 uppercase">
+                      Total CUBOID
+                    </span>
+                    <span className="text-sm font-black text-emerald-400">
+                      {totalCuboidQty.toLocaleString()}
+                    </span>
                   </div>
                   <div>
-                    <span className="block text-[9px] font-bold text-indigo-300 uppercase">Total Our WH</span>
-                    <span className="text-sm font-black text-indigo-300">{totalOurWhQty.toLocaleString()}</span>
+                    <span className="block text-[9px] font-bold text-indigo-300 uppercase">
+                      Total Our WH
+                    </span>
+                    <span className="text-sm font-black text-indigo-300">
+                      {totalOurWhQty.toLocaleString()}
+                    </span>
                   </div>
                   <div>
-                    <span className="block text-[9px] font-bold text-slate-300 uppercase">Net Diff</span>
+                    <span className="block text-[9px] font-bold text-slate-300 uppercase">
+                      Net Diff
+                    </span>
                     <span
                       className={`text-sm font-black ${
-                        totalNetDiff === 0 ? 'text-emerald-400' : totalNetDiff > 0 ? 'text-amber-400' : 'text-rose-400'
+                        totalNetDiff === 0
+                          ? 'text-emerald-400'
+                          : totalNetDiff > 0
+                          ? 'text-amber-400'
+                          : 'text-rose-400'
                       }`}
                     >
-                      {totalNetDiff > 0 ? `+${totalNetDiff.toLocaleString()}` : totalNetDiff.toLocaleString()}
+                      {totalNetDiff > 0
+                        ? `+${totalNetDiff.toLocaleString()}`
+                        : totalNetDiff.toLocaleString()}
                     </span>
                   </div>
                 </div>
@@ -1773,7 +1677,6 @@ export default function StockComparisonPage() {
             </>
           )}
         </div>
-
       </div>
     </div>
   );

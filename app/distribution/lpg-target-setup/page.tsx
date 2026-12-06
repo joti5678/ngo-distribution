@@ -2,7 +2,6 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { createClient } from '@supabase/supabase-js';
 import {
   ArrowLeft,
   Calendar,
@@ -17,11 +16,6 @@ import {
   XCircle,
 } from 'lucide-react';
 import SavedLpgTargetView from './components/SavedLpgTargetView';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 const DEFAULT_PDF_COLUMNS = [
   'Camp 01 DP',
@@ -84,24 +78,16 @@ interface ParsedRow {
   [colId: string]: any;
 }
 
-async function buildAuthHeaders(): Promise<Record<string, string>> {
+function buildAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.access_token) {
-      headers['Authorization'] = `Bearer ${session.access_token}`;
-    }
-    if (session?.user?.id) {
-      headers['x-user-id'] = session.user.id;
-    } else if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined') {
       const raw = localStorage.getItem('user_session');
       const parsed = raw ? JSON.parse(raw) : null;
       if (parsed?.id) headers['x-user-id'] = String(parsed.id);
     }
   } catch {
-    // সার্ভার API-তে অথেনটিকেশন যাচাই হবে
+    // সার্ভার HttpOnly কুকি দিয়ে অটো-অথেনটিকেশন সম্পন্ন করবে
   }
   return headers;
 }
@@ -177,11 +163,15 @@ export default function LpgTargetSetupPage() {
     const fetchInitialData = async () => {
       setInitLoading(true);
       try {
-        const headers = await buildAuthHeaders();
+        const headers = buildAuthHeaders();
         const res = await fetch('/api/dp/lpg-target-setup', {
           headers,
           cache: 'no-store',
         });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'Failed to load LPG target setup metadata.');
@@ -286,6 +276,10 @@ export default function LpgTargetSetupPage() {
 
     try {
       const response = await fetch('/api/parse-lpg-pdf', { method: 'POST', body: formData });
+      if (response.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await response.json();
       if (data.success) {
         extractDataFromLines(data.lines || []);
@@ -453,7 +447,7 @@ export default function LpgTargetSetupPage() {
         mapped_dp_id: col.mappedDp,
       }));
 
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/dp/lpg-target-setup', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -468,6 +462,11 @@ export default function LpgTargetSetupPage() {
           },
         }),
       });
+
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
 
       const data = await res.json();
       if (!res.ok) {
@@ -496,23 +495,23 @@ export default function LpgTargetSetupPage() {
 
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800">
-      {/* Sticky Sporty Top Header */}
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 pr-16 md:pr-20 py-3.5 sticky top-0 z-30 shadow-xs">
+      {/* Sticky Sporty Dark Gradient Top Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-teal-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
         <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => router.back()}
-              className="p-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors shrink-0"
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
               title="Go Back"
             >
               <ArrowLeft size={18} />
             </button>
             <div className="min-w-0">
-              <h1 className="text-lg md:text-xl font-black text-slate-900 leading-tight truncate">
+              <h1 className="text-base sm:text-xl font-black tracking-tight leading-tight truncate">
                 ⛽ LPG Refill Monthly Target Setup
               </h1>
-              <p className="text-[11px] text-slate-500 font-semibold truncate">
+              <p className="text-[11px] text-indigo-200/85 font-semibold truncate">
                 Upload Monthly Target PDF, verify day-wise figures &amp; explore saved targets
               </p>
             </div>
@@ -523,7 +522,7 @@ export default function LpgTargetSetupPage() {
               <button
                 type="button"
                 onClick={() => setSavedRefreshTrigger((n) => n + 1)}
-                className="inline-flex items-center gap-1.5 text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 transition"
+                className="inline-flex items-center gap-1.5 text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 transition cursor-pointer"
               >
                 <RefreshCw size={14} /> Refresh DB
               </button>
@@ -589,14 +588,13 @@ export default function LpgTargetSetupPage() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('saved')}
-                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm shadow-md transition"
+                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm shadow-md transition cursor-pointer"
                 >
                   <Database size={16} />
                   <span>Go to Saved Targets →</span>
                 </button>
               </div>
             ) : columns.length === 0 ? (
-              /* Interactive Sporty Dropzone */
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
                 <div className="px-5 py-4 bg-gradient-to-r from-slate-950 via-indigo-950 to-indigo-900 text-white flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -677,7 +675,7 @@ export default function LpgTargetSetupPage() {
                       <button
                         type="button"
                         onClick={() => setActiveTab('saved')}
-                        className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-white border-2 border-slate-200 hover:border-emerald-400 text-slate-800 hover:text-emerald-900 font-extrabold text-sm transition"
+                        className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-white border-2 border-slate-200 hover:border-emerald-400 text-slate-800 hover:text-emerald-900 font-extrabold text-sm transition cursor-pointer"
                       >
                         <Calendar size={16} />
                         <span>View Saved Months</span>
@@ -687,7 +685,6 @@ export default function LpgTargetSetupPage() {
                 </div>
               </div>
             ) : (
-              /* Parsed Data Confirmation & Verification Workspace */
               <div className="space-y-4">
                 {/* Sporty KPI & Validation Strip */}
                 <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -792,7 +789,7 @@ export default function LpgTargetSetupPage() {
                         type="button"
                         onClick={handleResetUpload}
                         disabled={isSaving}
-                        className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-extrabold transition disabled:opacity-40"
+                        className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-extrabold transition disabled:opacity-40 cursor-pointer"
                       >
                         ↺ Re-Upload PDF
                       </button>
@@ -800,7 +797,7 @@ export default function LpgTargetSetupPage() {
                         type="button"
                         onClick={handleInitiateSave}
                         disabled={isSaving || columns.length === 0}
-                        className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs sm:text-sm font-black shadow-md transition disabled:opacity-40"
+                        className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs sm:text-sm font-black shadow-md transition disabled:opacity-40 cursor-pointer"
                       >
                         <Save size={16} />
                         <span>{isSaving ? 'Saving...' : 'Confirm & Save to DB'}</span>
@@ -808,7 +805,7 @@ export default function LpgTargetSetupPage() {
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto custom-scrollbar">
                     <table className="w-full text-xs text-left border-collapse">
                       <thead>
                         <tr className="bg-slate-100 border-b-2 border-slate-300 text-[10px] font-black uppercase text-slate-700">
@@ -836,7 +833,7 @@ export default function LpgTargetSetupPage() {
                                     onClick={() => removeColumn(col.id, col.pdfName)}
                                     disabled={isSaving}
                                     title="Remove DP Column"
-                                    className="text-rose-500 hover:bg-rose-100 p-1 rounded transition"
+                                    className="text-rose-500 hover:bg-rose-100 p-1 rounded transition cursor-pointer"
                                   >
                                     <Trash2 size={14} />
                                   </button>
@@ -1092,7 +1089,7 @@ export default function LpgTargetSetupPage() {
                 type="button"
                 disabled={isSaving}
                 onClick={() => setConfirmSaveOpen(false)}
-                className="px-2.5 py-1 bg-white border border-indigo-200 text-indigo-700 rounded-lg font-bold text-xs"
+                className="px-2.5 py-1 bg-white border border-indigo-200 text-indigo-700 rounded-lg font-bold text-xs cursor-pointer"
               >
                 ✕
               </button>
@@ -1142,7 +1139,7 @@ export default function LpgTargetSetupPage() {
                 type="button"
                 disabled={isSaving}
                 onClick={handleConfirmSaveToDatabase}
-                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md disabled:opacity-50"
+                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md disabled:opacity-50 cursor-pointer"
               >
                 {isSaving ? 'Saving via Secure API...' : '✓ Yes, Save Target Data Now'}
               </button>
@@ -1150,7 +1147,7 @@ export default function LpgTargetSetupPage() {
                 type="button"
                 disabled={isSaving}
                 onClick={() => setConfirmSaveOpen(false)}
-                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs"
+                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
               >
                 Cancel
               </button>
@@ -1177,7 +1174,7 @@ export default function LpgTargetSetupPage() {
             <button
               type="button"
               onClick={() => setErrorPopup(null)}
-              className="mt-5 w-full py-2.5 rounded-xl bg-slate-900 hover:bg-black text-white font-extrabold text-xs"
+              className="mt-5 w-full py-2.5 rounded-xl bg-slate-900 hover:bg-black text-white font-extrabold text-xs cursor-pointer"
             >
               Close
             </button>
@@ -1223,7 +1220,7 @@ export default function LpgTargetSetupPage() {
                   handleResetUpload();
                   setActiveTab('saved');
                 }}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md"
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md cursor-pointer"
               >
                 View Saved Data in Tab 2 →
               </button>
@@ -1233,7 +1230,7 @@ export default function LpgTargetSetupPage() {
                   setSuccessPopup(null);
                   handleResetUpload();
                 }}
-                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs"
+                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
               >
                 Upload Another Month
               </button>

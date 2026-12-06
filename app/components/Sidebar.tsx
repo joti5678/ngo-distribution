@@ -22,6 +22,8 @@ export interface NavMenuGroup {
 export interface ShellBranding {
   appName: string;
   logoText: string;
+  logoType?: 'text' | 'image';
+  logoUrl?: string;
 }
 
 export interface ShellUser {
@@ -35,7 +37,7 @@ export interface ShellUser {
 interface SidebarProps {
   isOpen: boolean;
   setIsOpen: (val: boolean) => void;
-  branding: ShellBranding;
+  branding: ShellBranding | null;
   user: ShellUser | null;
   menus: NavMenuGroup[];
   isLoading: boolean;
@@ -55,7 +57,6 @@ export default function Sidebar({
   const [menuSearch, setMenuSearch] = useState<string>('');
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
 
-  // যে ফোল্ডারের ভেতরে ইউজার আছেন, সেটি স্বয়ংক্রিয়ভাবে খোলা থাকবে
   useEffect(() => {
     if (menus.length === 0) return;
     setOpenFolders((prev) => {
@@ -73,7 +74,6 @@ export default function Sidebar({
     });
   }, [pathname, menus]);
 
-  // কুইক মেনু সার্চ ফিল্টার
   const filteredMenus = useMemo(() => {
     const q = menuSearch.trim().toLowerCase();
     if (!q) return menus;
@@ -181,10 +181,10 @@ export default function Sidebar({
 
   const userInitial = (user?.full_name || user?.email || 'U').charAt(0).toUpperCase();
   const isSearching = menuSearch.trim().length > 0;
+  const hasBrandData = Boolean(branding && (branding.appName || branding.logoUrl));
 
   return (
     <>
-      {/* মোবাইল ড্রয়ার ব্যাকড্রপ */}
       {isOpen && (
         <div
           className="fixed inset-0 bg-slate-950/70 z-[55] md:hidden backdrop-blur-xs transition-opacity"
@@ -192,13 +192,12 @@ export default function Sidebar({
         />
       )}
 
-      {/* মূল স্পোর্টি সাইডবার */}
       <aside
         className={`fixed md:static inset-y-0 left-0 z-[60] md:z-40 bg-gradient-to-b from-slate-950 via-[#0f172a] to-slate-950 text-slate-300 flex flex-col h-screen border-r border-slate-800/80 shrink-0 shadow-2xl md:shadow-none transition-all duration-300 ease-in-out ${
           isOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
         } ${isCollapsed ? 'w-72 md:w-[82px]' : 'w-72'}`}
       >
-        {/* ১. ব্র্যান্ড হেডার + ডেস্কটপ Collapse বাটন */}
+        {/* ১. ব্র্যান্ড হেডার (কোনো হার্ডকোডেড ফলব্যাক ফ্ল্যাশ নেই) */}
         <div
           className={`px-4 py-4 flex items-center border-b border-slate-800/80 shrink-0 ${
             isCollapsed ? 'md:justify-center justify-between' : 'justify-between'
@@ -210,22 +209,43 @@ export default function Sidebar({
             className={`flex items-center gap-3 min-w-0 group ${
               isCollapsed ? 'md:justify-center' : ''
             }`}
-            title={branding.appName}
+            title={branding?.appName || ''}
           >
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 via-blue-500 to-cyan-400 flex items-center justify-center text-white font-black text-base shadow-lg shadow-indigo-500/30 shrink-0 group-hover:scale-105 transition-transform">
-              {branding.logoText}
-            </div>
-            <div className={`min-w-0 ${isCollapsed ? 'md:hidden' : ''}`}>
-              <h2 className="text-base font-black text-white tracking-wide truncate leading-tight">
-                {branding.appName}
-              </h2>
-              <span className="inline-block mt-0.5 text-[9.5px] font-extrabold uppercase tracking-widest text-cyan-400 truncate max-w-[155px]">
-                {user?.role_name || (isLoading ? 'Syncing...' : 'User')}
-              </span>
-            </div>
+            {!hasBrandData ? (
+              <>
+                <div className="w-10 h-10 rounded-xl bg-slate-800 animate-pulse shrink-0" />
+                <div className={`space-y-1.5 min-w-0 ${isCollapsed ? 'md:hidden' : ''}`}>
+                  <div className="h-4 w-32 rounded-md bg-slate-800 animate-pulse" />
+                  <div className="h-2.5 w-20 rounded-md bg-slate-800/80 animate-pulse" />
+                </div>
+              </>
+            ) : (
+              <>
+                {branding?.logoType === 'image' && branding.logoUrl ? (
+                  <div className="w-10 h-10 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center p-1 shrink-0 overflow-hidden">
+                    <img
+                      src={branding.logoUrl}
+                      alt={branding.appName || 'Logo'}
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                ) : (
+                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 via-blue-500 to-cyan-400 flex items-center justify-center text-white font-black text-base shadow-lg shadow-indigo-500/30 shrink-0 group-hover:scale-105 transition-transform">
+                    {branding?.logoText || '•'}
+                  </div>
+                )}
+                <div className={`min-w-0 ${isCollapsed ? 'md:hidden' : ''}`}>
+                  <h2 className="text-base font-black text-white tracking-wide truncate leading-tight">
+                    {branding?.appName || ''}
+                  </h2>
+                  <span className="inline-block mt-0.5 text-[9.5px] font-extrabold uppercase tracking-widest text-cyan-400 truncate max-w-[155px]">
+                    {user?.role_name || (isLoading ? 'Syncing...' : '')}
+                  </span>
+                </div>
+              </>
+            )}
           </Link>
 
-          {/* মোবাইলে Close বাটন */}
           <button
             type="button"
             onClick={() => setIsOpen(false)}
@@ -235,7 +255,6 @@ export default function Sidebar({
             <Icons.Close />
           </button>
 
-          {/* ডেস্কটপে Collapse বাটন */}
           {!isCollapsed && (
             <button
               type="button"
@@ -255,7 +274,6 @@ export default function Sidebar({
           )}
         </div>
 
-        {/* কলাপ্স অবস্থায় Expand বাটন */}
         {isCollapsed && (
           <div className="hidden md:flex justify-center py-2.5 border-b border-slate-800/60 shrink-0">
             <button
@@ -311,7 +329,7 @@ export default function Sidebar({
           </div>
         </div>
 
-        {/* ৩. নেভিগেশন মেনু লিস্ট (স্লিম ডার্ক স্ক্রলবারসহ) */}
+        {/* ৩. নেভিগেশন মেনু লিস্ট */}
         <div
           className={`px-4 pt-2 pb-1 text-[10px] font-extrabold text-slate-500 uppercase tracking-widest shrink-0 ${
             isCollapsed ? 'md:hidden' : ''
@@ -324,10 +342,7 @@ export default function Sidebar({
           {isLoading ? (
             <div className="space-y-2 px-1 py-2">
               {[1, 2, 3, 4, 5].map((n) => (
-                <div
-                  key={n}
-                  className="h-10 rounded-xl bg-slate-800/60 animate-pulse"
-                />
+                <div key={n} className="h-10 rounded-xl bg-slate-800/60 animate-pulse" />
               ))}
             </div>
           ) : filteredMenus.length === 0 ? (
@@ -354,7 +369,9 @@ export default function Sidebar({
                     onClick={() => toggleFolder(menu.id)}
                     title={menu.title}
                     className={`w-full flex items-center rounded-xl transition-all duration-200 relative group cursor-pointer ${
-                      isCollapsed ? 'md:justify-center md:px-2 px-3.5 py-2.5' : 'justify-between px-3.5 py-2.5'
+                      isCollapsed
+                        ? 'md:justify-center md:px-2 px-3.5 py-2.5'
+                        : 'justify-between px-3.5 py-2.5'
                     } ${
                       isActiveFolder
                         ? 'bg-gradient-to-r from-indigo-600/90 to-blue-600/80 text-white shadow-md shadow-indigo-950/50'
@@ -401,7 +418,6 @@ export default function Sidebar({
                     )}
                   </button>
 
-                  {/* সাব-মেনু আইটেম */}
                   {isExpanded && menu.children.length > 0 && (
                     <div
                       className={`pl-4 pr-1 py-1 space-y-0.5 ml-3 border-l border-slate-800 ${
@@ -424,7 +440,9 @@ export default function Sidebar({
                           >
                             <span
                               className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                isChildActive ? 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]' : 'bg-slate-600'
+                                isChildActive
+                                  ? 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]'
+                                  : 'bg-slate-600'
                               }`}
                             />
                             <span className="truncate">{child.title}</span>
@@ -439,7 +457,7 @@ export default function Sidebar({
           )}
         </nav>
 
-        {/* ৪. সাইডবার পিনড প্রোফাইল ও সিকিউর লগআউট ফুটার (আর কোনো পেজের ওপর ওভারল্যাপ করবে না) */}
+        {/* ৪. পিনড প্রোফাইল ও সিকিউর লগআউট ফুটার */}
         <div className="p-3 border-t border-slate-800/90 bg-slate-950/90 shrink-0">
           {isCollapsed ? (
             <div className="hidden md:flex flex-col items-center gap-2">

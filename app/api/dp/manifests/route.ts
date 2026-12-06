@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getGdtAdminSupabase, verifyMasterPassword } from '@/lib/gdtServer';
+import { getGdtAdminSupabase } from '@/lib/gdtServer';
 import { resolveWarehouseAuth } from '@/lib/warehouseServer';
+import { verifyGlobalMasterPassword } from '@/lib/masterPassword';
 
 function getTodayDhakaIso(): string {
   try {
@@ -495,15 +496,16 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { action, masterPassword, payload } = body;
+    const { action, masterPassword, payload } = body || {};
     const supabase = getGdtAdminSupabase();
 
+    // কেন্দ্রীয় Supabase Common Master Password যাচাই
     if (action === 'verify_master_password') {
-      const valid = await verifyMasterPassword(masterPassword);
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
         return NextResponse.json(
-          { error: 'Invalid master password. Delete access denied.' },
-          { status: 401 }
+          { error: 'Invalid Common Master Password. Delete access denied.' },
+          { status: 403 }
         );
       }
       return NextResponse.json({ ok: true, message: 'Delete access unlocked.' });
@@ -885,13 +887,13 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4. Delete Manifest Type (Master Password Protected)
+    // 4. Delete Manifest Type (Common Master Password Protected)
     if (action === 'delete_manifest_type') {
-      const valid = await verifyMasterPassword(masterPassword);
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
         return NextResponse.json(
-          { error: 'Invalid master password. Delete blocked.' },
-          { status: 401 }
+          { error: 'Invalid Common Master Password. Delete blocked.' },
+          { status: 403 }
         );
       }
       const { id } = payload || {};
@@ -964,13 +966,13 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4C. Delete Name-Keyword Product Rule (Master Password Protected)
+    // 4C. Delete Name-Keyword Product Rule (Common Master Password Protected)
     if (action === 'delete_product_keyword_rule') {
-      const valid = await verifyMasterPassword(masterPassword);
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
         return NextResponse.json(
-          { error: 'Invalid master password. Delete blocked.' },
-          { status: 401 }
+          { error: 'Invalid Common Master Password. Delete blocked.' },
+          { status: 403 }
         );
       }
       const { id } = payload || {};
@@ -1117,7 +1119,10 @@ export async function POST(req: NextRequest) {
         .maybeSingle();
 
       if (existing) {
-        return NextResponse.json({ ok: true, message: 'Product is already linked to this manifest.' });
+        return NextResponse.json({
+          ok: true,
+          message: 'Product is already linked to this manifest.',
+        });
       }
 
       const { count } = await supabase
@@ -1549,13 +1554,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Manifest status updated.' });
     }
 
-    // 9. Master Password Protected Permanent Delete
+    // 9. Common Master Password Protected Permanent Delete
     if (action === 'delete_manifest') {
-      const valid = await verifyMasterPassword(masterPassword);
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
         return NextResponse.json(
-          { error: 'Invalid master password. Delete blocked.' },
-          { status: 401 }
+          { error: 'Invalid Common Master Password. Delete blocked.' },
+          { status: 403 }
         );
       }
       const { id } = payload || {};

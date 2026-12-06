@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { resolveWarehouseAuth } from '@/lib/warehouseServer';
+import { verifyGlobalMasterPassword } from '@/lib/masterPassword';
 
 function getDhakaDateStr(offsetDays = 0): string {
   const dt = new Date(Date.now() + offsetDays * 86400000);
@@ -159,6 +161,14 @@ async function sendFreeWhatsAppMessage(params: {
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
     const jobId = req.nextUrl.searchParams.get('jobId');
 
@@ -308,8 +318,16 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const body = await req.json();
-    const { action, payload, managementPassword } = body || {};
+    const { action, payload, managementPassword, masterPassword } = body || {};
     const supabase = getGdtAdminSupabase();
 
     const { data: settingsRow } = await supabase
@@ -318,14 +336,14 @@ export async function POST(req: NextRequest) {
       .limit(1)
       .maybeSingle();
 
-    const storedMgmtPass = settingsRow?.management_password || '123456';
+    // কেন্দ্রীয় Supabase Common Master Password যাচাই (managementPassword বা masterPassword দুটোই গ্রহণ করবে)
+    const suppliedPassword = String(masterPassword ?? managementPassword ?? '');
+    const verifyCommonMaster = async () => verifyGlobalMasterPassword(suppliedPassword);
 
-    const verifyMgmt = () => String(managementPassword || '') === String(storedMgmtPass);
-
-    // 1. Unlock CUBOID Credentials
+    // 1. Unlock Portal Login Access
     if (action === 'unlock_credentials') {
-      if (!verifyMgmt()) {
-        return NextResponse.json({ error: 'Incorrect management password.' }, { status: 401 });
+      if (!(await verifyCommonMaster())) {
+        return NextResponse.json({ error: 'Incorrect Common Master Password.' }, { status: 403 });
       }
       return NextResponse.json({
         ok: true,
@@ -333,7 +351,6 @@ export async function POST(req: NextRequest) {
           donor_url: settingsRow?.donor_url || '',
           donor_username: settingsRow?.donor_username || '',
           donor_password: settingsRow?.donor_password || '',
-          management_password: storedMgmtPass,
         },
       });
     }
@@ -362,10 +379,10 @@ export async function POST(req: NextRequest) {
       }
 
       if (payload?.credentials_unlocked) {
-        if (!verifyMgmt()) {
+        if (!(await verifyCommonMaster())) {
           return NextResponse.json(
-            { error: 'Invalid management password for credential changes.' },
-            { status: 401 }
+            { error: 'Invalid Common Master Password for portal login changes.' },
+            { status: 403 }
           );
         }
         if (payload?.donor_url !== undefined) {
@@ -376,15 +393,6 @@ export async function POST(req: NextRequest) {
         }
         if (payload?.donor_password && String(payload.donor_password).trim()) {
           updateObj.donor_password = String(payload.donor_password).trim();
-        }
-        if (payload?.new_management_password && String(payload.new_management_password).trim()) {
-          if (String(payload.new_management_password).trim().length < 4) {
-            return NextResponse.json(
-              { error: 'Management password must be at least 4 characters.' },
-              { status: 400 }
-            );
-          }
-          updateObj.management_password = String(payload.new_management_password).trim();
         }
       }
 
@@ -399,7 +407,7 @@ export async function POST(req: NextRequest) {
         if (error) throw error;
       }
 
-      return NextResponse.json({ ok: true, message: 'CUBOID settings saved successfully.' });
+      return NextResponse.json({ ok: true, message: 'Automation settings saved successfully.' });
     }
 
     // 3. Save Mappings
@@ -609,7 +617,10 @@ export async function POST(req: NextRequest) {
       }
 
       if (job.status === 'done') {
-        return NextResponse.json({ error: 'This extracted data was already saved.' }, { status: 400 });
+        return NextResponse.json(
+          { error: 'This extracted data was already saved.' },
+          { status: 400 }
+        );
       }
 
       const extractedRows: any[] = Array.isArray(job.result_data) ? job.result_data : [];
@@ -620,7 +631,9 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const saveDate = String(payload?.target_date || job.target_date || getDhakaDateStr(-1)).trim();
+      const saveDate = String(
+        payload?.target_date || job.target_date || getDhakaDateStr(-1)
+      ).trim();
       const nowIso = new Date().toISOString();
 
       const { error: delErr } = await supabase
@@ -664,7 +677,6 @@ export async function POST(req: NextRequest) {
         })
         .eq('id', job.id);
 
-      // Update cloud sync metadata if run on cloud
       if (String(job.claimed_by || '').toLowerCase().includes('cloud')) {
         await supabase
           .from('cuboid_server_status')
@@ -781,9 +793,7 @@ export async function POST(req: NextRequest) {
         if (!whCode || !prodCode || !Number.isFinite(qty)) continue;
 
         const resolvedWhName =
-          String(r.warehouse_name || '').trim() ||
-          whNameMap.get(whCode.toLowerCase()) ||
-          whCode;
+          String(r.warehouse_name || '').trim() || whNameMap.get(whCode.toLowerCase()) || whCode;
 
         if (!byDate.has(stockDate)) byDate.set(stockDate, []);
         byDate.get(stockDate)!.push({
@@ -832,7 +842,6 @@ export async function POST(req: NextRequest) {
         dateSummary.push(`${dateStr} (${items.length} items, ${whCodes.length} WH)`);
       }
 
-      // Record in cuboid_jobs history
       const datesList = Array.from(byDate.keys()).sort();
       await supabase.from('cuboid_jobs').insert({
         job_type: 'excel_upload',
@@ -867,8 +876,7 @@ export async function POST(req: NextRequest) {
         (payload?.whatsapp_api_key && String(payload.whatsapp_api_key).trim()) ||
         settingsRow?.whatsapp_api_key ||
         '';
-      const webhookUrl =
-        payload?.whatsapp_webhook_url || settingsRow?.whatsapp_webhook_url || '';
+      const webhookUrl = payload?.whatsapp_webhook_url || settingsRow?.whatsapp_webhook_url || '';
 
       const msg = `✅ CUBOID Automation Test Alert\nYour free notification channel is working!\nTime: ${formatDhakaNow()}`;
 
@@ -904,10 +912,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Critical alert acknowledged.' });
     }
 
-    // 11. Step 1 of 2-Step Protected Delete: Verify Password & Return Exact Record Count
+    // 11. Step 1 of 2-Step Protected Delete (Common Master Password)
     if (action === 'verify_delete_step1') {
-      if (!verifyMgmt()) {
-        return NextResponse.json({ error: 'Incorrect Management Password!' }, { status: 401 });
+      if (!(await verifyCommonMaster())) {
+        return NextResponse.json({ error: 'Incorrect Common Master Password!' }, { status: 403 });
       }
       const stockDate = String(payload?.stock_date || '').trim();
       const whCode = String(payload?.wh_code || 'ALL').trim();
@@ -942,10 +950,10 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 12. Step 2 of 2-Step Protected Delete: Execute Permanent Deletion
+    // 12. Step 2 of 2-Step Protected Delete (Common Master Password)
     if (action === 'delete_stock_data') {
-      if (!verifyMgmt()) {
-        return NextResponse.json({ error: 'Incorrect Management Password!' }, { status: 401 });
+      if (!(await verifyCommonMaster())) {
+        return NextResponse.json({ error: 'Incorrect Common Master Password!' }, { status: 403 });
       }
       if (String(payload?.confirm_text || '').trim().toUpperCase() !== 'DELETE') {
         return NextResponse.json(

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import CategoryGlanceBoard from './components/CategoryGlanceBoard';
 import ProductKeywordRulesPanel, {
   ProductKeywordRuleItem,
@@ -411,7 +412,7 @@ export default function DpMasterManifestsPage() {
   // Bulk Approve Modal
   const [bulkApproveIds, setBulkApproveIds] = useState<string[] | null>(null);
 
-  // Master-Password Protected Delete Modal
+  // Common Master Password Protected Delete Modal
   const [deletePasswordSession, setDeletePasswordSession] = useState<string>('');
   const [deleteUnlocked, setDeleteUnlocked] = useState<boolean>(false);
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -430,7 +431,6 @@ export default function DpMasterManifestsPage() {
     setTimeout(() => setNotice(null), 6000);
   };
 
-  // Initialize Dhaka dates on client mount (Next.js 16 Cache Components safe)
   useEffect(() => {
     const today = getTodayDhaka();
     setTodayDhaka(today);
@@ -446,6 +446,10 @@ export default function DpMasterManifestsPage() {
           ? `/api/dp/manifests?jobIds=${encodeURIComponent(targetJobs.join(','))}`
           : '/api/dp/manifests';
       const res = await fetch(url, { cache: 'no-store' });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load manifest registry');
 
@@ -533,6 +537,10 @@ export default function DpMasterManifestsPage() {
       cache: 'no-store',
       body: JSON.stringify({ action, payload, masterPassword }),
     });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
@@ -555,12 +563,10 @@ export default function DpMasterManifestsPage() {
     (r) => r.site_id === scanSiteId && r.report_name.toLowerCase().includes('beneficiary')
   );
 
-  // Unlinked manual manifest counter for Tab 4 badge
   const unlinkedManualCount = manifests.filter(
     (m) => !m.portal_site_id || !m.portal_manifest_name
   ).length;
 
-  // Enrich manifests dynamically based on chosen Specific Date OR Whole Month
   const enrichedManifests = manifests.map((m) => ({
     ...m,
     effectiveActive: computeActiveForPeriod(m, validityMode, selectedDate, selectedMonth),
@@ -696,7 +702,6 @@ export default function DpMasterManifestsPage() {
     });
   };
 
-  // --- INTEGRATED SYNC HANDLERS ---
   const ensureWorkerReady = (): boolean => {
     if (workerStatus === 'offline') {
       showNotice(
@@ -974,7 +979,6 @@ export default function DpMasterManifestsPage() {
     }
   };
 
-  // Tab 2 Section C: Product Keyword Auto-Attach & Auto-Route Handlers
   const handleSaveProductKeywordRule = async (payload: {
     id: string | null;
     rule_name: string;
@@ -1008,7 +1012,6 @@ export default function DpMasterManifestsPage() {
     }
   };
 
-  // Tab 3: Category Glance Board Handlers
   const handleMoveManifestCategory = async (
     manifestId: string,
     targetTypeName: string | null
@@ -1189,7 +1192,7 @@ export default function DpMasterManifestsPage() {
     }
   };
 
-  // Protected Delete Modal Handlers
+  // Protected Delete Modal Handlers (Common Master Password)
   const openDeleteModal = (target: {
     kind: 'manifest' | 'manifest_type' | 'product_keyword_rule';
     id: string;
@@ -1213,7 +1216,7 @@ export default function DpMasterManifestsPage() {
       setDeleteUnlocked(true);
       setDeleteStep(2);
     } catch (err: any) {
-      setDeleteError(err.message || 'Invalid master password.');
+      setDeleteError(err.message || 'Invalid Common Master Password.');
     } finally {
       setDeleteSubmitting(false);
     }
@@ -1366,30 +1369,33 @@ export default function DpMasterManifestsPage() {
 
   const workerBadgeColor =
     workerStatus === 'online'
-      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
       : workerStatus === 'busy'
-      ? 'bg-amber-100 text-amber-800 border-amber-300'
-      : 'bg-rose-100 text-rose-800 border-rose-300';
+      ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+      : 'bg-rose-500/20 text-rose-200 border-rose-400/40';
 
   return (
-    <div className="min-h-screen bg-slate-50 p-3 sm:p-4 md:p-6 text-slate-800">
-      <div className="w-full max-w-[1680px] mx-auto space-y-4">
-        {/* Top Bar */}
-        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Sporty Dark Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-base md:text-xl font-black tracking-tight truncate">
               DP Master Manifest Registry &amp; Integrated Sync Hub
             </h1>
-            <p className="text-xs text-slate-500">
-              Smart Sync, Universal Auto-Routing, Name-Keyword Product Auto-Attach, Category Drag-Drop Board &amp; Manual-to-Auto Alignment
+            <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
+              Smart Sync, Universal Auto-Routing, Name-Keyword Product Auto-Attach, Category
+              Drag-Drop Board &amp; Manual-to-Auto Alignment
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`text-xs font-semibold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
+              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
             >
               {onlineWorkerCount > 0
-                ? `Workers: ${onlineWorkerCount} Online${workerStatus === 'busy' ? ' (Syncing)' : ''}`
+                ? `Workers: ${onlineWorkerCount} Online${
+                    workerStatus === 'busy' ? ' (Syncing)' : ''
+                  }`
                 : workerStatus === 'online'
                 ? 'Worker: Online'
                 : workerStatus === 'busy'
@@ -1399,41 +1405,43 @@ export default function DpMasterManifestsPage() {
             <button
               type="button"
               onClick={() => setApplyModalOpen(true)}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-500 text-white hover:bg-amber-600"
+              className="text-xs font-black px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 hover:bg-amber-400 cursor-pointer"
             >
               ⚡ Apply Universal Rules
             </button>
             <button
               type="button"
               onClick={() => openEditModal(null)}
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500 cursor-pointer"
             >
               + Manual Manifest
             </button>
             <Link
               href="/automation/dp-daily-report"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-sky-600 text-white hover:bg-sky-500"
             >
               Daily Report Generator
             </Link>
             <Link
               href="/automation/gdt-live"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-500"
             >
               DP Live Reports
             </Link>
             <Link
               href="/automation/gdt-setup"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25"
             >
               DP Setup &amp; Vault
             </Link>
           </div>
         </div>
+      </header>
 
+      <div className="w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-4">
         {notice && (
           <div
-            className={`px-4 py-2.5 rounded-lg text-sm font-medium border flex items-center justify-between gap-2 ${
+            className={`px-4 py-3 rounded-2xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
               notice.type === 'ok'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -1443,7 +1451,7 @@ export default function DpMasterManifestsPage() {
             <button
               type="button"
               onClick={() => setNotice(null)}
-              className="text-xs font-bold opacity-70 hover:opacity-100"
+              className="text-xs font-black opacity-70 hover:opacity-100 cursor-pointer"
             >
               ✕
             </button>
@@ -1451,13 +1459,13 @@ export default function DpMasterManifestsPage() {
         )}
 
         {/* Workspace 4-Tab Navigation */}
-        <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
+        <div className="flex flex-wrap gap-2 border-b border-slate-300 pb-2.5">
           <button
             type="button"
             onClick={() => setActiveWorkspaceTab('registry')}
-            className={`px-4 py-2 text-sm font-bold rounded-lg transition ${
+            className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
               activeWorkspaceTab === 'registry'
-                ? 'bg-slate-900 text-white'
+                ? 'bg-slate-900 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -1466,9 +1474,9 @@ export default function DpMasterManifestsPage() {
           <button
             type="button"
             onClick={() => setActiveWorkspaceTab('routing')}
-            className={`px-4 py-2 text-sm font-bold rounded-lg transition ${
+            className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
               activeWorkspaceTab === 'routing'
-                ? 'bg-indigo-600 text-white'
+                ? 'bg-indigo-600 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -1478,9 +1486,9 @@ export default function DpMasterManifestsPage() {
           <button
             type="button"
             onClick={() => setActiveWorkspaceTab('category_board')}
-            className={`px-4 py-2 text-sm font-bold rounded-lg transition ${
+            className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
               activeWorkspaceTab === 'category_board'
-                ? 'bg-emerald-600 text-white'
+                ? 'bg-emerald-600 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -1489,9 +1497,9 @@ export default function DpMasterManifestsPage() {
           <button
             type="button"
             onClick={() => setActiveWorkspaceTab('alignment')}
-            className={`px-4 py-2 text-sm font-bold rounded-lg transition inline-flex items-center gap-2 ${
+            className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition inline-flex items-center gap-2 cursor-pointer ${
               activeWorkspaceTab === 'alignment'
-                ? 'bg-violet-600 text-white shadow-xs'
+                ? 'bg-violet-600 text-white shadow-sm'
                 : 'bg-white border border-violet-200 text-violet-900 hover:bg-violet-50'
             }`}
           >
@@ -1510,100 +1518,92 @@ export default function DpMasterManifestsPage() {
           </button>
         </div>
 
-        {/* SHARED DATE & MONTH VALIDITY SWITCHER (Visible for Tab 1 & Tab 3) */}
+        {/* SPACIOUS SHARED DATE & MONTH VALIDITY SWITCHER (Visible for Tab 1 & Tab 3) */}
         {(activeWorkspaceTab === 'registry' || activeWorkspaceTab === 'category_board') && (
-          <div className="bg-white border border-emerald-200 rounded-xl p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-xs font-extrabold uppercase text-emerald-900">
-                Active Status Period:
-              </span>
-              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setValidityMode('date')}
-                  className={`px-3 py-1 rounded-md font-bold transition ${
-                    validityMode === 'date'
-                      ? 'bg-emerald-600 text-white shadow-xs'
-                      : 'text-slate-700 hover:bg-white'
-                  }`}
-                >
-                  Specific Date
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setValidityMode('month')}
-                  className={`px-3 py-1 rounded-md font-bold transition ${
-                    validityMode === 'month'
-                      ? 'bg-emerald-600 text-white shadow-xs'
-                      : 'text-slate-700 hover:bg-white'
-                  }`}
-                >
-                  Whole Month
-                </button>
+          <div className="bg-white border border-emerald-200 rounded-2xl p-4 shadow-sm space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-xs font-black uppercase text-emerald-900">
+                  Active Status Period:
+                </span>
+                <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setValidityMode('date')}
+                    className={`px-3 py-1.5 rounded-lg font-extrabold transition cursor-pointer ${
+                      validityMode === 'date'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    Specific Date
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setValidityMode('month')}
+                    className={`px-3 py-1.5 rounded-lg font-extrabold transition cursor-pointer ${
+                      validityMode === 'month'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    Whole Month
+                  </button>
+                </div>
+
+                {validityMode === 'date' ? (
+                  <div className="w-full sm:w-[320px]">
+                    <SportyDatePicker
+                      value={selectedDate}
+                      onChange={setSelectedDate}
+                      compact
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="month"
+                      value={selectedMonth}
+                      onChange={(e) => setSelectedMonth(e.target.value)}
+                      className="text-xs font-bold px-3.5 py-2 rounded-xl border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
+                    />
+                    <span className="text-[11px] text-emerald-800 font-bold">
+                      Valid anytime in {getMonthBounds(selectedMonth).label}
+                    </span>
+                  </div>
+                )}
               </div>
 
-              {validityMode === 'date' ? (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="date"
-                    value={selectedDate}
-                    onChange={(e) => setSelectedDate(e.target.value)}
-                    className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
-                  />
-                  {todayDhaka && selectedDate !== todayDhaka && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDate(todayDhaka)}
-                      className="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
-                    >
-                      Today ({todayDhaka})
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="month"
-                    value={selectedMonth}
-                    onChange={(e) => setSelectedMonth(e.target.value)}
-                    className="text-xs font-bold px-3 py-1.5 rounded-lg border-2 border-emerald-300 bg-emerald-50/40 text-slate-900"
-                  />
-                  <span className="text-[11px] text-emerald-800 font-semibold">
-                    Valid anytime in {getMonthBounds(selectedMonth).label}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="text-slate-400 font-semibold mr-1">Active by Portal:</span>
-              {portalBreakdown.map((pb) => (
-                <button
-                  key={pb.id}
-                  type="button"
-                  onClick={() => setPortalFilter(portalFilter === pb.id ? 'ALL' : pb.id)}
-                  className={`px-2.5 py-1 rounded-full font-bold border transition ${
-                    portalFilter === pb.id
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'
-                  }`}
-                >
-                  {pb.name}: {pb.active} Active / {pb.inactive} Inact.
-                </button>
-              ))}
-              {manualOnlyAll.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setPortalFilter(portalFilter === 'MANUAL' ? 'ALL' : 'MANUAL')}
-                  className={`px-2.5 py-1 rounded-full font-bold border transition ${
-                    portalFilter === 'MANUAL'
-                      ? 'bg-emerald-600 text-white border-emerald-600'
-                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
-                  }`}
-                >
-                  Manual: {manualOnlyActive} Active
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400 font-bold mr-1">Active by Portal:</span>
+                {portalBreakdown.map((pb) => (
+                  <button
+                    key={pb.id}
+                    type="button"
+                    onClick={() => setPortalFilter(portalFilter === pb.id ? 'ALL' : pb.id)}
+                    className={`px-2.5 py-1 rounded-full font-bold border transition cursor-pointer ${
+                      portalFilter === pb.id
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'
+                    }`}
+                  >
+                    {pb.name}: {pb.active} Active / {pb.inactive} Inact.
+                  </button>
+                ))}
+                {manualOnlyAll.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setPortalFilter(portalFilter === 'MANUAL' ? 'ALL' : 'MANUAL')}
+                    className={`px-2.5 py-1 rounded-full font-bold border transition cursor-pointer ${
+                      portalFilter === 'MANUAL'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                    }`}
+                  >
+                    Manual: {manualOnlyActive} Active
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -1612,14 +1612,15 @@ export default function DpMasterManifestsPage() {
         {activeWorkspaceTab === 'registry' && (
           <div className="space-y-4">
             {/* INTEGRATED SYNC HUB */}
-            <div className="bg-white border-2 border-indigo-200 rounded-xl p-4 shadow-sm space-y-3">
+            <div className="bg-white border-2 border-indigo-200 rounded-2xl p-4 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-bold text-slate-900">
+                  <h2 className="text-sm font-black text-slate-900">
                     Integrated Portal Sync Hub (Master Manifests + DP Live Catalog)
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Run Smart Sync to keep both pages synchronized in one click, or run Validity-Only / Whole HTML Catalog independently.
+                    Run Smart Sync to keep both pages synchronized in one click, or run
+                    Validity-Only / Whole HTML Catalog independently.
                   </p>
                 </div>
 
@@ -1629,7 +1630,7 @@ export default function DpMasterManifestsPage() {
                     <select
                       value={targetWorkerId}
                       onChange={(e) => setTargetWorkerId(e.target.value)}
-                      className="text-xs font-bold px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900"
+                      className="text-xs font-bold px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900 cursor-pointer"
                     >
                       <option value="AUTO">Auto (Any Free PC)</option>
                       {workers.map((w) => (
@@ -1664,7 +1665,7 @@ export default function DpMasterManifestsPage() {
                 <button
                   type="button"
                   onClick={() => setSyncModeTab('smart')}
-                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition ${
+                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition cursor-pointer ${
                     syncModeTab === 'smart'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -1675,7 +1676,7 @@ export default function DpMasterManifestsPage() {
                 <button
                   type="button"
                   onClick={() => setSyncModeTab('validity_only')}
-                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition ${
+                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition cursor-pointer ${
                     syncModeTab === 'validity_only'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -1686,7 +1687,7 @@ export default function DpMasterManifestsPage() {
                 <button
                   type="button"
                   onClick={() => setSyncModeTab('catalog_only')}
-                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition ${
+                  className={`flex-1 min-w-[200px] text-xs font-bold px-3 py-2 rounded-lg transition cursor-pointer ${
                     syncModeTab === 'catalog_only'
                       ? 'bg-slate-900 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -1704,7 +1705,7 @@ export default function DpMasterManifestsPage() {
                       setScanSiteId(e.target.value);
                       setScanBeneficiaryReport('');
                     }}
-                    className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[140px]"
+                    className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[140px] cursor-pointer"
                   >
                     {sites.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -1716,7 +1717,7 @@ export default function DpMasterManifestsPage() {
                   <select
                     value={smartValidityScope}
                     onChange={(e) => setSmartValidityScope(e.target.value as any)}
-                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[240px]"
+                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[240px] cursor-pointer"
                   >
                     <option value="new_and_active">
                       Stage 2: New + Active Manifests (Fast &amp; Recommended)
@@ -1730,7 +1731,7 @@ export default function DpMasterManifestsPage() {
                   <select
                     value={scanBeneficiaryReport}
                     onChange={(e) => setScanBeneficiaryReport(e.target.value)}
-                    className="text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[220px]"
+                    className="text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[220px] cursor-pointer"
                   >
                     <option value="">Auto-detect Details Beneficiary Report</option>
                     {beneficiaryReportsForScanSite.map((r) => (
@@ -1744,7 +1745,7 @@ export default function DpMasterManifestsPage() {
                     type="button"
                     onClick={handleTriggerSmartSync}
                     disabled={activeJobIds.length > 0 || !scanSiteId}
-                    className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                    className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
                   >
                     {activeJobIds.length > 0
                       ? 'Syncing...'
@@ -1761,7 +1762,7 @@ export default function DpMasterManifestsPage() {
                       setScanSiteId(e.target.value);
                       setScanBeneficiaryReport('');
                     }}
-                    className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[130px]"
+                    className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[130px] cursor-pointer"
                   >
                     {sites.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -1773,7 +1774,7 @@ export default function DpMasterManifestsPage() {
                   <select
                     value={scanDpId}
                     onChange={(e) => setScanDpId(e.target.value)}
-                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50/40 text-slate-900 min-w-[200px]"
+                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50/40 text-slate-900 min-w-[200px] cursor-pointer"
                   >
                     <option value="ALL">Scan Scope: All DPs (Full Portal)</option>
                     {dps.map((dp) => (
@@ -1786,7 +1787,7 @@ export default function DpMasterManifestsPage() {
                   <select
                     value={scanBeneficiaryReport}
                     onChange={(e) => setScanBeneficiaryReport(e.target.value)}
-                    className="text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[210px]"
+                    className="text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[210px] cursor-pointer"
                   >
                     <option value="">Auto-detect Details Beneficiary Report</option>
                     {beneficiaryReportsForScanSite.map((r) => (
@@ -1800,7 +1801,7 @@ export default function DpMasterManifestsPage() {
                     type="button"
                     onClick={() => handleTriggerValidityScan('all_or_dp')}
                     disabled={activeJobIds.length > 0 || !scanSiteId}
-                    className="text-xs font-bold px-3.5 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                    className="text-xs font-bold px-3.5 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                   >
                     {activeJobIds.length > 0
                       ? 'Scanning...'
@@ -1813,7 +1814,7 @@ export default function DpMasterManifestsPage() {
                     type="button"
                     onClick={() => handleTriggerValidityScan('active_only')}
                     disabled={activeJobIds.length > 0 || !scanSiteId}
-                    className="text-xs font-bold px-3 py-2 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
+                    className="text-xs font-bold px-3 py-2 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
                   >
                     Refresh Active ({periodLabel})
                   </button>
@@ -1822,7 +1823,7 @@ export default function DpMasterManifestsPage() {
                     type="button"
                     onClick={() => handleTriggerValidityScan('selected_checked')}
                     disabled={activeJobIds.length > 0 || selectedScanManifests.length === 0}
-                    className="text-xs font-bold px-3.5 py-2 rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40"
+                    className="text-xs font-bold px-3.5 py-2 rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40 cursor-pointer"
                   >
                     Scan Checked ({selectedScanManifests.length})
                   </button>
@@ -1835,7 +1836,7 @@ export default function DpMasterManifestsPage() {
                     <select
                       value={scanSiteId}
                       onChange={(e) => setScanSiteId(e.target.value)}
-                      className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[140px]"
+                      className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-300 bg-white min-w-[140px] cursor-pointer"
                     >
                       {sites.map((s) => (
                         <option key={s.id} value={s.id}>
@@ -1847,7 +1848,7 @@ export default function DpMasterManifestsPage() {
                       type="button"
                       onClick={handleTriggerCatalogOnlySync}
                       disabled={activeJobIds.length > 0 || !scanSiteId}
-                      className="text-xs font-bold px-4 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                      className="text-xs font-bold px-4 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
                     >
                       {activeJobIds.length > 0
                         ? 'Syncing Catalog...'
@@ -1855,7 +1856,8 @@ export default function DpMasterManifestsPage() {
                     </button>
                   </div>
                   <span className="text-[11px] text-slate-500">
-                    Scans all report dropdowns &amp; direct summary reports without opening Beneficiary Page-1.
+                    Scans all report dropdowns &amp; direct summary reports without opening
+                    Beneficiary Page-1.
                   </span>
                 </div>
               )}
@@ -1863,21 +1865,22 @@ export default function DpMasterManifestsPage() {
               {syncModeTab !== 'validity_only' && selectedScanManifests.length > 0 && (
                 <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-amber-900">
-                    {selectedScanManifests.length} manifest(s) checked below for targeted validity refresh.
+                    {selectedScanManifests.length} manifest(s) checked below for targeted validity
+                    refresh.
                   </span>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => handleTriggerValidityScan('selected_checked')}
                       disabled={activeJobIds.length > 0}
-                      className="text-xs font-bold px-3.5 py-1.5 rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40"
+                      className="text-xs font-bold px-3.5 py-1.5 rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40 cursor-pointer"
                     >
                       Scan Checked ({selectedScanManifests.length})
                     </button>
                     <button
                       type="button"
                       onClick={() => setSelectedForScanIds({})}
-                      className="text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+                      className="text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
                     >
                       Clear Checks
                     </button>
@@ -1896,7 +1899,7 @@ export default function DpMasterManifestsPage() {
                       <button
                         type="button"
                         onClick={() => setActiveJobs([])}
-                        className="text-slate-400 hover:text-white"
+                        className="text-slate-400 hover:text-white cursor-pointer"
                       >
                         Clear
                       </button>
@@ -1915,8 +1918,8 @@ export default function DpMasterManifestsPage() {
 
             {/* KPI Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="bg-white border border-emerald-200 rounded-xl p-3.5 shadow-sm">
-                <span className="text-[11px] font-semibold text-emerald-700 uppercase">
+              <div className="bg-white border border-emerald-200 rounded-2xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-bold text-emerald-700 uppercase">
                   Active (
                   {portalFilter === 'ALL'
                     ? 'All Portals'
@@ -1925,32 +1928,32 @@ export default function DpMasterManifestsPage() {
                     : siteNameById(portalFilter)}{' '}
                   • {periodLabel})
                 </span>
-                <p className="text-2xl font-extrabold text-emerald-900 mt-1">{activeTotalCount}</p>
+                <p className="text-2xl font-black text-emerald-900 mt-1">{activeTotalCount}</p>
               </div>
-              <div className="bg-white border border-amber-200 rounded-xl p-3.5 shadow-sm">
-                <span className="text-[11px] font-semibold text-amber-700 uppercase">
+              <div className="bg-white border border-amber-200 rounded-2xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-bold text-amber-700 uppercase">
                   Pending Review
                 </span>
-                <p className="text-2xl font-extrabold text-amber-900 mt-1">{pendingReviewCount}</p>
+                <p className="text-2xl font-black text-amber-900 mt-1">{pendingReviewCount}</p>
               </div>
-              <div className="bg-white border border-rose-200 rounded-xl p-3.5 shadow-sm">
-                <span className="text-[11px] font-semibold text-rose-700 uppercase">
+              <div className="bg-white border border-rose-200 rounded-2xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-bold text-rose-700 uppercase">
                   Active Missing DP / Type / Product
                 </span>
-                <p className="text-2xl font-extrabold text-rose-900 mt-1">
+                <p className="text-2xl font-black text-rose-900 mt-1">
                   {unassignedOrUnmappedCount}
                 </p>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-sm">
-                <span className="text-[11px] font-semibold text-slate-500 uppercase">
+              <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm">
+                <span className="text-[11px] font-bold text-slate-500 uppercase">
                   Inactive for {periodLabel}
                 </span>
-                <p className="text-2xl font-extrabold text-slate-700 mt-1">{inactiveTotalCount}</p>
+                <p className="text-2xl font-black text-slate-700 mt-1">{inactiveTotalCount}</p>
               </div>
             </div>
 
             {/* Camp / DP Selector Dropdown, Select All Active & Filters */}
-            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <label className="text-xs font-extrabold uppercase text-slate-600">
@@ -1959,7 +1962,7 @@ export default function DpMasterManifestsPage() {
                   <select
                     value={selectedDpDropdown}
                     onChange={(e) => setSelectedDpDropdown(e.target.value)}
-                    className="text-sm font-bold px-3 py-2 rounded-lg border-2 border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[260px]"
+                    className="text-sm font-bold px-3 py-2 rounded-xl border-2 border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[260px] cursor-pointer"
                   >
                     <option value="ALL_GROUPED">
                       All Camps / DPs (Grouped by DP — {filteredManifests.length})
@@ -1987,7 +1990,7 @@ export default function DpMasterManifestsPage() {
                     type="button"
                     onClick={handleToggleSelectAllActive}
                     disabled={visibleActivePortalManifests.length === 0}
-                    className={`text-xs font-bold px-3 py-2 rounded-lg border transition disabled:opacity-40 ${
+                    className={`text-xs font-bold px-3 py-2 rounded-xl border transition disabled:opacity-40 cursor-pointer ${
                       allVisibleActiveChecked
                         ? 'bg-emerald-700 text-white border-emerald-700'
                         : 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
@@ -1998,7 +2001,7 @@ export default function DpMasterManifestsPage() {
                       : `Select All Active Manifests (${visibleActivePortalManifests.length})`}
                   </button>
 
-                  <label className="flex items-center gap-2 text-xs font-semibold px-3 py-2 rounded-lg border border-slate-300 bg-slate-50 cursor-pointer select-none">
+                  <label className="flex items-center gap-2 text-xs font-semibold px-3 py-2 rounded-xl border border-slate-300 bg-slate-50 cursor-pointer select-none">
                     <input
                       type="checkbox"
                       checked={showInactive}
@@ -2011,7 +2014,7 @@ export default function DpMasterManifestsPage() {
                     <button
                       type="button"
                       onClick={() => setBulkApproveIds(visiblePendingIds)}
-                      className="text-xs font-bold px-3 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                      className="text-xs font-bold px-3 py-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
                     >
                       Approve Visible Pending ({visiblePendingIds.length})
                     </button>
@@ -2019,18 +2022,18 @@ export default function DpMasterManifestsPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 pt-1 border-t border-slate-100">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 pt-2 border-t border-slate-100">
                 <input
                   type="text"
                   value={searchText}
                   onChange={(e) => setSearchText(e.target.value)}
                   placeholder="Search manifest name, camp, DP, or type..."
-                  className="lg:col-span-4 text-xs px-3 py-2 border border-slate-300 rounded-lg"
+                  className="lg:col-span-4 text-xs px-3 py-2 border border-slate-300 rounded-xl"
                 />
                 <select
                   value={portalFilter}
                   onChange={(e) => setPortalFilter(e.target.value)}
-                  className="lg:col-span-2 text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                  className="lg:col-span-2 text-xs px-2.5 py-2 border border-slate-300 rounded-xl bg-white font-semibold cursor-pointer"
                 >
                   <option value="ALL">All Portals</option>
                   {sites.map((s) => (
@@ -2043,7 +2046,7 @@ export default function DpMasterManifestsPage() {
                 <select
                   value={typeFilter}
                   onChange={(e) => setTypeFilter(e.target.value)}
-                  className="lg:col-span-3 text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white"
+                  className="lg:col-span-3 text-xs px-2.5 py-2 border border-slate-300 rounded-xl bg-white cursor-pointer"
                 >
                   <option value="ALL">All Manifest Types</option>
                   <option value="MISSING">⚠ Unassigned Type Only</option>
@@ -2056,10 +2059,12 @@ export default function DpMasterManifestsPage() {
                 <select
                   value={issueFilter}
                   onChange={(e) => setIssueFilter(e.target.value as any)}
-                  className="lg:col-span-3 text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white"
+                  className="lg:col-span-3 text-xs px-2.5 py-2 border border-slate-300 rounded-xl bg-white cursor-pointer"
                 >
                   <option value="all">Filter: All Items</option>
-                  <option value="needs_mapping">⚠ Needs Mapping (Missing DP / Type / Products)</option>
+                  <option value="needs_mapping">
+                    ⚠ Needs Mapping (Missing DP / Type / Products)
+                  </option>
                   <option value="pending_review">Pending Review Only</option>
                   <option value="approved">Approved Only</option>
                 </select>
@@ -2068,16 +2073,17 @@ export default function DpMasterManifestsPage() {
 
             {/* Camp / DP Grouped Manifest List */}
             {loading ? (
-              <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+              <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
                 Loading Master Manifest Registry...
               </div>
             ) : groupedManifestSections.length === 0 ? (
-              <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2 shadow-sm">
+              <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
                 <p className="text-sm font-bold text-slate-700">
                   No manifests match your current period ({periodLabel}) or filter selection
                 </p>
                 <p className="text-xs text-slate-500">
-                  Switch to &ldquo;Whole Month&rdquo;, pick an earlier date, toggle &ldquo;Show Inactive&rdquo;, or run Smart Sync above.
+                  Switch to &ldquo;Whole Month&rdquo;, pick an earlier date, toggle &ldquo;Show
+                  Inactive&rdquo;, or run Smart Sync above.
                 </p>
               </div>
             ) : (
@@ -2096,7 +2102,7 @@ export default function DpMasterManifestsPage() {
                   return (
                     <div
                       key={group.groupKey}
-                      className={`rounded-xl border overflow-hidden shadow-sm ${
+                      className={`rounded-2xl border overflow-hidden shadow-sm ${
                         group.isUnassigned
                           ? 'border-rose-300 bg-rose-50/20'
                           : 'border-slate-200 bg-white'
@@ -2117,7 +2123,7 @@ export default function DpMasterManifestsPage() {
                               [group.groupKey]: !prev[group.groupKey],
                             }))
                           }
-                          className="flex flex-wrap items-center gap-2 text-left flex-1 min-w-0"
+                          className="flex flex-wrap items-center gap-2 text-left flex-1 min-w-0 cursor-pointer"
                         >
                           <span className="text-xs font-bold text-slate-500">
                             {isCollapsed ? '▶' : '▼'}
@@ -2137,7 +2143,7 @@ export default function DpMasterManifestsPage() {
                             <button
                               type="button"
                               onClick={() => toggleGroupScanCheckboxes(group.items)}
-                              className="px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-700 hover:bg-amber-50 font-semibold"
+                              className="px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-700 hover:bg-amber-50 font-semibold cursor-pointer"
                             >
                               {allGroupChecked
                                 ? 'Uncheck Group'
@@ -2308,7 +2314,7 @@ export default function DpMasterManifestsPage() {
                                   </div>
 
                                   <div className="xl:w-[330px] shrink-0 space-y-2">
-                                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-2 space-y-1.5">
+                                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2 space-y-1.5">
                                       <div className="flex items-center justify-between text-[11px]">
                                         <span className="font-bold text-slate-700">
                                           Progress ({pct}%)
@@ -2354,7 +2360,7 @@ export default function DpMasterManifestsPage() {
                                       <button
                                         type="button"
                                         onClick={() => openEditModal(m)}
-                                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
                                       >
                                         Review &amp; Edit
                                       </button>
@@ -2362,7 +2368,7 @@ export default function DpMasterManifestsPage() {
                                         <button
                                           type="button"
                                           onClick={() => handleQuickApprove([m.id])}
-                                          className="text-xs font-bold px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                                          className="text-xs font-bold px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
                                         >
                                           Approve
                                         </button>
@@ -2372,7 +2378,7 @@ export default function DpMasterManifestsPage() {
                                         onChange={(e) =>
                                           handleQuickStatusOverride(m, e.target.value as any)
                                         }
-                                        className="text-[11px] font-semibold px-2 py-1.5 rounded-lg border border-slate-300 bg-white"
+                                        className="text-[11px] font-semibold px-2 py-1.5 rounded-lg border border-slate-300 bg-white cursor-pointer"
                                       >
                                         <option value="auto">Auto Date</option>
                                         <option value="force_active">Force Active</option>
@@ -2387,7 +2393,7 @@ export default function DpMasterManifestsPage() {
                                             label: m.title,
                                           })
                                         }
-                                        className="text-xs font-semibold px-2 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                                        className="text-xs font-semibold px-2 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer"
                                       >
                                         Del
                                       </button>
@@ -2410,32 +2416,34 @@ export default function DpMasterManifestsPage() {
         {/* TAB 2: UNIVERSAL AUTO-ROUTING SETTINGS, TYPE DEFAULTS & KEYWORD PRODUCT RULES */}
         {activeWorkspaceTab === 'routing' && (
           <div className="space-y-6">
-            <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-bold text-indigo-950">
+                <h2 className="text-sm font-black text-indigo-950">
                   Universal Routing Engine (Rearranges Both Master Manifests &amp; DP Live Catalog)
                 </h2>
                 <p className="text-xs text-indigo-800 mt-0.5">
-                  Configure Camp → DP mapping, Manifest Type rules, and Name-Keyword Auto-Product rules below, then apply globally.
+                  Configure Camp → DP mapping, Manifest Type rules, and Name-Keyword Auto-Product
+                  rules below, then apply globally.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setApplyModalOpen(true)}
-                className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm"
+                className="text-xs font-bold px-4 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm cursor-pointer"
               >
                 ⚡ Apply Universal Rules Now
               </button>
             </div>
 
             {/* Section A: Universal Camp -> DP Routing */}
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
               <div className="px-4 py-3 bg-slate-100 border-b border-slate-200">
-                <h3 className="text-sm font-bold text-slate-900">
+                <h3 className="text-sm font-black text-slate-900">
                   A. Universal Camp → Distribution Point (DP) Routing
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Any manifest matching a camp&apos;s keywords automatically inherits its assigned Distribution Point across all portals (LPG &amp; NFI).
+                  Any manifest matching a camp&apos;s keywords automatically inherits its assigned
+                  Distribution Point across all portals (LPG &amp; NFI).
                 </p>
               </div>
               <div className="divide-y divide-slate-100">
@@ -2461,7 +2469,7 @@ export default function DpMasterManifestsPage() {
                               [camp.id]: { ...edit, dpId: e.target.value },
                             }))
                           }
-                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold"
+                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold cursor-pointer"
                         >
                           <option value="">-- Link Distribution Point --</option>
                           {dps.map((dp) => (
@@ -2490,7 +2498,7 @@ export default function DpMasterManifestsPage() {
                           type="button"
                           onClick={() => handleSaveCampRouting(camp.id)}
                           disabled={savingCampId === camp.id}
-                          className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                          className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
                         >
                           {savingCampId === camp.id ? 'Saving...' : 'Save Rule'}
                         </button>
@@ -2503,10 +2511,10 @@ export default function DpMasterManifestsPage() {
 
             {/* Section B: Manifest Type Routing, Text Extractor & Default Products */}
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-              <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+              <div className="xl:col-span-5 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                 <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">
+                    <h3 className="text-sm font-black text-slate-900">
                       B. Configured Manifest Types ({manifestTypes.length})
                     </h3>
                     <p className="text-[11px] text-slate-500">
@@ -2516,7 +2524,7 @@ export default function DpMasterManifestsPage() {
                   <button
                     type="button"
                     onClick={resetTypeRuleForm}
-                    className="text-xs font-bold px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                    className="text-xs font-bold px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
                   >
                     + New Type
                   </button>
@@ -2525,7 +2533,8 @@ export default function DpMasterManifestsPage() {
                 <div className="divide-y divide-slate-100 max-h-[650px] overflow-y-auto">
                   {manifestTypes.length === 0 ? (
                     <div className="p-6 text-center text-xs text-slate-500">
-                      No Manifest Types configured yet. Create your first Manifest Type on the right.
+                      No Manifest Types configured yet. Create your first Manifest Type on the
+                      right.
                     </div>
                   ) : (
                     manifestTypes.map((t) => {
@@ -2561,7 +2570,7 @@ export default function DpMasterManifestsPage() {
                               <button
                                 type="button"
                                 onClick={() => loadTypeIntoEditor(t)}
-                                className="text-xs font-semibold px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200"
+                                className="text-xs font-semibold px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 cursor-pointer"
                               >
                                 Edit Rules
                               </button>
@@ -2574,7 +2583,7 @@ export default function DpMasterManifestsPage() {
                                     label: t.name,
                                   })
                                 }
-                                className="text-xs font-semibold px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100"
+                                className="text-xs font-semibold px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 cursor-pointer"
                               >
                                 Del
                               </button>
@@ -2629,9 +2638,9 @@ export default function DpMasterManifestsPage() {
                 </div>
               </div>
 
-              <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-4">
+              <div className="xl:col-span-7 bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-                  <h3 className="text-sm font-bold text-slate-900">
+                  <h3 className="text-sm font-black text-slate-900">
                     {editingTypeId
                       ? `Edit Manifest Type Rule: ${typeNameInput}`
                       : '+ Create New Manifest Type Rule & Default Products'}
@@ -2640,7 +2649,7 @@ export default function DpMasterManifestsPage() {
                     <button
                       type="button"
                       onClick={resetTypeRuleForm}
-                      className="text-xs text-slate-500 hover:text-slate-900 font-semibold"
+                      className="text-xs text-slate-500 hover:text-slate-900 font-semibold cursor-pointer"
                     >
                       Cancel Edit
                     </button>
@@ -2670,7 +2679,7 @@ export default function DpMasterManifestsPage() {
                       <select
                         value={typeDefaultCatInput}
                         onChange={(e) => setTypeDefaultCatInput(e.target.value as any)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-semibold"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-semibold cursor-pointer"
                       >
                         {(
                           Object.keys(CATEGORY_LABELS) as MasterManifest['report_category'][]
@@ -2727,7 +2736,7 @@ export default function DpMasterManifestsPage() {
                             setSampleManifestId(e.target.value);
                             setSelectedSnippet('');
                           }}
-                          className="text-[11px] px-2.5 py-1 border border-amber-300 rounded-lg bg-white max-w-xs"
+                          className="text-[11px] px-2.5 py-1 border border-amber-300 rounded-lg bg-white max-w-xs cursor-pointer"
                         >
                           {manifests.map((m) => (
                             <option key={m.id} value={m.id}>
@@ -2741,7 +2750,8 @@ export default function DpMasterManifestsPage() {
                         <>
                           <div className="space-y-1">
                             <p className="text-[10px] text-amber-800">
-                              Highlight any exact text portion with your mouse, or click any extracted word pill below:
+                              Highlight any exact text portion with your mouse, or click any
+                              extracted word pill below:
                             </p>
                             <div
                               onMouseUp={() => {
@@ -2767,7 +2777,7 @@ export default function DpMasterManifestsPage() {
                                     appendKeywordToTypeInput(selectedSnippet);
                                     setSelectedSnippet('');
                                   }}
-                                  className="text-[11px] font-bold px-2.5 py-0.5 rounded bg-amber-600 text-white hover:bg-amber-700"
+                                  className="text-[11px] font-bold px-2.5 py-0.5 rounded bg-amber-600 text-white hover:bg-amber-700 cursor-pointer"
                                 >
                                   + Add Highlighted Text
                                 </button>
@@ -2781,7 +2791,7 @@ export default function DpMasterManifestsPage() {
                                 key={ti}
                                 type="button"
                                 onClick={() => appendKeywordToTypeInput(tok)}
-                                className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-amber-300 text-amber-950 hover:bg-amber-200 font-mono"
+                                className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-amber-300 text-amber-950 hover:bg-amber-200 font-mono cursor-pointer"
                               >
                                 + {tok}
                               </button>
@@ -2792,7 +2802,8 @@ export default function DpMasterManifestsPage() {
 
                       <div className="pt-2 border-t border-amber-200">
                         <span className="text-[11px] font-bold text-amber-950 block mb-1">
-                          Live Match Preview: {liveTypeMatchPreview.length} manifest(s) match this rule
+                          Live Match Preview: {liveTypeMatchPreview.length} manifest(s) match this
+                          rule
                         </span>
                         {liveTypeMatchPreview.length > 0 && (
                           <div className="max-h-24 overflow-y-auto space-y-1 bg-white p-2 rounded-lg border border-amber-100 text-[11px] font-mono">
@@ -2815,7 +2826,7 @@ export default function DpMasterManifestsPage() {
                     </div>
                   )}
 
-                  {/* Default Warehouse Products (Product Name Only — No Default Qty) */}
+                  {/* Default Warehouse Products */}
                   <div className="space-y-2.5 pt-1">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-1">
                       <span className="text-xs font-extrabold uppercase text-slate-600">
@@ -2837,7 +2848,7 @@ export default function DpMasterManifestsPage() {
                               { product_id: '', qty_per_hh: 1, report_column_header: '' },
                             ])
                           }
-                          className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+                          className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
                         >
                           + Add Default Product
                         </button>
@@ -2846,7 +2857,8 @@ export default function DpMasterManifestsPage() {
 
                     {typeDefaultProdRows.length === 0 ? (
                       <p className="text-[11px] text-slate-400 italic">
-                        No default products added yet. (For mixed types like General NFI, leave empty here and use Section C below!)
+                        No default products added yet. (For mixed types like General NFI, leave
+                        empty here and use Section C below!)
                       </p>
                     ) : (
                       <div className="space-y-2">
@@ -2874,7 +2886,7 @@ export default function DpMasterManifestsPage() {
                                     )
                                   )
                                 }
-                                className="w-full px-2 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                                className="w-full px-2 py-1.5 border border-slate-300 rounded-lg bg-white text-xs cursor-pointer"
                               >
                                 <option value="">-- Select Product --</option>
                                 {filteredProductsForTypeModal.map((p) => (
@@ -2923,7 +2935,7 @@ export default function DpMasterManifestsPage() {
                                 onClick={() =>
                                   setTypeDefaultProdRows((prev) => prev.filter((_, i) => i !== idx))
                                 }
-                                className="px-2.5 py-1.5 rounded bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-bold"
+                                className="px-2.5 py-1.5 rounded bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-bold cursor-pointer"
                               >
                                 ✕
                               </button>
@@ -2939,7 +2951,7 @@ export default function DpMasterManifestsPage() {
                       <button
                         type="button"
                         onClick={resetTypeRuleForm}
-                        className="px-4 py-2 rounded-lg border border-slate-300 bg-white font-semibold"
+                        className="px-4 py-2 rounded-lg border border-slate-300 bg-white font-semibold cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -2947,7 +2959,7 @@ export default function DpMasterManifestsPage() {
                     <button
                       type="submit"
                       disabled={savingTypeRule}
-                      className="px-5 py-2 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50"
+                      className="px-5 py-2 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
                     >
                       {savingTypeRule
                         ? 'Saving...'
@@ -2960,7 +2972,7 @@ export default function DpMasterManifestsPage() {
               </div>
             </div>
 
-            {/* Section C: Manifest Name Keyword -> Auto-Route Category & Auto-Attach Warehouse Products */}
+            {/* Section C: Product Keyword Auto-Attach Rules */}
             <ProductKeywordRulesPanel
               rules={productKeywordRules}
               manifests={manifests}
@@ -2975,7 +2987,7 @@ export default function DpMasterManifestsPage() {
           </div>
         )}
 
-        {/* TAB 3: AT-A-GLANCE CATEGORY BOARD WITH DRAG-AND-DROP & COLLAPSIBLE PRODUCTS */}
+        {/* TAB 3: AT-A-GLANCE CATEGORY BOARD */}
         {activeWorkspaceTab === 'category_board' && (
           <CategoryGlanceBoard
             manifests={portalScopedManifests}
@@ -2998,7 +3010,7 @@ export default function DpMasterManifestsPage() {
           />
         )}
 
-        {/* TAB 4: MANIFEST ALIGNMENT (MANUAL -> AUTO-SCANNED GDT MERGE & DIRECT LINK) */}
+        {/* TAB 4: MANIFEST ALIGNMENT */}
         {activeWorkspaceTab === 'alignment' && (
           <ManifestAlignmentPanel
             manifests={manifests}
@@ -3030,13 +3042,14 @@ export default function DpMasterManifestsPage() {
                   Apply Universal Auto-Routing Rules Globally
                 </h3>
                 <p className="text-xs text-indigo-800 mt-0.5">
-                  Applies Camp → DP, Manifest Types, Type Defaults &amp; Name-Keyword Product Rules globally
+                  Applies Camp → DP, Manifest Types, Type Defaults &amp; Name-Keyword Product Rules
+                  globally
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => !applyingRules && setApplyModalOpen(false)}
-                className="text-indigo-800 font-bold px-2 py-1"
+                className="text-indigo-800 font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -3062,7 +3075,8 @@ export default function DpMasterManifestsPage() {
                       Safe Fill Missing Only (Recommended)
                     </div>
                     <p className="text-slate-600 mt-0.5">
-                      Fills empty Camp, DP, Manifest Type, attaches Default &amp; Keyword-matched Products, and maps Unassigned links in DP Live Catalog.
+                      Fills empty Camp, DP, Manifest Type, attaches Default &amp; Keyword-matched
+                      Products, and maps Unassigned links in DP Live Catalog.
                     </p>
                   </div>
                 </div>
@@ -3088,7 +3102,8 @@ export default function DpMasterManifestsPage() {
                       Re-Sync All Pending Review &amp; Live Catalog Links
                     </div>
                     <p className="text-slate-600 mt-0.5">
-                      Re-evaluates Camp, DP, Manifest Type, Category &amp; Keyword Products on unapproved manifests. Approved manifests keep manual overrides.
+                      Re-evaluates Camp, DP, Manifest Type, Category &amp; Keyword Products on
+                      unapproved manifests. Approved manifests keep manual overrides.
                     </p>
                   </div>
                 </div>
@@ -3108,7 +3123,7 @@ export default function DpMasterManifestsPage() {
                 type="button"
                 onClick={() => setApplyModalOpen(false)}
                 disabled={applyingRules}
-                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white cursor-pointer"
               >
                 Cancel
               </button>
@@ -3116,7 +3131,7 @@ export default function DpMasterManifestsPage() {
                 type="button"
                 onClick={handleExecuteUniversalRouting}
                 disabled={applyingRules}
-                className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                className="text-xs font-bold px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
               >
                 {applyingRules ? 'Applying Rules...' : 'Run Global Auto-Routing'}
               </button>
@@ -3125,7 +3140,7 @@ export default function DpMasterManifestsPage() {
         </div>
       )}
 
-      {/* Modal 2: Review & Edit Manifest (Clean Product Selector without Default Qty) */}
+      {/* Modal 2: Review & Edit Manifest (Spacious SportyDatePickers) */}
       {editModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-4"
@@ -3143,13 +3158,14 @@ export default function DpMasterManifestsPage() {
                     : 'Add Manual Manifest'}
                 </h3>
                 <p className="text-xs text-slate-300">
-                  Select Manifest Type from dropdown to auto-load default warehouse products or adjust manually
+                  Select Manifest Type from dropdown to auto-load default warehouse products or
+                  adjust manually
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => !savingManifest && setEditModalOpen(false)}
-                className="text-slate-300 hover:text-white font-bold px-2 py-1"
+                className="text-slate-300 hover:text-white font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -3160,7 +3176,7 @@ export default function DpMasterManifestsPage() {
                 <h4 className="text-xs font-extrabold uppercase text-slate-500 border-b border-slate-200 pb-1">
                   1. Manifest Details, Camp / DP &amp; Manifest Type
                 </h4>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
                   <div className="md:col-span-2">
                     <label className="block font-semibold text-slate-700 mb-1">
                       Manifest Title *
@@ -3170,7 +3186,7 @@ export default function DpMasterManifestsPage() {
                       value={formTitle}
                       onChange={(e) => setFormTitle(e.target.value)}
                       placeholder="e.g., CXB: Camp 04Ext LPG Distribution"
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                     />
                   </div>
 
@@ -3181,7 +3197,7 @@ export default function DpMasterManifestsPage() {
                     <select
                       value={formDpId}
                       onChange={(e) => setFormDpId(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white cursor-pointer"
                     >
                       <option value="">-- Select Distribution Point --</option>
                       {dps.map((dp) => (
@@ -3204,7 +3220,7 @@ export default function DpMasterManifestsPage() {
                           setFormDpId(foundCamp.distribution_point_id);
                         }
                       }}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white cursor-pointer"
                     >
                       <option value="">-- Select Camp --</option>
                       {camps.map((c) => (
@@ -3228,7 +3244,7 @@ export default function DpMasterManifestsPage() {
                           applySelectedTypeDefaultsToForm(chosen, false);
                         }
                       }}
-                      className="w-full px-3 py-2 border border-indigo-300 rounded-lg bg-white font-semibold"
+                      className="w-full px-3 py-2 border border-indigo-300 rounded-xl bg-white font-semibold cursor-pointer"
                     >
                       <option value="">-- Select Manifest Type --</option>
                       {manifestTypes.map((t) => (
@@ -3255,7 +3271,7 @@ export default function DpMasterManifestsPage() {
                         value={formOtherTypeDesc}
                         onChange={(e) => setFormOtherTypeDesc(e.target.value)}
                         placeholder="Enter custom manifest type note..."
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                       />
                     </div>
                   ) : (
@@ -3266,7 +3282,7 @@ export default function DpMasterManifestsPage() {
                       <select
                         value={formPortalSiteId}
                         onChange={(e) => setFormPortalSiteId(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white cursor-pointer"
                       >
                         <option value="">Manual / No Portal</option>
                         {sites.map((s) => (
@@ -3278,27 +3294,22 @@ export default function DpMasterManifestsPage() {
                     </div>
                   )}
 
-                  <div>
-                    <label className="block font-semibold text-slate-700 mb-1">
-                      Valid From (Begin Date)
-                    </label>
-                    <input
-                      type="date"
+                  {/* Spacious 50/50 Row for Valid From & Valid To */}
+                  <div className="md:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <SportyDatePicker
+                      label="Valid From (Begin Date)"
                       value={formValidFrom}
-                      onChange={(e) => setFormValidFrom(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      onChange={setFormValidFrom}
+                      allowClear
+                      compact
                     />
-                  </div>
-
-                  <div>
-                    <label className="block font-semibold text-slate-700 mb-1">
-                      Valid To (End Date)
-                    </label>
-                    <input
-                      type="date"
+                    <SportyDatePicker
+                      label="Valid To (End Date)"
                       value={formValidTo}
-                      onChange={(e) => setFormValidTo(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      onChange={setFormValidTo}
+                      allowClear
+                      compact
+                      align="right"
                     />
                   </div>
 
@@ -3309,7 +3320,7 @@ export default function DpMasterManifestsPage() {
                     <select
                       value={formStatusOverride}
                       onChange={(e) => setFormStatusOverride(e.target.value as any)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white cursor-pointer"
                     >
                       <option value="auto">Auto (Active within Valid From → To)</option>
                       <option value="force_active">Force Active</option>
@@ -3326,7 +3337,7 @@ export default function DpMasterManifestsPage() {
                       min={0}
                       value={formTargetTotal}
                       onChange={(e) => setFormTargetTotal(parseInt(e.target.value || '0', 10) || 0)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                     />
                   </div>
                 </div>
@@ -3337,27 +3348,27 @@ export default function DpMasterManifestsPage() {
                   2. Auto-Reporting Category &amp; Source Daily Report
                 </h4>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {(
-                    Object.keys(CATEGORY_LABELS) as MasterManifest['report_category'][]
-                  ).map((catKey) => {
-                    const info = CATEGORY_LABELS[catKey];
-                    const selected = formReportCategory === catKey;
-                    return (
-                      <button
-                        key={catKey}
-                        type="button"
-                        onClick={() => setFormReportCategory(catKey)}
-                        className={`text-left p-2.5 rounded-xl border transition ${
-                          selected
-                            ? 'bg-indigo-50 border-indigo-500 ring-1 ring-indigo-500'
-                            : 'bg-white border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        <div className="text-xs font-bold text-slate-900">{info.label}</div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">{info.desc}</div>
-                      </button>
-                    );
-                  })}
+                  {(Object.keys(CATEGORY_LABELS) as MasterManifest['report_category'][]).map(
+                    (catKey) => {
+                      const info = CATEGORY_LABELS[catKey];
+                      const selected = formReportCategory === catKey;
+                      return (
+                        <button
+                          key={catKey}
+                          type="button"
+                          onClick={() => setFormReportCategory(catKey)}
+                          className={`text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                            selected
+                              ? 'bg-indigo-50 border-indigo-500 ring-1 ring-indigo-500'
+                              : 'bg-white border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="text-xs font-bold text-slate-900">{info.label}</div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">{info.desc}</div>
+                        </button>
+                      );
+                    }
+                  )}
                 </div>
 
                 {formReportCategory !== 'manual_only' && (
@@ -3371,7 +3382,7 @@ export default function DpMasterManifestsPage() {
                       value={formSourceDailyReport}
                       onChange={(e) => setFormSourceDailyReport(e.target.value)}
                       placeholder="Select or type daily report name..."
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                     />
                     <datalist id="dp-daily-reports-list">
                       {dailyReportsForFormPortal.map((r) => (
@@ -3394,7 +3405,7 @@ export default function DpMasterManifestsPage() {
                         onClick={() =>
                           applySelectedTypeDefaultsToForm(matchedFormTypeRow.name, true)
                         }
-                        className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+                        className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
                       >
                         Load &ldquo;{matchedFormTypeRow.name}&rdquo; Defaults (
                         {matchedFormTypeDefaults.length})
@@ -3420,7 +3431,7 @@ export default function DpMasterManifestsPage() {
                           },
                         ])
                       }
-                      className="text-xs font-bold px-3 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+                      className="text-xs font-bold px-3 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
                     >
                       + Add Product
                     </button>
@@ -3429,7 +3440,8 @@ export default function DpMasterManifestsPage() {
 
                 {formProductRules.length === 0 ? (
                   <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
-                    No warehouse products connected yet. Select a Manifest Type with defaults or click &ldquo;+ Add Product&rdquo;.
+                    No warehouse products connected yet. Select a Manifest Type with defaults or
+                    click &ldquo;+ Add Product&rdquo;.
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -3457,7 +3469,7 @@ export default function DpMasterManifestsPage() {
                                 )
                               )
                             }
-                            className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                            className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs cursor-pointer"
                           >
                             <option value="">-- Select Product --</option>
                             {filteredProductsForManifestModal.map((p) => (
@@ -3504,7 +3516,7 @@ export default function DpMasterManifestsPage() {
                             onClick={() =>
                               setFormProductRules((prev) => prev.filter((_, i) => i !== idx))
                             }
-                            className="px-2.5 py-1.5 rounded bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-bold"
+                            className="px-2.5 py-1.5 rounded bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-bold cursor-pointer"
                           >
                             ✕
                           </button>
@@ -3521,7 +3533,7 @@ export default function DpMasterManifestsPage() {
                 type="button"
                 onClick={() => setEditModalOpen(false)}
                 disabled={savingManifest}
-                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
               >
                 Cancel
               </button>
@@ -3530,7 +3542,7 @@ export default function DpMasterManifestsPage() {
                   type="button"
                   onClick={() => handleSaveManifest('pending_review')}
                   disabled={savingManifest}
-                  className="text-xs font-semibold px-4 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900"
+                  className="text-xs font-semibold px-4 py-2 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 cursor-pointer"
                 >
                   Save as Pending
                 </button>
@@ -3538,7 +3550,7 @@ export default function DpMasterManifestsPage() {
                   type="button"
                   onClick={() => handleSaveManifest('approved')}
                   disabled={savingManifest}
-                  className="text-xs font-bold px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                  className="text-xs font-bold px-4 py-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                 >
                   {savingManifest ? 'Saving...' : 'Save & Approve'}
                 </button>
@@ -3563,21 +3575,22 @@ export default function DpMasterManifestsPage() {
                 Approve {bulkApproveIds.length} Pending Manifest(s)?
               </h3>
               <p className="text-xs text-emerald-800 mt-1">
-                Confirm approval for all currently visible pending manifests. You can still edit products or rules anytime later.
+                Confirm approval for all currently visible pending manifests. You can still edit
+                products or rules anytime later.
               </p>
             </div>
             <div className="px-5 py-3 bg-slate-50 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setBulkApproveIds(null)}
-                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={() => handleQuickApprove(bulkApproveIds)}
-                className="text-xs font-bold px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                className="text-xs font-bold px-4 py-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
               >
                 Confirm &amp; Approve All
               </button>
@@ -3586,7 +3599,7 @@ export default function DpMasterManifestsPage() {
         </div>
       )}
 
-      {/* Modal 4: Master-Password Protected Permanent Delete */}
+      {/* Modal 4: Common Master Password Protected Permanent Delete */}
       {deleteTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
@@ -3599,7 +3612,9 @@ export default function DpMasterManifestsPage() {
             <div className="px-5 py-4 bg-rose-50 border-b border-rose-100 flex items-start justify-between gap-2">
               <div>
                 <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-rose-600 text-white">
-                  {deleteStep === 1 ? 'Step 1: Master Password' : 'Step 2: Final Confirmation'}
+                  {deleteStep === 1
+                    ? 'Step 1: Common Master Password'
+                    : 'Step 2: Final Confirmation'}
                 </span>
                 <h3 className="text-base font-bold text-rose-950 mt-1">
                   Delete{' '}
@@ -3617,7 +3632,7 @@ export default function DpMasterManifestsPage() {
               <button
                 type="button"
                 onClick={() => !deleteSubmitting && setDeleteTarget(null)}
-                className="text-rose-700 font-bold px-2 py-1"
+                className="text-rose-700 font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -3629,24 +3644,24 @@ export default function DpMasterManifestsPage() {
                   type="password"
                   value={deletePassInput}
                   onChange={(e) => setDeletePassInput(e.target.value)}
-                  placeholder="Enter master password..."
+                  placeholder="Enter Common Master Password..."
                   autoFocus
                   required
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
                 />
                 {deleteError && <p className="text-xs text-rose-600 font-semibold">{deleteError}</p>}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => setDeleteTarget(null)}
-                    className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                    className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={deleteSubmitting}
-                    className="text-xs font-bold px-4 py-2 rounded-lg bg-slate-900 text-white disabled:opacity-50"
+                    className="text-xs font-bold px-4 py-2 rounded-xl bg-slate-900 text-white disabled:opacity-50 cursor-pointer"
                   >
                     {deleteSubmitting ? 'Verifying...' : 'Verify & Continue ->'}
                   </button>
@@ -3668,7 +3683,7 @@ export default function DpMasterManifestsPage() {
                     onChange={(e) => setDeleteTypedConfirm(e.target.value)}
                     placeholder="Type DELETE..."
                     autoFocus
-                    className="w-full px-3 py-1.5 text-sm border border-rose-300 rounded-lg bg-white"
+                    className="w-full px-3 py-1.5 text-sm border border-rose-300 rounded-xl bg-white"
                   />
                 </div>
                 {deleteError && <p className="text-xs text-rose-600 font-semibold">{deleteError}</p>}
@@ -3677,7 +3692,7 @@ export default function DpMasterManifestsPage() {
                     type="button"
                     onClick={() => setDeleteTarget(null)}
                     disabled={deleteSubmitting}
-                    className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                    className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -3687,7 +3702,7 @@ export default function DpMasterManifestsPage() {
                     disabled={
                       deleteSubmitting || deleteTypedConfirm.trim().toUpperCase() !== 'DELETE'
                     }
-                    className="text-xs font-bold px-4 py-2 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-40"
+                    className="text-xs font-bold px-4 py-2 rounded-xl bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-40 cursor-pointer"
                   >
                     {deleteSubmitting ? 'Deleting...' : 'Delete Permanently'}
                   </button>

@@ -2,7 +2,6 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icons } from '../../components/Icons';
-import { createClient } from '@supabase/supabase-js';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -10,11 +9,6 @@ import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 interface WarehouseLite {
   id: string;
@@ -116,24 +110,16 @@ function generateClientRequestId(): string {
   return `wh-entry-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function buildAuthHeaders(): Promise<Record<string, string>> {
+function buildAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.access_token) {
-      headers['Authorization'] = `Bearer ${session.access_token}`;
-    }
-    if (session?.user?.id) {
-      headers['x-user-id'] = session.user.id;
-    } else if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined') {
       const raw = localStorage.getItem('user_session');
       const parsed = raw ? JSON.parse(raw) : null;
       if (parsed?.id) headers['x-user-id'] = String(parsed.id);
     }
   } catch {
-    // Handled on server
+    // সার্ভার HttpOnly কুকি দিয়ে অটো-অথেন্টিকেশন সম্পন্ন করবে
   }
   return headers;
 }
@@ -211,11 +197,15 @@ export default function BulkEntryPage() {
   const fetchEntryData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/entry', {
         headers,
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load stock entry data.');
 
@@ -309,7 +299,7 @@ export default function BulkEntryPage() {
     if (isSubmitting) return;
     setIsSubmitting(true);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/entry', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -331,6 +321,11 @@ export default function BulkEntryPage() {
           },
         }),
       });
+
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to save stock entry.');
@@ -424,7 +419,6 @@ export default function BulkEntryPage() {
           const qtyRaw = row[qtyCol >= 0 ? qtyCol : 1];
           const qty = Math.floor(Number(qtyRaw));
 
-          // Skip blank rows or GRAND TOTAL footer row
           if (!codeStr && !qtyRaw) return;
           if (codeStr.toLowerCase().includes('total')) return;
 
@@ -502,7 +496,7 @@ export default function BulkEntryPage() {
 
     setIsSavingEdit(true);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/entry', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -517,6 +511,10 @@ export default function BulkEntryPage() {
           },
         }),
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update transaction.');
 
@@ -534,7 +532,7 @@ export default function BulkEntryPage() {
     if (!txnToRevert) return;
     setIsSavingEdit(true);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/entry', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -544,6 +542,10 @@ export default function BulkEntryPage() {
           payload: { transaction_id: txnToRevert.id },
         }),
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to revert transaction.');
 
@@ -744,64 +746,67 @@ export default function BulkEntryPage() {
   const selectedPartnerObj = partners.find((p) => p.id === bulkPartnerId);
 
   return (
-    <div className="flex flex-col h-full bg-slate-50 w-full animate-in fade-in duration-500 relative">
-      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 pr-16 md:pr-20 shrink-0 shadow-xs justify-between">
-        <div className="flex items-center min-w-0">
-          <button
-            type="button"
-            onClick={() => window.history.back()}
-            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors shrink-0"
-            title="Go Back"
-          >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M10 19l-7-7m0 0l7-7m-7 7h18"
-              />
-            </svg>
-          </button>
-          <div className="min-w-0">
-            <h2 className="text-lg md:text-2xl font-black text-slate-900 truncate">
-              Direct Stock Entry (Bulk)
-            </h2>
-            <p className="text-xs text-slate-500 font-semibold hidden md:block truncate">
-              Atomic inbound stock receipts from Donor, Partner or Contingency
-            </p>
+    <div className="flex flex-col h-full bg-slate-100/80 w-full animate-in fade-in duration-500 relative">
+      {/* Sporty Dark Gradient Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950 text-white border-b border-emerald-900/50 px-4 md:px-6 py-3.5 shrink-0 shadow-md z-10">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => window.history.back()}
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
+              title="Go Back"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
+                />
+              </svg>
+            </button>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
+                Direct Stock Entry (Bulk)
+              </h2>
+              <p className="text-[11px] text-emerald-200/85 font-semibold hidden md:block truncate">
+                Atomic inbound stock receipts from Donor, Partner or Contingency
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="flex space-x-2 shrink-0">
-          <button
-            type="button"
-            onClick={downloadDemoExcel}
-            className="hidden sm:flex bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-extrabold py-2 px-3 rounded-xl text-xs shadow-2xs items-center transition-colors"
-          >
-            <Icons.Download /> <span className="ml-1">Demo Format</span>
-          </button>
-          <button
-            type="button"
-            disabled={noWhAssigned}
-            onClick={() => fileInputRef.current?.click()}
-            className="bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold py-2 px-4 rounded-xl text-xs shadow-sm flex items-center transition-colors disabled:opacity-40"
-          >
-            <span className="mr-1.5 text-sm">📊</span> Excel Upload
-          </button>
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={handleFileUpload}
-            accept=".xlsx, .xls"
-            className="hidden"
-          />
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={downloadDemoExcel}
+              className="hidden sm:flex bg-white/10 border border-white/15 text-white hover:bg-white/20 font-extrabold py-2 px-3 rounded-xl text-xs items-center transition-colors cursor-pointer"
+            >
+              <Icons.Download /> <span className="ml-1">Demo Format</span>
+            </button>
+            <button
+              type="button"
+              disabled={noWhAssigned}
+              onClick={() => fileInputRef.current?.click()}
+              className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black py-2 px-3.5 rounded-xl text-xs shadow-sm flex items-center transition-colors disabled:opacity-40 cursor-pointer"
+            >
+              <span className="mr-1.5 text-sm">📊</span> Excel Upload
+            </button>
+            <input
+              type="file"
+              ref={fileInputRef}
+              onChange={handleFileUpload}
+              accept=".xlsx, .xls"
+              className="hidden"
+            />
+          </div>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6 custom-scrollbar">
+      <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-6 space-y-6 custom-scrollbar">
         {msg.text && (
           <div
-            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-24 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
+            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
               msg.type === 'error'
                 ? 'bg-rose-50 text-rose-800 border-rose-300'
                 : 'bg-emerald-50 text-emerald-800 border-emerald-300'
@@ -813,7 +818,7 @@ export default function BulkEntryPage() {
             <button
               type="button"
               onClick={() => setMsg({ text: '', type: '' })}
-              className="p-1 rounded-md hover:bg-black/5"
+              className="p-1 rounded-md hover:bg-black/5 cursor-pointer"
             >
               <Icons.Close />
             </button>
@@ -834,9 +839,9 @@ export default function BulkEntryPage() {
         ) : (
           <>
             {/* Compact Settings Card */}
-            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                <div className="md:col-span-1">
+            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div>
                   <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
                     Entry Date (GMT+6)
                   </label>
@@ -849,7 +854,7 @@ export default function BulkEntryPage() {
                   />
                 </div>
 
-                <div className="md:col-span-1">
+                <div>
                   <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
                     Source Type
                   </label>
@@ -868,7 +873,7 @@ export default function BulkEntryPage() {
                 </div>
 
                 {receiveSourceType === 'DONOR_PARTNER' && (
-                  <div className="md:col-span-1 animate-in fade-in">
+                  <div className="animate-in fade-in">
                     <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
                       Select Partner
                     </label>
@@ -887,7 +892,11 @@ export default function BulkEntryPage() {
                   </div>
                 )}
 
-                <div className={receiveSourceType === 'DONOR_PARTNER' ? 'md:col-span-1' : 'md:col-span-2'}>
+                <div
+                  className={
+                    receiveSourceType === 'DONOR_PARTNER' ? '' : 'sm:col-span-2 lg:col-span-2'
+                  }
+                >
                   <label className="block text-[11px] font-extrabold text-emerald-700 uppercase tracking-wide mb-1.5">
                     Receiving Warehouse *
                   </label>
@@ -981,11 +990,15 @@ export default function BulkEntryPage() {
                             className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors shadow-2xs ${
                               alreadyInBag
                                 ? 'bg-emerald-600 text-white border-emerald-600 cursor-default'
-                                : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white'
+                                : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white cursor-pointer'
                             }`}
                             title={alreadyInBag ? 'Already in bag' : 'Add to Entry Bag'}
                           >
-                            {alreadyInBag ? <span className="text-xs font-black">✓</span> : <Icons.Plus />}
+                            {alreadyInBag ? (
+                              <span className="text-xs font-black">✓</span>
+                            ) : (
+                              <Icons.Plus />
+                            )}
                           </button>
                         </div>
                       );
@@ -1043,7 +1056,7 @@ export default function BulkEntryPage() {
                           <button
                             type="button"
                             onClick={() => handleRemoveFromBag(item.product_id)}
-                            className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5"
+                            className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5 cursor-pointer"
                             title="Remove"
                           >
                             <Icons.Trash />
@@ -1109,7 +1122,7 @@ export default function BulkEntryPage() {
                   <button
                     type="submit"
                     disabled={isSubmitting || bagItems.length === 0 || !bulkWarehouseId}
-                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45"
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
                   >
                     Review &amp; Save Stock ({bagItems.length} Item{bagItems.length === 1 ? '' : 's'})
                   </button>
@@ -1169,7 +1182,7 @@ export default function BulkEntryPage() {
                       type="button"
                       onClick={handleExportExcel}
                       disabled={filteredTransactions.length === 0 || exportingExcel}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40"
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
                       <Icons.Download />{' '}
                       <span className="ml-1">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
@@ -1178,7 +1191,7 @@ export default function BulkEntryPage() {
                       type="button"
                       onClick={handleExportPDF}
                       disabled={filteredTransactions.length === 0}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40"
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
                       <Icons.Download /> <span className="ml-1">PDF</span>
                     </button>
@@ -1219,7 +1232,10 @@ export default function BulkEntryPage() {
                       </tr>
                     ) : paginatedTransactions.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="p-10 text-center text-sm text-slate-500 font-semibold">
+                        <td
+                          colSpan={6}
+                          className="p-10 text-center text-sm text-slate-500 font-semibold"
+                        >
                           No recent bulk entries found.
                         </td>
                       </tr>
@@ -1313,7 +1329,7 @@ export default function BulkEntryPage() {
                                 <button
                                   type="button"
                                   onClick={() => openEditModal(t)}
-                                  className="p-1.5 rounded-lg transition-colors border text-emerald-600 hover:bg-emerald-50 border-transparent hover:border-emerald-200"
+                                  className="p-1.5 rounded-lg transition-colors border text-emerald-600 hover:bg-emerald-50 border-transparent hover:border-emerald-200 cursor-pointer"
                                   title="Edit Entry"
                                 >
                                   <Icons.Edit />
@@ -1324,7 +1340,7 @@ export default function BulkEntryPage() {
                                     setTxnToRevert(t);
                                     setRevertModalOpen(true);
                                   }}
-                                  className="p-1.5 rounded-lg transition-colors border text-rose-500 hover:bg-rose-50 border-transparent hover:border-rose-200"
+                                  className="p-1.5 rounded-lg transition-colors border text-rose-500 hover:bg-rose-50 border-transparent hover:border-rose-200 cursor-pointer"
                                   title="Delete & Revert Stock"
                                 >
                                   <Icons.Trash />
@@ -1360,7 +1376,7 @@ export default function BulkEntryPage() {
                       type="button"
                       onClick={handlePrevPage}
                       disabled={currentPage === 1}
-                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100"
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 cursor-pointer"
                     >
                       Prev
                     </button>
@@ -1369,7 +1385,7 @@ export default function BulkEntryPage() {
                         key={page}
                         type="button"
                         onClick={() => setCurrentPage(page)}
-                        className={`w-8 h-8 rounded-lg text-xs font-black transition-colors ${
+                        className={`w-8 h-8 rounded-lg text-xs font-black transition-colors cursor-pointer ${
                           currentPage === page
                             ? 'bg-emerald-600 text-white shadow-xs'
                             : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1382,7 +1398,7 @@ export default function BulkEntryPage() {
                       <button
                         type="button"
                         onClick={handleLoadMoreChunk}
-                        className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-lg hover:bg-indigo-100 ml-1"
+                        className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-lg hover:bg-indigo-100 ml-1 cursor-pointer"
                       >
                         See More...
                       </button>
@@ -1391,7 +1407,7 @@ export default function BulkEntryPage() {
                       type="button"
                       onClick={handleNextPage}
                       disabled={currentPage === totalPages}
-                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 ml-1"
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 ml-1 cursor-pointer"
                     >
                       Next
                     </button>
@@ -1415,18 +1431,17 @@ export default function BulkEntryPage() {
           >
             <div className="p-5 bg-emerald-50 border-b border-emerald-200 flex justify-between items-center shrink-0">
               <div>
-                <h3 className="font-black text-emerald-950 text-base">
-                  Confirm Bulk Stock Entry
-                </h3>
+                <h3 className="font-black text-emerald-950 text-base">Confirm Bulk Stock Entry</h3>
                 <p className="text-xs font-bold text-emerald-700 mt-0.5">
-                  {selectedWhObj?.name || 'Warehouse'} • {formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`)}
+                  {selectedWhObj?.name || 'Warehouse'} •{' '}
+                  {formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`)}
                 </p>
               </div>
               <button
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setConfirmSaveOpen(false)}
-                className="p-1.5 bg-white border border-emerald-200 rounded-lg text-emerald-700"
+                className="p-1.5 bg-white border border-emerald-200 rounded-lg text-emerald-700 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1445,7 +1460,9 @@ export default function BulkEntryPage() {
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] font-bold text-slate-500 uppercase block">Ref / PO</span>
+                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
+                    Ref / PO
+                  </span>
                   <span className="font-extrabold text-slate-900">{bulkRefNo || 'N/A'}</span>
                 </div>
               </div>
@@ -1479,7 +1496,7 @@ export default function BulkEntryPage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={handleConfirmStockEntry}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50"
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? (
                   <>
@@ -1493,7 +1510,7 @@ export default function BulkEntryPage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setConfirmSaveOpen(false)}
-                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs"
+                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
               >
                 Back to Edit
               </button>
@@ -1531,7 +1548,7 @@ export default function BulkEntryPage() {
               <button
                 type="button"
                 onClick={() => setSuccessPopup(null)}
-                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md"
+                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md cursor-pointer"
               >
                 Done
               </button>
@@ -1554,7 +1571,7 @@ export default function BulkEntryPage() {
               <button
                 type="button"
                 onClick={() => setIsExcelPreviewOpen(false)}
-                className="text-slate-500 hover:text-slate-800 bg-white p-2 rounded-lg border border-slate-200"
+                className="text-slate-500 hover:text-slate-800 bg-white p-2 rounded-lg border border-slate-200 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1569,8 +1586,8 @@ export default function BulkEntryPage() {
                   <ul className="p-4 space-y-1.5 text-xs font-semibold text-rose-700">
                     {invalidExcelRows.map((err, i) => (
                       <li key={i}>
-                        Row {err.row}: <span className="font-mono text-slate-900">{err.code}</span> —{' '}
-                        {err.error}
+                        Row {err.row}: <span className="font-mono text-slate-900">{err.code}</span>{' '}
+                        — {err.error}
                       </li>
                     ))}
                   </ul>
@@ -1615,7 +1632,7 @@ export default function BulkEntryPage() {
               <button
                 type="button"
                 onClick={() => setIsExcelPreviewOpen(false)}
-                className="px-5 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-bold hover:bg-slate-50 text-xs"
+                className="px-5 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-bold hover:bg-slate-50 text-xs cursor-pointer"
               >
                 Cancel
               </button>
@@ -1623,7 +1640,7 @@ export default function BulkEntryPage() {
                 type="button"
                 onClick={confirmExcelImport}
                 disabled={excelPreviewData.length === 0}
-                className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-black hover:bg-indigo-700 shadow-md text-xs disabled:opacity-45"
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-black hover:bg-indigo-700 shadow-md text-xs disabled:opacity-45 cursor-pointer"
               >
                 Add {excelPreviewData.length} Valid Items to Bag
               </button>
@@ -1653,7 +1670,7 @@ export default function BulkEntryPage() {
                 type="button"
                 disabled={isSavingEdit}
                 onClick={() => setIsEditModalOpen(false)}
-                className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-slate-700"
+                className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-slate-700 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1661,9 +1678,15 @@ export default function BulkEntryPage() {
 
             <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
               <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
-                <p className="text-[10px] font-bold text-slate-500 uppercase">Product &amp; Warehouse</p>
-                <p className="text-sm font-black text-slate-900 mt-0.5">{editingTxn.products?.name}</p>
-                <p className="text-[11px] font-semibold text-slate-600">{editingTxn.warehouses?.name}</p>
+                <p className="text-[10px] font-bold text-slate-500 uppercase">
+                  Product &amp; Warehouse
+                </p>
+                <p className="text-sm font-black text-slate-900 mt-0.5">
+                  {editingTxn.products?.name}
+                </p>
+                <p className="text-[11px] font-semibold text-slate-600">
+                  {editingTxn.warehouses?.name}
+                </p>
               </div>
 
               <div>
@@ -1677,7 +1700,9 @@ export default function BulkEntryPage() {
                     min={1}
                     value={editQty}
                     onChange={(e) =>
-                      setEditQty(e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0))
+                      setEditQty(
+                        e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0)
+                      )
                     }
                     onWheel={(e) => e.currentTarget.blur()}
                     onKeyDown={preventArrowStep}
@@ -1717,7 +1742,7 @@ export default function BulkEntryPage() {
               <button
                 type="submit"
                 disabled={isSavingEdit}
-                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm"
+                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm cursor-pointer"
               >
                 {isSavingEdit ? 'Updating Stock Atomically...' : 'Update Entry & Stock'}
               </button>
@@ -1742,7 +1767,7 @@ export default function BulkEntryPage() {
                 type="button"
                 disabled={isSavingEdit}
                 onClick={() => setRevertModalOpen(false)}
-                className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-500 hover:text-rose-700"
+                className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-500 hover:text-rose-700 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1759,15 +1784,15 @@ export default function BulkEntryPage() {
                   {txnToRevert.quantity.toLocaleString()} {txnToRevert.products?.unit_type}
                 </strong>{' '}
                 of <strong className="text-slate-900">{txnToRevert.products?.name}</strong> from{' '}
-                <strong className="text-slate-900">{txnToRevert.warehouses?.name}</strong>. (Blocked
-                automatically if stock has already been used.)
+                <strong className="text-slate-900">{txnToRevert.warehouses?.name}</strong>.
+                (Blocked automatically if stock has already been used.)
               </p>
 
               <button
                 type="button"
                 onClick={confirmRevertTransaction}
                 disabled={isSavingEdit}
-                className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm"
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm cursor-pointer"
               >
                 {isSavingEdit ? 'Reverting...' : 'Yes, Delete & Revert Stock'}
               </button>
@@ -1775,7 +1800,7 @@ export default function BulkEntryPage() {
                 type="button"
                 disabled={isSavingEdit}
                 onClick={() => setRevertModalOpen(false)}
-                className="w-full mt-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 rounded-xl text-xs"
+                className="w-full mt-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 rounded-xl text-xs cursor-pointer"
               >
                 Cancel
               </button>

@@ -3,10 +3,10 @@ import {
   getGdtAdminSupabase,
   encryptGdtText,
   decryptGdtText,
-  verifyMasterPassword,
-  hashMasterPassword,
   maskEmail,
 } from '@/lib/gdtServer';
+import { resolveWarehouseAuth } from '@/lib/warehouseServer';
+import { verifyGlobalMasterPassword } from '@/lib/masterPassword';
 
 const ALLOWED_WORKER_COMMANDS = new Set([
   'pause_worker',
@@ -58,6 +58,14 @@ function normalizeWorkers(rows: any[]) {
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
     const jobId = req.nextUrl.searchParams.get('jobId');
 
@@ -129,14 +137,23 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { action, masterPassword, payload } = body;
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
 
-    const isValid = await verifyMasterPassword(masterPassword);
+    const body = await req.json();
+    const { action, masterPassword, payload } = body || {};
+
+    // কেন্দ্রীয় Supabase Common Master Password যাচাই
+    const isValid = await verifyGlobalMasterPassword(String(masterPassword || ''));
     if (!isValid) {
       return NextResponse.json(
-        { error: 'Invalid master password. Please try again.' },
-        { status: 401 }
+        { error: 'Invalid Common Master Password. Please try again.' },
+        { status: 403 }
       );
     }
 
@@ -221,7 +238,7 @@ export async function POST(req: NextRequest) {
     // 2. Save or update portal
     if (action === 'save_site') {
       const { id, site_name, base_url, email, password, default_login_manifest, is_active } =
-        payload;
+        payload || {};
       if (!site_name?.trim() || !base_url?.trim()) {
         return NextResponse.json({ error: 'Portal name and URL are required.' }, { status: 400 });
       }
@@ -283,7 +300,7 @@ export async function POST(req: NextRequest) {
 
     // 5. Save or update camp & keywords
     if (action === 'save_camp') {
-      const { id, camp_name, keywords_text, is_active } = payload;
+      const { id, camp_name, keywords_text, is_active } = payload || {};
       if (!camp_name?.trim()) {
         return NextResponse.json({ error: 'Camp / DP name is required.' }, { status: 400 });
       }
@@ -388,7 +405,7 @@ export async function POST(req: NextRequest) {
           command,
           payload: command_payload && typeof command_payload === 'object' ? command_payload : {},
           status: 'pending',
-          issued_by: (issued_by || 'Web Admin').trim(),
+          issued_by: (issued_by || auth.userName || 'Web Admin').trim(),
         })
         .select('*')
         .single();
@@ -424,26 +441,18 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Completed remote command history cleared.' });
     }
 
-    // 12. Change master password
+    // Master password changes are centralized in Database Management
     if (action === 'change_master_password') {
-      const { newPassword } = payload;
-      if (!newPassword || newPassword.length < 6) {
-        return NextResponse.json(
-          { error: 'New master password must be at least 6 characters long.' },
-          { status: 400 }
-        );
-      }
-      const hashed = hashMasterPassword(newPassword);
-      const { error } = await supabase.from('gdt_system_settings').upsert({
-        id: 1,
-        master_password_hash: hashed,
-        updated_at: new Date().toISOString(),
-      });
-      if (error) throw error;
-      return NextResponse.json({ ok: true, message: 'Master password updated successfully.' });
+      return NextResponse.json(
+        {
+          error:
+            'Common Master Password can only be changed from the Database Management page.',
+        },
+        { status: 400 }
+      );
     }
 
-    // 13. Trigger Test Login (with Multi-PC Target Routing)
+    // 12. Trigger Test Login (with Multi-PC Target Routing)
     if (action === 'trigger_job') {
       const { site_id, job_type, show_browser, record_video, target_worker_id } = payload || {};
       if (!site_id || !['test_login'].includes(job_type)) {

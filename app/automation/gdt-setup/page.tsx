@@ -2,6 +2,14 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import {
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
 
 interface SiteItem {
   id: string;
@@ -148,14 +156,14 @@ export default function DpSetupPage() {
   const [defaultTargetWorker, setDefaultTargetWorker] = useState<string>('AUTO');
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Portal form state
+  // Portal form state (URL obscured by default so IP never flashes accidentally)
   const [editingSiteId, setEditingSiteId] = useState<string | null>(null);
   const [siteName, setSiteName] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
+  const [showUrlInForm, setShowUrlInForm] = useState(false);
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [defaultManifest, setDefaultManifest] = useState('');
-  const [revealBlur, setRevealBlur] = useState<Record<string, boolean>>({});
 
   // Camp form state
   const [editingCampId, setEditingCampId] = useState<string | null>(null);
@@ -164,10 +172,6 @@ export default function DpSetupPage() {
 
   // Drag-and-drop state
   const [dragIndex, setDragIndex] = useState<number | null>(null);
-
-  // Master password change state
-  const [newMasterPass, setNewMasterPass] = useState('');
-  const [confirmMasterPass, setConfirmMasterPass] = useState('');
 
   // Test login & Multi-PC target state
   const [testTargetWorker, setTestTargetWorker] = useState<string>('AUTO');
@@ -178,7 +182,7 @@ export default function DpSetupPage() {
   const [activeJobClaimedBy, setActiveJobClaimedBy] = useState<string | null>(null);
   const [activeJobLogs, setActiveJobLogs] = useState<JobLog[]>([]);
 
-  // Interactive confirmation modal (no browser popups)
+  // Interactive confirmation modal
   const [confirmModal, setConfirmModal] = useState<ConfirmActionState | null>(null);
   const [modalTypedWord, setModalTypedWord] = useState('');
   const [modalSubmitting, setModalSubmitting] = useState(false);
@@ -199,6 +203,10 @@ export default function DpSetupPage() {
         payload,
       }),
     });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      throw new Error('Session expired. Please sign in again.');
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
@@ -230,6 +238,10 @@ export default function DpSetupPage() {
           ? `/api/gdt/vault?jobId=${encodeURIComponent(activeJobId)}`
           : '/api/gdt/vault';
         const res = await fetch(url, { cache: 'no-store' });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
         const data = await res.json();
         if (data.worker?.status) setWorkerStatus(data.worker.status);
         if (typeof data.worker?.online_count === 'number') {
@@ -296,7 +308,6 @@ export default function DpSetupPage() {
     }
   };
 
-  // Remote Worker Command Handler (Quick Service Commands)
   const handleQuickWorkerCommand = async (
     worker: WorkerPcItem,
     command: string,
@@ -391,6 +402,7 @@ export default function DpSetupPage() {
     setEditingSiteId(null);
     setSiteName('');
     setBaseUrl('');
+    setShowUrlInForm(false);
     setEmailInput('');
     setPasswordInput('');
     setDefaultManifest('');
@@ -400,6 +412,7 @@ export default function DpSetupPage() {
     setEditingSiteId(site.id);
     setSiteName(site.site_name);
     setBaseUrl(site.base_url);
+    setShowUrlInForm(false);
     setEmailInput(site.plain_email_for_edit || '');
     setPasswordInput('');
     setDefaultManifest(site.default_login_manifest || '');
@@ -483,7 +496,7 @@ export default function DpSetupPage() {
     }
   };
 
-  // Test Login Handler (with Multi-PC Target Routing)
+  // Test Login Handler
   const handleTriggerTestLogin = async (siteId: string) => {
     if (workerStatus === 'offline') {
       showNotice(
@@ -549,23 +562,6 @@ export default function DpSetupPage() {
     }
   };
 
-  const handleChangeMasterPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (newMasterPass !== confirmMasterPass) {
-      showNotice('err', 'New master passwords do not match.');
-      return;
-    }
-    try {
-      await callVault('change_master_password', { newPassword: newMasterPass });
-      setMasterPassword(newMasterPass);
-      setNewMasterPass('');
-      setConfirmMasterPass('');
-      showNotice('ok', 'Master password updated successfully.');
-    } catch (err: any) {
-      showNotice('err', err.message);
-    }
-  };
-
   const workerNameById = (workerId: string) =>
     workers.find((w) => w.worker_id === workerId)?.worker_name || workerId;
 
@@ -573,27 +569,33 @@ export default function DpSetupPage() {
 
   const workerBadgeColor =
     workerStatus === 'online'
-      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
       : workerStatus === 'busy'
-      ? 'bg-amber-100 text-amber-800 border-amber-300'
-      : 'bg-rose-100 text-rose-800 border-rose-300';
+      ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+      : 'bg-rose-500/20 text-rose-200 border-rose-400/40';
 
   return (
-    <div className="min-h-screen bg-slate-50 p-4 md:p-6 text-slate-800">
-      <div className="max-w-7xl mx-auto space-y-4">
-        {/* Top Bar */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">
-              DP Automation Setup &amp; Secure Vault
-            </h1>
-            <p className="text-xs text-slate-500">
-              Encrypted portal credentials, login testing, Multi-PC remote control, camps, and folder security
-            </p>
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Sporty Dark Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-indigo-500/25 border border-indigo-400/50 flex items-center justify-center text-cyan-300 shrink-0">
+              <ShieldCheck size={20} />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base md:text-xl font-black tracking-tight truncate">
+                DP Automation Setup &amp; Secure Vault
+              </h1>
+              <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
+                Encrypted portal server details, login testing, Multi-PC remote control &amp; camps
+              </p>
+            </div>
           </div>
+
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`text-xs font-semibold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
+              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
             >
               {onlineWorkerCount > 0
                 ? `Workers: ${onlineWorkerCount} Online${workerStatus === 'busy' ? ' (Busy)' : ''}`
@@ -601,19 +603,19 @@ export default function DpSetupPage() {
             </span>
             <Link
               href="/automation/dp-manifests"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500 transition"
             >
               Master Manifests &amp; Sync
             </Link>
             <Link
               href="/automation/gdt-live"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-500 transition"
             >
               DP Live Reports
             </Link>
             <Link
               href="/automation/dp-daily-report"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-sky-600 text-white hover:bg-sky-500 transition"
             >
               Daily Report Generator
             </Link>
@@ -623,18 +625,21 @@ export default function DpSetupPage() {
                 onClick={() => {
                   setUnlocked(false);
                   setMasterPassword('');
+                  resetSiteForm();
                 }}
-                className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100"
+                className="inline-flex items-center gap-1 text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25 transition cursor-pointer"
               >
-                Lock Vault
+                <Lock size={12} /> Lock Vault
               </button>
             )}
           </div>
         </div>
+      </header>
 
+      <div className="max-w-7xl mx-auto p-3.5 sm:p-5 space-y-4">
         {notice && (
           <div
-            className={`px-4 py-2.5 rounded-xl text-sm font-medium border flex items-center justify-between gap-2 ${
+            className={`px-4 py-3 rounded-2xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
               notice.type === 'ok'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -644,34 +649,52 @@ export default function DpSetupPage() {
             <button
               type="button"
               onClick={() => setNotice(null)}
-              className="text-xs font-bold opacity-70 hover:opacity-100"
+              className="text-xs font-black opacity-70 hover:opacity-100 cursor-pointer"
             >
               ✕
             </button>
           </div>
         )}
 
-        {/* Lock Screen */}
+        {/* Lock Screen (Common Master Password) */}
         {!unlocked ? (
-          <div className="max-w-md mx-auto mt-12 bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
-            <h2 className="text-lg font-bold text-slate-900 mb-1">Unlock with Master Password</h2>
-            <p className="text-xs text-slate-500 mb-4">
-              All DP portal credentials and Multi-PC remote controls are protected.
+          <div className="max-w-md mx-auto mt-12 bg-white border-2 border-slate-200 rounded-3xl p-6 shadow-xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                <KeyRound size={22} />
+              </div>
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-widest text-indigo-600">
+                  Common Master Password
+                </p>
+                <h2 className="text-lg font-black text-slate-900 leading-tight">
+                  Unlock Secure Vault
+                </h2>
+              </div>
+            </div>
+            <p className="text-xs text-slate-500 font-medium leading-relaxed">
+              Enter your centralized <strong>Common Master Password</strong> (managed in Database
+              Management) to configure DP portals, camps, and Multi-PC remote controls.
             </p>
             <form onSubmit={handleUnlock} className="space-y-3">
               <input
                 type="password"
                 value={masterPassword}
                 onChange={(e) => setMasterPassword(e.target.value)}
-                placeholder="Enter master password..."
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                placeholder="Enter Common Master Password..."
+                autoFocus
+                className="w-full px-3.5 py-2.5 text-sm font-bold border-2 border-slate-300 rounded-xl focus:outline-none focus:border-indigo-500"
                 required
               />
-              {authError && <p className="text-xs text-rose-600 font-medium">{authError}</p>}
+              {authError && (
+                <p className="text-xs text-rose-600 font-bold bg-rose-50 border border-rose-200 rounded-xl p-2.5">
+                  ⚠️ {authError}
+                </p>
+              )}
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-2 text-sm font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                className="w-full py-2.5 text-sm font-black rounded-xl bg-slate-900 text-white hover:bg-black disabled:opacity-50 transition cursor-pointer"
               >
                 {loading ? 'Verifying...' : 'Unlock Vault'}
               </button>
@@ -679,25 +702,25 @@ export default function DpSetupPage() {
           </div>
         ) : (
           <>
-            {/* Focused 4-Tab Navigation */}
-            <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
+            {/* 4-Tab Navigation */}
+            <div className="flex flex-wrap gap-2 border-b border-slate-300 pb-2.5">
               <button
                 type="button"
                 onClick={() => setActiveTab('sites')}
-                className={`px-4 py-2 text-sm font-semibold rounded-lg ${
+                className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
                   activeTab === 'sites'
-                    ? 'bg-slate-900 text-white'
+                    ? 'bg-slate-900 text-white shadow-sm'
                     : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
                 }`}
               >
-                1. Portals &amp; Login Vault ({sites.length})
+                1. Portals &amp; Server Vault ({sites.length})
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('camps')}
-                className={`px-4 py-2 text-sm font-semibold rounded-lg ${
+                className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
                   activeTab === 'camps'
-                    ? 'bg-slate-900 text-white'
+                    ? 'bg-slate-900 text-white shadow-sm'
                     : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
                 }`}
               >
@@ -706,9 +729,9 @@ export default function DpSetupPage() {
               <button
                 type="button"
                 onClick={() => setActiveTab('workers')}
-                className={`px-4 py-2 text-sm font-semibold rounded-lg ${
+                className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
                   activeTab === 'workers'
-                    ? 'bg-indigo-600 text-white'
+                    ? 'bg-indigo-600 text-white shadow-sm'
                     : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
                 }`}
               >
@@ -717,41 +740,41 @@ export default function DpSetupPage() {
               <button
                 type="button"
                 onClick={() => setActiveTab('security')}
-                className={`px-4 py-2 text-sm font-semibold rounded-lg ${
+                className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
                   activeTab === 'security'
-                    ? 'bg-slate-900 text-white'
+                    ? 'bg-slate-900 text-white shadow-sm'
                     : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
                 }`}
               >
-                4. Master Password &amp; Folder
+                4. Download Folder &amp; Security
               </button>
             </div>
 
             {/* ============================================================= */}
-            {/* TAB 1: PORTALS & LOGIN VAULT                                  */}
+            {/* TAB 1: PORTALS & SERVER VAULT (WHOLE SERVER DETAILS BLURRED)  */}
             {/* ============================================================= */}
             {activeTab === 'sites' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 <div className="lg:col-span-7 space-y-3">
-                  <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-emerald-900">
+                  <div className="bg-emerald-50/80 border border-emerald-200 rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-emerald-900 font-semibold">
                       Need to run <strong>Smart Sync</strong>, update manifests, or map products?
                     </span>
                     <Link
                       href="/automation/dp-manifests"
-                      className="font-bold text-emerald-800 hover:underline"
+                      className="font-black text-emerald-800 hover:underline"
                     >
                       Open Master Manifests &amp; Sync Hub →
                     </Link>
                   </div>
 
-                  <div className="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="bg-white border border-slate-200 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-bold text-slate-600">Test PC:</span>
+                      <span className="font-black text-slate-600">Test PC:</span>
                       <select
                         value={testTargetWorker}
                         onChange={(e) => setTestTargetWorker(e.target.value)}
-                        className="px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50/40 font-semibold text-slate-900 text-xs"
+                        className="px-2.5 py-1.5 rounded-xl border border-indigo-300 bg-indigo-50/40 font-bold text-slate-900 text-xs cursor-pointer"
                       >
                         <option value="AUTO">Auto (Any Free Online PC)</option>
                         {workers.map((w) => (
@@ -762,7 +785,7 @@ export default function DpSetupPage() {
                       </select>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-4 text-xs">
+                    <div className="flex flex-wrap items-center gap-4 text-xs font-semibold">
                       <label className="flex items-center gap-1.5 cursor-pointer">
                         <input
                           type="checkbox"
@@ -789,24 +812,24 @@ export default function DpSetupPage() {
                       onDragStart={() => setDragIndex(idx)}
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={() => handleSiteDrop(idx)}
-                      className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm hover:border-indigo-300 cursor-move"
+                      className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm hover:border-indigo-300 cursor-move space-y-3"
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-600">
-                              ☰ #{idx + 1}
-                            </span>
-                            <h3 className="text-base font-bold text-slate-900">{site.site_name}</h3>
-                            <span className="text-xs text-slate-400">({site.site_code})</span>
-                          </div>
-                          <p className="text-xs text-indigo-600 break-all mt-1">{site.base_url}</p>
+                      {/* Header Row: Name + Actions Only (No IP / URL shown) */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-black px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">
+                            ☰ #{idx + 1}
+                          </span>
+                          <h3 className="text-base font-black text-slate-900">{site.site_name}</h3>
+                          <span className="text-xs font-bold text-slate-400">
+                            ({site.site_code})
+                          </span>
                         </div>
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => startEditSite(site)}
-                            className="text-xs px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 font-medium"
+                            className="text-xs px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold cursor-pointer"
                           >
                             Edit
                           </button>
@@ -823,54 +846,69 @@ export default function DpSetupPage() {
                                 payload: { id: site.id },
                               })
                             }
-                            className="text-xs px-2.5 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-medium"
+                            className="text-xs px-3 py-1 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 font-bold cursor-pointer"
                           >
                             Delete
                           </button>
                         </div>
                       </div>
 
-                      <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-                        <div>
-                          <span className="text-slate-400 block">User Email</span>
-                          <span
-                            onClick={() =>
-                              setRevealBlur((p) => ({ ...p, [site.id]: !p[site.id] }))
-                            }
-                            title="Click to reveal or hide"
-                            className={`font-mono cursor-pointer select-none ${
-                              revealBlur[site.id] ? '' : 'blur-[3px] hover:blur-none'
-                            }`}
-                          >
-                            {revealBlur[site.id]
-                              ? site.plain_email_for_edit || 'Not set'
-                              : site.masked_email}
-                          </span>
+                      {/* WHOLE SERVER DETAILS AREA PERMANENTLY BLURRED — NO IP, URL, EMAIL, OR PASSWORD VISIBLE */}
+                      <div className="relative rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 overflow-hidden select-none">
+                        {/* Heavily Blurred Dummy/Masked Layer (zero real IP rendered in DOM text) */}
+                        <div
+                          aria-hidden="true"
+                          className="blur-[9px] pointer-events-none select-none opacity-65 space-y-2.5"
+                        >
+                          <p className="text-xs font-mono text-indigo-700">
+                            https://•••.•••.•••.•••/••••••••••/login
+                          </p>
+                          <div className="pt-2 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                            <div>
+                              <span className="text-slate-400 block">User Email</span>
+                              <span className="font-mono">••••••••@••••••••.org</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block">Password</span>
+                              <span className="font-mono">••••••••••••••••</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block">Default Login Manifest</span>
+                              <span>••••••••••••••••••</span>
+                            </div>
+                          </div>
                         </div>
-                        <div>
-                          <span className="text-slate-400 block">Password</span>
-                          <span className="font-mono blur-[2px] select-none">
-                            {site.has_password ? '••••••••••••' : 'Not set'}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block">Default Login Manifest</span>
-                          <span className="text-slate-700 truncate block">
-                            {site.default_login_manifest || 'Auto (1st option)'}
-                          </span>
+
+                        {/* Clean Frosted Privacy Overlay */}
+                        <div className="absolute inset-0 bg-slate-900/5 backdrop-blur-[5px] flex items-center justify-center p-3">
+                          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/95 border border-slate-200 shadow-sm text-[11px] font-black text-slate-700">
+                            <Lock size={13} className="text-indigo-600 shrink-0" />
+                            <span>
+                              Server IP, URL &amp; Login Credentials Hidden (Encrypted)
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[9.5px] uppercase ${
+                                site.has_email && site.has_password
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {site.has_email && site.has_password ? 'Configured' : 'Incomplete'}
+                            </span>
+                          </div>
                         </div>
                       </div>
 
-                      <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                      <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
                         <button
                           type="button"
                           onClick={() => handleTriggerTestLogin(site.id)}
                           disabled={Boolean(activeJobId)}
-                          className="text-xs font-bold px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                          className="text-xs font-extrabold px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                         >
                           Test Login Connection
                         </button>
-                        <span className="text-[11px] text-slate-400">
+                        <span className="text-[11px] font-semibold text-slate-400">
                           Last Catalog Sync: {formatDhakaDateTime(site.last_catalog_synced_at)}
                         </span>
                       </div>
@@ -878,7 +916,7 @@ export default function DpSetupPage() {
                   ))}
 
                   {(activeJobLogs.length > 0 || activeJobStatus) && (
-                    <div className="bg-slate-900 text-slate-100 rounded-xl p-4 text-xs font-mono">
+                    <div className="bg-slate-900 text-slate-100 rounded-2xl p-4 text-xs font-mono">
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                         <span className="font-bold text-emerald-400">
                           Live Test Log (Status: {activeJobStatus}
@@ -892,7 +930,7 @@ export default function DpSetupPage() {
                               setActiveJobStatus('');
                               setActiveJobClaimedBy(null);
                             }}
-                            className="text-slate-400 hover:text-white"
+                            className="text-slate-400 hover:text-white cursor-pointer"
                           >
                             Clear
                           </button>
@@ -909,15 +947,15 @@ export default function DpSetupPage() {
                   )}
                 </div>
 
-                {/* Add / Edit Portal Form */}
+                {/* Add / Edit Portal Form (Masked URL input so IP never shows accidentally) */}
                 <div className="lg:col-span-5">
-                  <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm sticky top-4">
-                    <h3 className="text-sm font-bold text-slate-900 mb-3">
+                  <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm sticky top-20">
+                    <h3 className="text-sm font-black text-slate-900 mb-3">
                       {editingSiteId ? 'Update DP Portal & Credentials' : '+ Add Dynamic DP Portal'}
                     </h3>
                     <form onSubmit={handleSaveSite} className="space-y-3 text-sm">
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
                           Portal Name (e.g., LPG, NFI)
                         </label>
                         <input
@@ -925,25 +963,36 @@ export default function DpSetupPage() {
                           value={siteName}
                           onChange={(e) => setSiteName(e.target.value)}
                           placeholder="LPG"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold"
                           required
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          DP Portal URL
-                        </label>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-bold text-slate-600">
+                            DP Server URL (Hidden by default)
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setShowUrlInForm((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[10.5px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                          >
+                            {showUrlInForm ? <EyeOff size={12} /> : <Eye size={12} />}
+                            <span>{showUrlInForm ? 'Hide URL' : 'Show URL'}</span>
+                          </button>
+                        </div>
                         <input
-                          type="text"
+                          type={showUrlInForm ? 'text' : 'password'}
                           value={baseUrl}
                           onChange={(e) => setBaseUrl(e.target.value)}
-                          placeholder="https://10.208.149.127/..."
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                          placeholder="Enter protected server URL..."
+                          autoComplete="off"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-mono"
                           required
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
                           DP Login Email (stored encrypted)
                         </label>
                         <input
@@ -951,11 +1000,11 @@ export default function DpSetupPage() {
                           value={emailInput}
                           onChange={(e) => setEmailInput(e.target.value)}
                           placeholder="user@organization.org"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
                           DP Login Password {editingSiteId ? '(leave blank to keep current)' : ''}
                         </label>
                         <input
@@ -963,11 +1012,11 @@ export default function DpSetupPage() {
                           value={passwordInput}
                           onChange={(e) => setPasswordInput(e.target.value)}
                           placeholder="••••••••••••"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
                           Default Login Manifest Keyword (optional)
                         </label>
                         <input
@@ -975,13 +1024,13 @@ export default function DpSetupPage() {
                           value={defaultManifest}
                           onChange={(e) => setDefaultManifest(e.target.value)}
                           placeholder="e.g., Camp 04Ext (blank = auto 1st option)"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                         />
                       </div>
                       <div className="flex gap-2 pt-1">
                         <button
                           type="submit"
-                          className="flex-1 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800"
+                          className="flex-1 py-2.5 rounded-xl bg-slate-900 text-white font-black hover:bg-black transition cursor-pointer"
                         >
                           {editingSiteId ? 'Save Updates' : 'Save Portal'}
                         </button>
@@ -989,7 +1038,7 @@ export default function DpSetupPage() {
                           <button
                             type="button"
                             onClick={resetSiteForm}
-                            className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50"
+                            className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-bold cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -1006,8 +1055,8 @@ export default function DpSetupPage() {
             {/* ============================================================= */}
             {activeTab === 'camps' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-                  <div className="p-3 bg-slate-100 border-b border-slate-200 text-xs font-semibold text-slate-700">
+                <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+                  <div className="p-3.5 bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-700">
                     Camp / DP List (drag &amp; drop to reorder sequence)
                   </div>
                   <div className="divide-y divide-slate-100">
@@ -1018,7 +1067,7 @@ export default function DpSetupPage() {
                         onDragStart={() => setDragIndex(idx)}
                         onDragOver={(e) => e.preventDefault()}
                         onDrop={() => handleCampDrop(idx)}
-                        className="p-3 flex items-center justify-between gap-3 hover:bg-slate-50 cursor-move"
+                        className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 cursor-move"
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
@@ -1042,7 +1091,7 @@ export default function DpSetupPage() {
                           <button
                             type="button"
                             onClick={() => startEditCamp(camp)}
-                            className="text-xs px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200"
+                            className="text-xs px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold cursor-pointer"
                           >
                             Edit
                           </button>
@@ -1058,7 +1107,7 @@ export default function DpSetupPage() {
                                 payload: { id: camp.id },
                               })
                             }
-                            className="text-xs px-2.5 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100"
+                            className="text-xs px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 font-bold cursor-pointer"
                           >
                             Delete
                           </button>
@@ -1069,13 +1118,13 @@ export default function DpSetupPage() {
                 </div>
 
                 <div className="lg:col-span-5">
-                  <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
-                    <h3 className="text-sm font-bold text-slate-900 mb-3">
+                  <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+                    <h3 className="text-sm font-black text-slate-900 mb-3">
                       {editingCampId ? 'Edit Camp & Keywords' : '+ Add New Camp / DP'}
                     </h3>
                     <form onSubmit={handleSaveCamp} className="space-y-3 text-sm">
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
                           Camp / DP Name
                         </label>
                         <input
@@ -1083,12 +1132,12 @@ export default function DpSetupPage() {
                           value={campName}
                           onChange={(e) => setCampName(e.target.value)}
                           placeholder="e.g., Camp 04Ext or Camp 05"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                           required
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
                           Matching Keywords (comma-separated)
                         </label>
                         <textarea
@@ -1096,16 +1145,17 @@ export default function DpSetupPage() {
                           value={keywordsText}
                           onChange={(e) => setKeywordsText(e.target.value)}
                           placeholder="e.g., Camp 04Ext, Camp-4X, 04Ext, 4X"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
                         />
                         <p className="text-[11px] text-slate-500 mt-1">
-                          To link each camp to a Distribution Point universally, use Tab 2 inside Master Manifests.
+                          To link each camp to a Distribution Point universally, use Tab 2 inside
+                          Master Manifests.
                         </p>
                       </div>
                       <div className="flex gap-2">
                         <button
                           type="submit"
-                          className="flex-1 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800"
+                          className="flex-1 py-2.5 rounded-xl bg-slate-900 text-white font-black hover:bg-black cursor-pointer"
                         >
                           {editingCampId ? 'Update Camp' : 'Add Camp'}
                         </button>
@@ -1113,7 +1163,7 @@ export default function DpSetupPage() {
                           <button
                             type="button"
                             onClick={resetCampForm}
-                            className="px-4 py-2 rounded-lg border border-slate-300"
+                            className="px-4 py-2.5 rounded-xl border border-slate-300 font-bold cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -1130,21 +1180,21 @@ export default function DpSetupPage() {
             {/* ============================================================= */}
             {activeTab === 'workers' && (
               <div className="space-y-4">
-                {/* Top Summary: Default PC Routing + Cloud Engine Release Info */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                  <div className="lg:col-span-7 bg-white border border-indigo-200 rounded-xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
+                  <div className="lg:col-span-7 bg-white border border-indigo-200 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h3 className="text-sm font-bold text-slate-900">
+                      <h3 className="text-sm font-black text-slate-900">
                         Global Default Target PC
                       </h3>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Auto lets any free online PC handle sync &amp; live fetch jobs, or pin a specific PC.
+                        Auto lets any free online PC handle sync &amp; live fetch jobs, or pin a
+                        specific PC.
                       </p>
                     </div>
                     <select
                       value={defaultTargetWorker}
                       onChange={(e) => handleSaveDefaultTargetWorker(e.target.value)}
-                      className="text-xs font-bold px-3 py-2 rounded-lg border-2 border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[230px]"
+                      className="text-xs font-bold px-3 py-2 rounded-xl border-2 border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[230px] cursor-pointer"
                     >
                       <option value="AUTO">Auto — Any Free Online PC</option>
                       {workers.map((w) => (
@@ -1155,9 +1205,9 @@ export default function DpSetupPage() {
                     </select>
                   </div>
 
-                  <div className="lg:col-span-5 bg-white border border-emerald-200 rounded-xl p-4 shadow-sm flex flex-col justify-center">
+                  <div className="lg:col-span-5 bg-white border border-emerald-200 rounded-2xl p-4 shadow-sm flex flex-col justify-center">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-900">
+                      <span className="text-xs font-black text-slate-900">
                         Latest Published Cloud Engine
                       </span>
                       <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
@@ -1172,13 +1222,12 @@ export default function DpSetupPage() {
                 </div>
 
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-                  {/* Registered PC Fleet + Remote Controls */}
-                  <div className="xl:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+                  <div className="xl:col-span-8 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                     <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-800">
+                      <span className="text-xs font-black text-slate-800">
                         Connected Office PCs ({workers.length})
                       </span>
-                      <span className="text-[11px] font-semibold text-emerald-700">
+                      <span className="text-[11px] font-bold text-emerald-700">
                         {onlineWorkerCount} Ready • {connectedCount} Connected
                       </span>
                     </div>
@@ -1187,7 +1236,8 @@ export default function DpSetupPage() {
                       <div className="p-8 text-center text-xs text-slate-500 space-y-1">
                         <p className="font-bold text-slate-700">No PC registered yet</p>
                         <p>
-                          Install and start <strong>Daily Helper</strong> on an office PC to see it here with live remote controls.
+                          Install and start <strong>Daily Helper</strong> on an office PC to see it
+                          here with live remote controls.
                         </p>
                       </div>
                     ) : (
@@ -1213,7 +1263,6 @@ export default function DpSetupPage() {
 
                           return (
                             <div key={w.worker_id} className="p-4 space-y-3 hover:bg-slate-50/50">
-                              {/* Top Identity Row */}
                               <div className="flex flex-wrap items-start justify-between gap-2">
                                 <div className="space-y-1 min-w-0 flex-1">
                                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1263,7 +1312,7 @@ export default function DpSetupPage() {
                                     <button
                                       type="button"
                                       onClick={() => handleSaveDefaultTargetWorker(w.worker_id)}
-                                      className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                                      className="text-xs font-bold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
                                     >
                                       Set Default
                                     </button>
@@ -1281,7 +1330,7 @@ export default function DpSetupPage() {
                                           payload: { worker_id: w.worker_id },
                                         })
                                       }
-                                      className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                                      className="text-xs font-bold px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer"
                                     >
                                       Remove
                                     </button>
@@ -1289,16 +1338,17 @@ export default function DpSetupPage() {
                                 </div>
                               </div>
 
-                              {/* Remote Control Action Bar */}
                               <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                                {/* Service Controls */}
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   {w.status === 'paused' ? (
                                     <button
                                       type="button"
-                                      disabled={!isConnected || sendingCmdKey === `${w.worker_id}:resume_worker`}
+                                      disabled={
+                                        !isConnected ||
+                                        sendingCmdKey === `${w.worker_id}:resume_worker`
+                                      }
                                       onClick={() => handleQuickWorkerCommand(w, 'resume_worker')}
-                                      className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40"
+                                      className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 cursor-pointer"
                                     >
                                       ▶ Resume
                                     </button>
@@ -1311,7 +1361,7 @@ export default function DpSetupPage() {
                                         sendingCmdKey === `${w.worker_id}:pause_worker`
                                       }
                                       onClick={() => handleQuickWorkerCommand(w, 'pause_worker')}
-                                      className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-200 disabled:opacity-40"
+                                      className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-200 disabled:opacity-40 cursor-pointer"
                                     >
                                       ⏸ Pause
                                     </button>
@@ -1325,7 +1375,7 @@ export default function DpSetupPage() {
                                       sendingCmdKey === `${w.worker_id}:restart_worker`
                                     }
                                     onClick={() => handleQuickWorkerCommand(w, 'restart_worker')}
-                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 disabled:opacity-40"
+                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 disabled:opacity-40 cursor-pointer"
                                   >
                                     ↻ Restart Service
                                   </button>
@@ -1338,13 +1388,16 @@ export default function DpSetupPage() {
                                       sendingCmdKey === `${w.worker_id}:update_engine`
                                     }
                                     onClick={() => handleQuickWorkerCommand(w, 'update_engine')}
-                                    className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border disabled:opacity-40 ${
+                                    className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border disabled:opacity-40 cursor-pointer ${
                                       hasEngineUpdate
                                         ? 'bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700'
                                         : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
                                     }`}
                                   >
-                                    ⚡ {hasEngineUpdate ? `Update to v${releaseInfo?.latest_engine_version}` : 'Push Update'}
+                                    ⚡{' '}
+                                    {hasEngineUpdate
+                                      ? `Update to v${releaseInfo?.latest_engine_version}`
+                                      : 'Push Update'}
                                   </button>
 
                                   <button
@@ -1358,19 +1411,18 @@ export default function DpSetupPage() {
                                         keep_awake: !w.keep_awake,
                                       })
                                     }
-                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white text-slate-700 border border-slate-300 hover:bg-slate-100 disabled:opacity-40"
+                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white text-slate-700 border border-slate-300 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
                                   >
                                     Keep-Awake: {w.keep_awake ? 'ON' : 'OFF'}
                                   </button>
                                 </div>
 
-                                {/* OS Power Controls */}
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <button
                                     type="button"
                                     disabled={!isConnected}
                                     onClick={() => handlePowerCommandPrompt(w, 'lock_pc')}
-                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-800 text-white hover:bg-slate-700 disabled:opacity-35"
+                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-800 text-white hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
                                     title="Lock Windows screen"
                                   >
                                     🔒 Lock
@@ -1379,7 +1431,7 @@ export default function DpSetupPage() {
                                     type="button"
                                     disabled={!isConnected}
                                     onClick={() => handlePowerCommandPrompt(w, 'sleep_pc')}
-                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100 disabled:opacity-35"
+                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100 disabled:opacity-35 cursor-pointer"
                                   >
                                     Sleep
                                   </button>
@@ -1387,7 +1439,7 @@ export default function DpSetupPage() {
                                     type="button"
                                     disabled={!isConnected}
                                     onClick={() => handlePowerCommandPrompt(w, 'restart_pc')}
-                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-35"
+                                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-35 cursor-pointer"
                                   >
                                     Restart PC
                                   </button>
@@ -1395,7 +1447,7 @@ export default function DpSetupPage() {
                                     type="button"
                                     disabled={!isConnected}
                                     onClick={() => handlePowerCommandPrompt(w, 'shutdown_pc')}
-                                    className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-35"
+                                    className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-35 cursor-pointer"
                                   >
                                     Shutdown
                                   </button>
@@ -1408,19 +1460,17 @@ export default function DpSetupPage() {
                     )}
                   </div>
 
-                  {/* Right Sidebar: Live Command History + Daily Helper Install Guide */}
                   <div className="xl:col-span-4 space-y-4">
-                    {/* Live Command History */}
-                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+                    <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                       <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-800">
+                        <span className="text-xs font-black text-slate-800">
                           Remote Command Log ({recentCommands.length})
                         </span>
                         {recentCommands.length > 0 && (
                           <button
                             type="button"
                             onClick={handleClearCommandHistory}
-                            className="text-[11px] font-semibold text-slate-600 hover:text-rose-700"
+                            className="text-[11px] font-bold text-slate-600 hover:text-rose-700 cursor-pointer"
                           >
                             Clear Done
                           </button>
@@ -1472,24 +1522,27 @@ export default function DpSetupPage() {
                       )}
                     </div>
 
-                    {/* Zero-Config Daily Helper Guide */}
-                    <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-2.5">
-                      <h3 className="text-sm font-bold text-slate-900">
+                    <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2.5">
+                      <h3 className="text-sm font-black text-slate-900">
                         Connect Another Office PC (Zero-Config)
                       </h3>
                       <ol className="list-decimal pl-4 space-y-1.5 text-xs text-slate-600">
                         <li>
-                          Run <code>Daily-Helper-Setup-1.0.0.exe</code> on any Windows PC connected to the office network.
+                          Run <code>Daily-Helper-Setup-1.0.0.exe</code> on any Windows PC connected
+                          to the office network.
                         </li>
                         <li>
-                          Enter a display name for that PC (e.g., <code>Camp04-Desk</code>) and click <strong>Connect</strong>.
+                          Enter a display name for that PC (e.g., <code>Camp04-Desk</code>) and
+                          click <strong>Connect</strong>.
                         </li>
                         <li>
-                          Daily Helper automatically downloads Chromium, enables Auto-Start &amp; Keep-Awake, and appears here as <strong>ONLINE</strong>.
+                          Daily Helper automatically downloads Chromium, enables Auto-Start &amp;
+                          Keep-Awake, and appears here as <strong>ONLINE</strong>.
                         </li>
                       </ol>
                       <p className="text-[11px] text-slate-400 pt-1 border-t border-slate-100">
-                        Tip: Lock the office PC screen (<code>Win + L</code>) instead of shutting down — background sync continues normally while locked.
+                        Tip: Lock the office PC screen (<code>Win + L</code>) instead of shutting
+                        down — background sync continues normally while locked.
                       </p>
                     </div>
                   </div>
@@ -1498,12 +1551,12 @@ export default function DpSetupPage() {
             )}
 
             {/* ============================================================= */}
-            {/* TAB 4: MASTER PASSWORD & DOWNLOAD FOLDER                      */}
+            {/* TAB 4: DOWNLOAD FOLDER & CENTRALIZED SECURITY NOTICE          */}
             {/* ============================================================= */}
             {activeTab === 'security' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
-                  <h3 className="text-sm font-bold text-slate-900 mb-3">
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+                  <h3 className="text-sm font-black text-slate-900 mb-3">
                     PC Download Folder (PDF &amp; Excel)
                   </h3>
                   <form onSubmit={handleSaveFolderPath} className="space-y-3">
@@ -1511,7 +1564,7 @@ export default function DpSetupPage() {
                       type="text"
                       value={pdfBaseDir}
                       onChange={(e) => setPdfBaseDir(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono"
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm font-mono font-bold"
                     />
                     <p className="text-xs text-slate-500">
                       Daily reports will be stored inside date-based subfolders (e.g.,{' '}
@@ -1519,39 +1572,36 @@ export default function DpSetupPage() {
                     </p>
                     <button
                       type="submit"
-                      className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800"
+                      className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-black hover:bg-black cursor-pointer"
                     >
                       Save Folder Path
                     </button>
                   </form>
                 </div>
 
-                <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
-                  <h3 className="text-sm font-bold text-slate-900 mb-3">Change Master Password</h3>
-                  <form onSubmit={handleChangeMasterPassword} className="space-y-3">
-                    <input
-                      type="password"
-                      value={newMasterPass}
-                      onChange={(e) => setNewMasterPass(e.target.value)}
-                      placeholder="New master password (min 6 characters)"
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                      required
-                    />
-                    <input
-                      type="password"
-                      value={confirmMasterPass}
-                      onChange={(e) => setConfirmMasterPass(e.target.value)}
-                      placeholder="Confirm new master password"
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                      required
-                    />
-                    <button
-                      type="submit"
-                      className="px-4 py-2 rounded-lg bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700"
+                <div className="bg-gradient-to-br from-indigo-50 to-slate-50 border border-indigo-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between gap-4">
+                  <div className="space-y-2">
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-600 text-white text-[10px] font-black uppercase tracking-wider">
+                      <ShieldAlert size={12} /> Centralized Security
+                    </div>
+                    <h3 className="text-sm font-black text-slate-900">
+                      Common Master Password Management
+                    </h3>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      This vault is synchronized with your system-wide{' '}
+                      <strong>Common Master Password</strong> stored in Supabase. To change or
+                      rotate the Master Password, use the centralized{' '}
+                      <strong>Database Management</strong> console.
+                    </p>
+                  </div>
+                  <div>
+                    <Link
+                      href="/settings/database"
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black transition"
                     >
-                      Update Master Password
-                    </button>
-                  </form>
+                      <KeyRound size={14} /> Open Database Management →
+                    </Link>
+                  </div>
                 </div>
               </div>
             )}
@@ -1559,7 +1609,7 @@ export default function DpSetupPage() {
         )}
       </div>
 
-      {/* Interactive Confirmation Modal (Deletes & Power Commands) */}
+      {/* Interactive Confirmation Modal */}
       {confirmModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
@@ -1595,7 +1645,7 @@ export default function DpSetupPage() {
               <button
                 type="button"
                 onClick={() => !modalSubmitting && setConfirmModal(null)}
-                className="text-slate-600 font-bold px-2 py-1"
+                className="text-slate-600 font-bold px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -1616,7 +1666,7 @@ export default function DpSetupPage() {
                   onChange={(e) => setModalTypedWord(e.target.value)}
                   placeholder={`Type ${confirmModal.requireTypedWord}...`}
                   autoFocus
-                  className="w-full px-3 py-2 text-sm border border-rose-300 rounded-lg"
+                  className="w-full px-3 py-2 text-sm border border-rose-300 rounded-xl"
                 />
               </div>
             )}
@@ -1626,7 +1676,7 @@ export default function DpSetupPage() {
                 type="button"
                 onClick={() => setConfirmModal(null)}
                 disabled={modalSubmitting}
-                className="text-xs font-semibold px-4 py-2 rounded-lg border border-slate-300 bg-white"
+                className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
               >
                 Cancel
               </button>
@@ -1639,7 +1689,7 @@ export default function DpSetupPage() {
                     modalTypedWord.trim().toUpperCase() !==
                       confirmModal.requireTypedWord?.toUpperCase())
                 }
-                className={`text-xs font-bold px-4 py-2 rounded-lg text-white disabled:opacity-40 ${
+                className={`text-xs font-bold px-4 py-2 rounded-xl text-white disabled:opacity-40 cursor-pointer ${
                   confirmModal.tone === 'warn'
                     ? 'bg-slate-900 hover:bg-slate-800'
                     : 'bg-rose-600 hover:bg-rose-700'

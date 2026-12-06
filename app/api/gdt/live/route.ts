@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getGdtAdminSupabase, verifyMasterPassword } from '@/lib/gdtServer';
+import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { resolveWarehouseAuth } from '@/lib/warehouseServer';
+import { verifyGlobalMasterPassword } from '@/lib/masterPassword';
 
 function getTodayDhakaIso(): string {
   try {
@@ -41,6 +43,14 @@ function sanitizeTargetWorkerId(raw: any): string | null {
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const supabase = getGdtAdminSupabase();
     const jobId = req.nextUrl.searchParams.get('jobId');
     const jobIdsParam = req.nextUrl.searchParams.get('jobIds') || '';
@@ -205,7 +215,6 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // Enrich live results with DP info and master manifest metadata
     const enrichedResults = (results || []).map((res: any) => {
       const cleanName = (res.manifest_name || '').trim().toLowerCase();
       const matchedMaster =
@@ -295,27 +304,35 @@ const MASTER_PROTECTED_ACTIONS = new Set([
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await resolveWarehouseAuth(req);
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
     const body = await req.json();
-    const { action, masterPassword, payload } = body;
+    const { action, masterPassword, payload } = body || {};
     const supabase = getGdtAdminSupabase();
 
     if (action === 'verify_master_password') {
-      const valid = await verifyMasterPassword(masterPassword);
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
         return NextResponse.json(
-          { error: 'Invalid master password. Access to delete controls denied.' },
-          { status: 401 }
+          { error: 'Invalid Common Master Password. Access to delete controls denied.' },
+          { status: 403 }
         );
       }
       return NextResponse.json({ ok: true, message: 'Delete controls unlocked.' });
     }
 
     if (MASTER_PROTECTED_ACTIONS.has(action)) {
-      const valid = await verifyMasterPassword(masterPassword);
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
         return NextResponse.json(
-          { error: 'Invalid master password. Delete operation blocked.' },
-          { status: 401 }
+          { error: 'Invalid Common Master Password. Delete operation blocked.' },
+          { status: 403 }
         );
       }
     }
@@ -336,7 +353,6 @@ export async function POST(req: NextRequest) {
         target_worker_id,
       } = payload || {};
 
-      // Normalize into site_batches array
       const batches: { site_id: string; items: any[] }[] =
         Array.isArray(site_batches) && site_batches.length > 0
           ? site_batches
@@ -355,10 +371,7 @@ export async function POST(req: NextRequest) {
         .from('gdt_sites')
         .select('id, site_name, site_code, status_source_report_name');
 
-      const siteMetaMap = new Map<
-        string,
-        { label: string; statusReport: string | null }
-      >();
+      const siteMetaMap = new Map<string, { label: string; statusReport: string | null }>();
       for (const s of siteRows || []) {
         siteMetaMap.set(s.id, {
           label: `${s.site_name || ''} ${s.site_code || ''}`.toLowerCase(),
@@ -368,8 +381,8 @@ export async function POST(req: NextRequest) {
 
       const getSitePriority = (sId: string): number => {
         const lbl = siteMetaMap.get(sId)?.label || '';
-        if (lbl.includes('lpg')) return 0; // LPG first
-        if (lbl.includes('nfi')) return 1; // NFI second
+        if (lbl.includes('lpg')) return 0;
+        if (lbl.includes('nfi')) return 1;
         return 2;
       };
 
@@ -472,7 +485,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1B. Save Dynamic Status Source Report Settings per Portal (e.g. LPG -> Details Beneficiary Report 2025, NFI -> Details Beneficiary Reports)
+    // 1B. Save Dynamic Status Source Report Settings per Portal
     if (action === 'save_status_source_settings') {
       const updates: { site_id: string; status_source_report_name: string | null }[] =
         Array.isArray(payload?.updates) ? payload.updates : [];
@@ -628,7 +641,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Master Password Protected Deletes
+    // Common Master Password Protected Deletes
     if (action === 'delete_single_result') {
       const { error } = await supabase
         .from('gdt_live_results')

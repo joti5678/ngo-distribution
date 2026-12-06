@@ -2,18 +2,12 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Icons } from '../../components/Icons';
-import { createClient } from '@supabase/supabase-js';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 const INCIDENT_TYPES = [
   'Damaged / Broken',
@@ -131,24 +125,16 @@ function generateClientRequestId(): string {
   return `wh-damage-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function buildAuthHeaders(): Promise<Record<string, string>> {
+function buildAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.access_token) {
-      headers['Authorization'] = `Bearer ${session.access_token}`;
-    }
-    if (session?.user?.id) {
-      headers['x-user-id'] = session.user.id;
-    } else if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined') {
       const raw = localStorage.getItem('user_session');
       const parsed = raw ? JSON.parse(raw) : null;
       if (parsed?.id) headers['x-user-id'] = String(parsed.id);
     }
   } catch {
-    // Handled on server
+    // সার্ভার HttpOnly কুকি দিয়ে অটো-অথেন্টিকেশন সম্পন্ন করবে
   }
   return headers;
 }
@@ -221,11 +207,15 @@ export default function GapDamagePage() {
   const fetchGapDamageData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/gap-damage', {
         headers,
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load gap & damage module.');
 
@@ -259,14 +249,12 @@ export default function GapDamagePage() {
     setPageChunk(0);
   }, [tableSearch, historyWhFilter, historyDateFilter]);
 
-  // Reset bag & stock search when switching affected warehouse
   const handleSelectWarehouse = (whId: string) => {
     setSelectedWh(whId);
     setBagItems([]);
     setStockSearch('');
   };
 
-  // Catalog-ordered available stock for currently selected warehouse
   const availableStock = useMemo(() => {
     if (!selectedWh) return [];
     return allInventory.filter((item) => item.warehouse_id === selectedWh && item.quantity > 0);
@@ -342,7 +330,7 @@ export default function GapDamagePage() {
     setIsSubmitting(true);
 
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/gap-damage', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -364,6 +352,11 @@ export default function GapDamagePage() {
           },
         }),
       });
+
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to record loss deduction.');
@@ -405,7 +398,7 @@ export default function GapDamagePage() {
     setEditModalOpen(true);
 
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const params = new URLSearchParams({
         checkWh: txn.warehouse_id,
         checkProd: txn.product_id,
@@ -414,6 +407,10 @@ export default function GapDamagePage() {
         headers,
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (res.ok) {
         const currStock = Math.max(0, Number(data.current_stock) || 0);
@@ -443,7 +440,7 @@ export default function GapDamagePage() {
 
     setIsSubmitting(true);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/gap-damage', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -457,6 +454,10 @@ export default function GapDamagePage() {
           },
         }),
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update record.');
 
@@ -474,7 +475,7 @@ export default function GapDamagePage() {
     if (!txnToRevert) return;
     setIsSubmitting(true);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = buildAuthHeaders();
       const res = await fetch('/api/warehouse/gap-damage', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -484,6 +485,10 @@ export default function GapDamagePage() {
           payload: { transaction_id: txnToRevert.id },
         }),
       });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to revert record.');
 
@@ -700,50 +705,52 @@ export default function GapDamagePage() {
   const selectedWhObj = warehouses.find((w) => w.id === selectedWh);
 
   return (
-    <div className="flex flex-col h-full bg-slate-50 w-full animate-in fade-in duration-500 relative">
-      {/* Header */}
-      <header className="flex h-20 bg-white border-b border-slate-200 items-center px-4 md:px-6 pr-16 md:pr-20 shrink-0 shadow-xs z-10 justify-between">
-        <div className="flex items-center min-w-0">
+    <div className="flex flex-col h-full bg-slate-100/80 w-full animate-in fade-in duration-500 relative">
+      {/* Sporty Dark Gradient Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-rose-950 to-red-950 text-white border-b border-rose-900/50 px-4 md:px-6 py-3.5 shrink-0 shadow-md z-10">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => window.history.back()}
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
+              title="Go Back"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
+                />
+              </svg>
+            </button>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
+                Gap, Damage &amp; Loss
+              </h2>
+              <p className="text-[11px] text-rose-200/85 font-semibold hidden md:block truncate">
+                Log damaged, leaked, expired or missing inventory with atomic stock deduction
+              </p>
+            </div>
+          </div>
+
           <button
             type="button"
-            onClick={() => window.history.back()}
-            className="mr-3 p-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors shrink-0"
-            title="Go Back"
+            onClick={fetchGapDamageData}
+            disabled={isLoading}
+            className="text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 transition disabled:opacity-50 shrink-0 cursor-pointer"
           >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M10 19l-7-7m0 0l7-7m-7 7h18"
-              />
-            </svg>
+            {isLoading ? 'Refreshing...' : '↻ Refresh'}
           </button>
-          <div className="min-w-0">
-            <h2 className="text-lg md:text-2xl font-black text-slate-900 truncate">
-              Gap, Damage &amp; Loss
-            </h2>
-            <p className="text-xs text-slate-500 font-semibold hidden md:block truncate">
-              Log damaged, leaked, expired or missing inventory with atomic stock deduction
-            </p>
-          </div>
         </div>
-
-        <button
-          type="button"
-          onClick={fetchGapDamageData}
-          disabled={isLoading}
-          className="text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 transition disabled:opacity-50 shrink-0"
-        >
-          {isLoading ? 'Refreshing...' : '↻ Refresh'}
-        </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6 custom-scrollbar">
+      <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-6 space-y-6 custom-scrollbar">
         {/* Toast Notification */}
         {msg.text && (
           <div
-            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-24 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
+            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
               msg.type === 'error'
                 ? 'bg-rose-50 text-rose-800 border-rose-300'
                 : 'bg-emerald-50 text-emerald-800 border-emerald-300'
@@ -755,7 +762,7 @@ export default function GapDamagePage() {
             <button
               type="button"
               onClick={() => setMsg({ text: '', type: '' })}
-              className="p-1 rounded-md hover:bg-black/5"
+              className="p-1 rounded-md hover:bg-black/5 cursor-pointer"
             >
               <Icons.Close />
             </button>
@@ -776,7 +783,7 @@ export default function GapDamagePage() {
         ) : (
           <>
             {/* Top Settings Card */}
-            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm">
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
@@ -800,7 +807,9 @@ export default function GapDamagePage() {
                     onChange={(e) => handleSelectWarehouse(e.target.value)}
                     className="w-full px-3.5 py-2.5 bg-rose-50/40 border-2 border-rose-300 rounded-xl text-sm text-slate-900 font-extrabold outline-none focus:border-rose-600"
                   >
-                    {warehouses.length > 1 && <option value="">-- Choose Affected Warehouse --</option>}
+                    {warehouses.length > 1 && (
+                      <option value="">-- Choose Affected Warehouse --</option>
+                    )}
                     {warehouses.map((w) => (
                       <option key={w.id} value={w.id}>
                         {w.code ? `[${w.code}] ` : ''}
@@ -912,7 +921,7 @@ export default function GapDamagePage() {
                             className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors shadow-2xs ${
                               alreadyAdded
                                 ? 'bg-rose-600 text-white border-rose-600 cursor-default'
-                                : 'bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-600 hover:text-white'
+                                : 'bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-600 hover:text-white cursor-pointer'
                             }`}
                             title={alreadyAdded ? 'Already in bag' : 'Add to Deduction Bag'}
                           >
@@ -976,7 +985,7 @@ export default function GapDamagePage() {
                           <button
                             type="button"
                             onClick={() => handleRemoveFromBag(item.product_id)}
-                            className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5"
+                            className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5 cursor-pointer"
                             title="Remove"
                           >
                             <Icons.Trash />
@@ -1061,7 +1070,7 @@ export default function GapDamagePage() {
                   <button
                     type="submit"
                     disabled={isSubmitting || bagItems.length === 0 || !selectedWh}
-                    className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45"
+                    className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
                   >
                     Review &amp; Deduct Damaged Stock ({bagItems.length} Item
                     {bagItems.length === 1 ? '' : 's'})
@@ -1122,7 +1131,7 @@ export default function GapDamagePage() {
                       type="button"
                       onClick={handleExportExcel}
                       disabled={filteredLogs.length === 0 || exportingExcel}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40"
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
                       <Icons.Download />{' '}
                       <span className="ml-1">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
@@ -1131,7 +1140,7 @@ export default function GapDamagePage() {
                       type="button"
                       onClick={handleExportPDF}
                       disabled={filteredLogs.length === 0}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40"
+                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
                       <Icons.Download /> <span className="ml-1">PDF</span>
                     </button>
@@ -1258,14 +1267,14 @@ export default function GapDamagePage() {
                                     setSelectedTxnDetails(txn);
                                     setDetailsModalOpen(true);
                                   }}
-                                  className="px-2.5 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-extrabold border border-indigo-200 transition-colors"
+                                  className="px-2.5 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-extrabold border border-indigo-200 transition-colors cursor-pointer"
                                 >
                                   Details
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => openEditModal(txn)}
-                                  className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                                  className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
                                   title="Edit Quantity & Remarks"
                                 >
                                   <Icons.Edit />
@@ -1276,7 +1285,7 @@ export default function GapDamagePage() {
                                     setTxnToRevert(txn);
                                     setRevertModalOpen(true);
                                   }}
-                                  className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors"
+                                  className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                                   title="Delete & Restore Stock"
                                 >
                                   <Icons.Trash />
@@ -1312,7 +1321,7 @@ export default function GapDamagePage() {
                       type="button"
                       onClick={handlePrevPage}
                       disabled={currentPage === 1}
-                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100"
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 cursor-pointer"
                     >
                       Prev
                     </button>
@@ -1321,7 +1330,7 @@ export default function GapDamagePage() {
                         key={page}
                         type="button"
                         onClick={() => setCurrentPage(page)}
-                        className={`w-8 h-8 rounded-lg text-xs font-black transition-colors ${
+                        className={`w-8 h-8 rounded-lg text-xs font-black transition-colors cursor-pointer ${
                           currentPage === page
                             ? 'bg-rose-600 text-white shadow-xs'
                             : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1334,7 +1343,7 @@ export default function GapDamagePage() {
                       <button
                         type="button"
                         onClick={handleLoadMoreChunk}
-                        className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-lg hover:bg-indigo-100 ml-1"
+                        className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-lg hover:bg-indigo-100 ml-1 cursor-pointer"
                       >
                         See More...
                       </button>
@@ -1343,7 +1352,7 @@ export default function GapDamagePage() {
                       type="button"
                       onClick={handleNextPage}
                       disabled={currentPage === totalPages}
-                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 ml-1"
+                      className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-700 disabled:opacity-45 hover:bg-slate-100 ml-1 cursor-pointer"
                     >
                       Next
                     </button>
@@ -1379,7 +1388,7 @@ export default function GapDamagePage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setConfirmSaveOpen(false)}
-                className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-700"
+                className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-700 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1434,7 +1443,7 @@ export default function GapDamagePage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={handleConfirmLossDeduction}
-                className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50"
+                className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? (
                   <>
@@ -1448,7 +1457,7 @@ export default function GapDamagePage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setConfirmSaveOpen(false)}
-                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs"
+                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
               >
                 Back to Edit
               </button>
@@ -1487,7 +1496,7 @@ export default function GapDamagePage() {
               <button
                 type="button"
                 onClick={() => setSuccessPopup(null)}
-                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md"
+                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md cursor-pointer"
               >
                 Done
               </button>
@@ -1516,7 +1525,7 @@ export default function GapDamagePage() {
               <button
                 type="button"
                 onClick={() => setDetailsModalOpen(false)}
-                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200"
+                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1605,7 +1614,7 @@ export default function GapDamagePage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setEditModalOpen(false)}
-                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200"
+                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1678,7 +1687,7 @@ export default function GapDamagePage() {
               <button
                 type="submit"
                 disabled={isSubmitting || loadingEditStock}
-                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black py-3 rounded-xl text-sm shadow-md transition-all flex justify-center items-center disabled:opacity-50"
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black py-3 rounded-xl text-sm shadow-md transition-all flex justify-center items-center disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? 'Updating Atomically...' : 'Save Changes & Adjust Stock'}
               </button>
@@ -1703,7 +1712,7 @@ export default function GapDamagePage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setRevertModalOpen(false)}
-                className="text-rose-500 hover:text-rose-700 bg-white p-1.5 rounded-lg border border-rose-200"
+                className="text-rose-500 hover:text-rose-700 bg-white p-1.5 rounded-lg border border-rose-200 cursor-pointer"
               >
                 <Icons.Close />
               </button>
@@ -1725,7 +1734,7 @@ export default function GapDamagePage() {
                 type="button"
                 onClick={confirmRevert}
                 disabled={isSubmitting}
-                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center items-center text-sm disabled:opacity-50"
+                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center items-center text-sm disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? 'Restoring...' : 'Yes, Delete Record & Restore Stock'}
               </button>
@@ -1733,7 +1742,7 @@ export default function GapDamagePage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setRevertModalOpen(false)}
-                className="w-full bg-slate-100 text-slate-700 hover:bg-slate-200 font-bold py-2.5 rounded-xl mt-2.5 text-xs transition-all"
+                className="w-full bg-slate-100 text-slate-700 hover:bg-slate-200 font-bold py-2.5 rounded-xl mt-2.5 text-xs transition-all cursor-pointer"
               >
                 Cancel
               </button>
