@@ -4,17 +4,47 @@ import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-import InteractiveDateCalendar, {
-  formatPrettyGmt6Date,
-  formatShortPrettyDate,
-  getTodayGmt6,
-} from '../components/InteractiveDateCalendar';
+import {
+  ArrowLeft,
+  ArrowUpDown,
+  CheckCircle2,
+  ClipboardList,
+  Edit3,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Layers,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
 
 const STATUS_OPTIONS = ['Active', 'Hold', 'Inactive'] as const;
+
+const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
 
 const NO_SPINNER_CLS =
   '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
@@ -24,6 +54,34 @@ const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.preventDefault();
   }
 };
+
+function getTodayGmt6(): string {
+  const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const yyyy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatShortPrettyDate(iso?: string | null): string {
+  if (!iso) return '?';
+  const clean = String(iso).split('T')[0].trim();
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return clean;
+  return `${String(d).padStart(2, '0')} ${MONTHS_SHORT[m - 1] || ''} ${y}`;
+}
+
+function formatPrettyGmt6Date(iso?: string | null): string {
+  if (!iso) return '';
+  const clean = String(iso).split('T')[0].trim();
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return clean;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (isNaN(dt.getTime())) return clean;
+  return `${WEEKDAYS_SHORT[dt.getUTCDay()]}, ${String(d).padStart(2, '0')} ${
+    MONTHS_SHORT[m - 1] || ''
+  } ${y}`;
+}
 
 function getGmt6NowDisplay(): string {
   const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
@@ -826,7 +884,13 @@ export default function UserManifestManagementPage() {
         { key: 'title', header: 'Manifest Title', width: 36, align: 'left' },
         { key: 'type', header: 'Type', width: 18, align: 'center' },
         { key: 'dp', header: 'Target DP', width: 24, align: 'left' },
-        { key: 'm_target', header: 'Manifest Target (HH)', width: 18, align: 'right', numFmt: '#,##0' },
+        {
+          key: 'm_target',
+          header: 'Manifest Target (HH)',
+          width: 18,
+          align: 'right',
+          numFmt: '#,##0',
+        },
         { key: 'validity', header: 'Validity', width: 24, align: 'center' },
         { key: 'status', header: 'Status', width: 12, align: 'center' },
         { key: 'item_name', header: 'Item Name', width: 28, align: 'left' },
@@ -914,9 +978,7 @@ export default function UserManifestManagementPage() {
       : 'All Time';
     const displayYear = filterMonth ? year : 'All';
     const dpName =
-      !activeDpId || activeDpId === 'ALL'
-        ? 'All Assigned DPs'
-        : selectedDpObj?.name || '';
+      !activeDpId || activeDpId === 'ALL' ? 'All Assigned DPs' : selectedDpObj?.name || '';
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(14);
@@ -1004,48 +1066,69 @@ export default function UserManifestManagementPage() {
   const isSpecificDpSelected = Boolean(activeDpId && activeDpId !== 'ALL');
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800">
-      {/* Top Header */}
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-xs">
-        <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-12">
+      {/* Floating Gradient Toast */}
+      {notice && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              notice.type === 'err'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {notice.type === 'err' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{notice.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sporty Dark Gradient Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-violet-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1620px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => window.history.back()}
-              className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors shrink-0"
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
               title="Go Back"
             >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
-                />
-              </svg>
+              <ArrowLeft size={18} />
             </button>
+            <div className="w-9 h-9 rounded-xl bg-indigo-500/25 border border-indigo-400/50 flex items-center justify-center text-cyan-300 shrink-0">
+              <ClipboardList size={20} />
+            </div>
             <div className="min-w-0">
-              <h1 className="text-lg md:text-xl font-black text-slate-900 leading-tight truncate">
+              <h1 className="text-base md:text-xl font-black tracking-tight truncate">
                 Manifest Management
               </h1>
-              <p className="text-[11px] text-slate-500 font-semibold truncate">
-                Create manifests, assign warehouse products &amp; set display sequence
+              <p className="text-[11px] text-indigo-200/85 font-semibold truncate">
+                Create manifests, assign warehouse products &amp; set display sequence (GMT+6)
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {todayGmt6 && (
-              <span className="text-xs font-bold px-3 py-1.5 rounded-full bg-amber-50 text-amber-900 border border-amber-200">
+              <span className="text-xs font-extrabold px-3 py-1.5 rounded-full bg-amber-400/20 text-amber-200 border border-amber-400/40">
                 📅 {formatPrettyGmt6Date(todayGmt6)}
               </span>
             )}
-            <span className="hidden md:inline-block text-xs font-bold px-3 py-1.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+            <span className="hidden md:inline-block text-xs font-bold px-3 py-1.5 rounded-full bg-white/10 text-indigo-100 border border-white/15">
               👤 {authUserName}
             </span>
             <Link
               href="/distribution/report"
-              className="text-xs font-bold px-3.5 py-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs transition-colors"
+              className="text-xs font-black px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-sm transition-colors whitespace-nowrap"
             >
               📝 Daily Distribution Report
             </Link>
@@ -1053,26 +1136,7 @@ export default function UserManifestManagementPage() {
         </div>
       </header>
 
-      <div className="max-w-[1600px] mx-auto p-3 sm:p-4 md:p-6 space-y-5 pb-12">
-        {notice && (
-          <div
-            className={`px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
-              notice.type === 'ok'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-800'
-            }`}
-          >
-            <span>{notice.text}</span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              className="text-xs font-black opacity-70 hover:opacity-100"
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
+      <div className="max-w-[1620px] mx-auto p-3.5 sm:p-5 space-y-5">
         {!isLoading && noDpAssigned ? (
           <div className="bg-white border-2 border-dashed border-rose-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
             <p className="text-3xl">🔒</p>
@@ -1089,7 +1153,7 @@ export default function UserManifestManagementPage() {
             {/* UNIFIED SINGLE DP SELECTOR BAR */}
             <div className="bg-white border-2 border-indigo-300 rounded-2xl p-4 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-lg shadow-xs shrink-0">
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center text-lg shadow-xs shrink-0">
                   📍
                 </div>
                 <div className="min-w-0">
@@ -1108,7 +1172,7 @@ export default function UserManifestManagementPage() {
                   value={activeDpId}
                   onChange={(e) => setActiveDpId(e.target.value)}
                   disabled={distributionPoints.length === 0}
-                  className="w-full md:w-[340px] px-3.5 py-2.5 bg-indigo-50/60 border-2 border-indigo-400 rounded-xl text-sm font-black text-slate-900 outline-none focus:border-indigo-600 shadow-2xs cursor-pointer"
+                  className="w-full md:w-[340px] px-3.5 py-2.5 bg-indigo-50/60 border-2 border-indigo-400 rounded-2xl text-sm font-black text-slate-900 outline-none focus:border-indigo-600 shadow-2xs cursor-pointer"
                 >
                   {distributionPoints.length > 1 && (
                     <option value="ALL">
@@ -1122,7 +1186,7 @@ export default function UserManifestManagementPage() {
                   ))}
                 </select>
 
-                <div className="flex items-center gap-1.5 text-[11px] font-bold shrink-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-black shrink-0">
                   <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-900 border border-emerald-200">
                     {activeSection.length} Active
                   </span>
@@ -1133,12 +1197,13 @@ export default function UserManifestManagementPage() {
               </div>
             </div>
 
-            {/* CREATE NEW MANIFEST CARD */}
-            <div className="bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-4 sm:p-5 rounded-2xl border-2 border-indigo-200 shadow-sm space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-indigo-200/70">
+            {/* CREATE NEW MANIFEST CARD (DEDICATED SPACIOUS 50/50 DATE ROW) */}
+            <div className="bg-gradient-to-br from-indigo-50/90 via-white to-sky-50/90 p-4 sm:p-5 rounded-2xl border-2 border-indigo-200 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-indigo-200/70">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base md:text-lg font-black text-indigo-950">
-                    + Create New Manifest
+                  <h2 className="text-base md:text-lg font-black text-indigo-950 flex items-center gap-1.5">
+                    <Plus size={18} className="text-indigo-600" />
+                    <span>Create New Manifest</span>
                   </h2>
                   {selectedDpObj ? (
                     <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-indigo-600 text-white shadow-2xs">
@@ -1150,15 +1215,16 @@ export default function UserManifestManagementPage() {
                     </span>
                   )}
                 </div>
-                <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-700">
+                <span className="text-xs font-mono font-black px-3 py-1 rounded-xl bg-white border border-indigo-200 text-indigo-700">
                   {manifestCode}
                 </span>
               </div>
 
               <form onSubmit={handleCreateManifest} className="space-y-4">
+                {/* Row 1: Title + Type */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
                   <div className="md:col-span-8">
-                    <label className="block text-[11px] font-black text-indigo-950 uppercase mb-1">
+                    <label className="block text-[10.5px] font-black text-indigo-950 uppercase tracking-wider mb-1.5">
                       Manifest Title *
                     </label>
                     <input
@@ -1167,19 +1233,19 @@ export default function UserManifestManagementPage() {
                       onChange={(e) => setTitle(e.target.value)}
                       required
                       placeholder="e.g. Camp-04_Ext_LPGREP_2026"
-                      className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 shadow-2xs"
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-2xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 shadow-2xs"
                     />
                   </div>
 
                   <div className="md:col-span-4">
-                    <label className="block text-[11px] font-black text-indigo-950 uppercase mb-1">
+                    <label className="block text-[10.5px] font-black text-indigo-950 uppercase tracking-wider mb-1.5">
                       Manifest Type *
                     </label>
                     <select
                       value={manifestType}
                       onChange={(e) => setManifestType(e.target.value)}
                       required
-                      className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 shadow-2xs cursor-pointer"
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-2xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 shadow-2xs cursor-pointer"
                     >
                       {activeManifestTypes.length === 0 && (
                         <option value="">-- No Active Types --</option>
@@ -1193,28 +1259,34 @@ export default function UserManifestManagementPage() {
                   </div>
                 </div>
 
+                {/* Row 2: Dedicated Spacious 50/50 Row for SportyDatePickers */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <SportyDatePicker
+                    label="Valid From (Begin Date • GMT+6)"
+                    value={validFrom}
+                    onChange={(d) => {
+                      setValidFrom(d);
+                      if (validTo && d > validTo) setValidTo(d);
+                    }}
+                    required
+                  />
+                  <SportyDatePicker
+                    label="Valid To (End Date • GMT+6)"
+                    value={validTo}
+                    onChange={(d) => {
+                      setValidTo(d);
+                      if (validFrom && d < validFrom) setValidFrom(d);
+                    }}
+                    align="right"
+                    required
+                  />
+                </div>
+
+                {/* Row 3: Target HH + Create Button */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
-                  <div className="md:col-span-6 xl:col-span-4">
-                    <InteractiveDateCalendar
-                      label="Valid From (Begin Date) *"
-                      value={validFrom}
-                      onChange={(d) => setValidFrom(d)}
-                      highlighted={true}
-                    />
-                  </div>
-
-                  <div className="md:col-span-6 xl:col-span-4">
-                    <InteractiveDateCalendar
-                      label="Valid To (End Date) *"
-                      value={validTo}
-                      onChange={(d) => setValidTo(d)}
-                      highlighted={true}
-                    />
-                  </div>
-
-                  <div className="md:col-span-6 xl:col-span-2">
-                    <label className="block text-[11px] font-black text-indigo-950 uppercase mb-1">
-                      Target (Total HH)
+                  <div className="md:col-span-7">
+                    <label className="block text-[10.5px] font-black text-indigo-950 uppercase tracking-wider mb-1.5">
+                      Target Beneficiaries (Total HH — Optional)
                     </label>
                     <input
                       type="number"
@@ -1225,19 +1297,29 @@ export default function UserManifestManagementPage() {
                       onKeyDown={preventArrowKeyStep}
                       onChange={(e) => setTargetTotal(e.target.value.replace(/[^0-9]/g, ''))}
                       placeholder="e.g. 1200"
-                      className={`w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-black outline-none focus:border-indigo-600 shadow-2xs ${NO_SPINNER_CLS}`}
+                      className={`w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-2xl text-sm text-slate-900 font-black outline-none focus:border-indigo-600 shadow-2xs ${NO_SPINNER_CLS}`}
                     />
                   </div>
 
-                  <div className="md:col-span-6 xl:col-span-2">
+                  <div className="md:col-span-5">
                     <button
                       type="submit"
                       disabled={
                         isCreating || activeManifestTypes.length === 0 || !isSpecificDpSelected
                       }
-                      className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm shadow-md transition-all disabled:opacity-45 whitespace-nowrap"
+                      className="w-full py-2.5 px-5 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black text-sm shadow-md transition-all disabled:opacity-45 whitespace-nowrap h-[46px] flex items-center justify-center gap-2 cursor-pointer"
                     >
-                      {isCreating ? 'Creating...' : '+ Create Manifest'}
+                      {isCreating ? (
+                        <>
+                          <Loader2 size={16} className="animate-spin" />
+                          <span>Creating...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Plus size={16} />
+                          <span>Create Manifest</span>
+                        </>
+                      )}
                     </button>
                   </div>
                 </div>
@@ -1266,7 +1348,7 @@ export default function UserManifestManagementPage() {
                   <select
                     value={filterType}
                     onChange={(e) => setFilterType(e.target.value)}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 cursor-pointer"
                   >
                     <option value="ALL">All Types</option>
                     {manifestTypes.map((type) => (
@@ -1281,13 +1363,19 @@ export default function UserManifestManagementPage() {
                   <label className="block text-[10px] font-black text-slate-500 uppercase mb-1">
                     Search Manifest / Product
                   </label>
-                  <input
-                    type="text"
-                    placeholder="Type title, code or product..."
-                    value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
-                  />
+                  <div className="relative">
+                    <Search
+                      size={13}
+                      className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Type title, code or product..."
+                      value={searchTerm}
+                      onChange={(e) => setSearchTerm(e.target.value)}
+                      className="w-full pl-8 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -1295,25 +1383,28 @@ export default function UserManifestManagementPage() {
                 <button
                   type="button"
                   onClick={() => fetchInitialData(false)}
-                  className="px-3.5 py-2 bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold rounded-xl hover:bg-slate-200"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold rounded-xl hover:bg-slate-200 cursor-pointer"
                 >
-                  ↻ Refresh
+                  <RefreshCw size={13} />
+                  <span>Refresh</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleExportExcel}
                   disabled={filteredData.length === 0 || exportingExcel}
-                  className="px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold rounded-xl hover:bg-emerald-100 disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold rounded-xl hover:bg-emerald-100 disabled:opacity-40 cursor-pointer"
                 >
-                  {exportingExcel ? 'Exporting...' : '⬇ Excel'}
+                  <FileSpreadsheet size={14} />
+                  <span>{exportingExcel ? 'Exporting...' : 'Excel'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleExportPDF}
                   disabled={filteredData.length === 0}
-                  className="px-4 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl hover:bg-rose-100 disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl hover:bg-rose-100 disabled:opacity-40 cursor-pointer"
                 >
-                  ⬇ PDF
+                  <FileText size={14} />
+                  <span>PDF</span>
                 </button>
               </div>
             </div>
@@ -1351,7 +1442,7 @@ export default function UserManifestManagementPage() {
                         key={opt.label}
                         type="button"
                         onClick={() => setActivePageSize(opt.val)}
-                        className={`px-2 py-1 rounded-md transition ${
+                        className={`px-2 py-1 rounded-md transition cursor-pointer ${
                           activePageSize === opt.val
                             ? 'bg-emerald-600 text-white shadow-2xs'
                             : 'text-emerald-900 hover:bg-emerald-50'
@@ -1368,9 +1459,10 @@ export default function UserManifestManagementPage() {
                     disabled={
                       manifests.filter((m) => isManifestActiveOnGmt6Date(m, todayGmt6)).length < 2
                     }
-                    className="px-3 py-1.5 bg-white text-emerald-900 border border-emerald-300 text-xs font-extrabold rounded-lg hover:bg-emerald-600 hover:text-white transition-colors shadow-2xs disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white text-emerald-900 border border-emerald-300 text-xs font-extrabold rounded-lg hover:bg-emerald-600 hover:text-white transition-colors shadow-2xs disabled:opacity-40 cursor-pointer"
                   >
-                    ⇅ Arrange Sequence
+                    <ArrowUpDown size={13} />
+                    <span>Arrange Sequence</span>
                   </button>
                 </div>
               </div>
@@ -1380,8 +1472,9 @@ export default function UserManifestManagementPage() {
                 onDragOver={(e) => e.preventDefault()}
               >
                 {isLoading ? (
-                  <div className="p-10 text-center text-xs font-bold text-slate-500">
-                    Loading active manifests...
+                  <div className="p-10 flex flex-col items-center justify-center gap-2 text-slate-500">
+                    <Loader2 size={24} className="animate-spin text-emerald-600" />
+                    <span className="text-xs font-bold">Loading active manifests...</span>
                   </div>
                 ) : paginatedActive.length === 0 ? (
                   <div className="p-10 text-center text-sm font-bold text-emerald-800/70 bg-white rounded-xl border border-dashed border-emerald-200">
@@ -1432,7 +1525,7 @@ export default function UserManifestManagementPage() {
                                   type="button"
                                   onClick={() => handleMoveActiveManifest(localIdx, 'up')}
                                   disabled={globalIdx === 0 || isSavingManifestOrder}
-                                  className="text-[9px] leading-none px-1 py-0.5 text-slate-400 hover:text-emerald-800 hover:bg-emerald-100 rounded disabled:opacity-25"
+                                  className="text-[9px] leading-none px-1 py-0.5 text-slate-400 hover:text-emerald-800 hover:bg-emerald-100 rounded disabled:opacity-25 cursor-pointer"
                                   title="Move Up"
                                 >
                                   ▲
@@ -1443,7 +1536,7 @@ export default function UserManifestManagementPage() {
                                   disabled={
                                     globalIdx === activeSection.length - 1 || isSavingManifestOrder
                                   }
-                                  className="text-[9px] leading-none px-1 py-0.5 text-slate-400 hover:text-emerald-800 hover:bg-emerald-100 rounded disabled:opacity-25"
+                                  className="text-[9px] leading-none px-1 py-0.5 text-slate-400 hover:text-emerald-800 hover:bg-emerald-100 rounded disabled:opacity-25 cursor-pointer"
                                   title="Move Down"
                                 >
                                   ▼
@@ -1506,30 +1599,34 @@ export default function UserManifestManagementPage() {
                             <button
                               type="button"
                               onClick={() => openDetailsView(manifest)}
-                              className="px-2.5 py-1.5 bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold rounded-lg hover:bg-emerald-100 transition-colors"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
                             >
-                              Details
+                              <Eye size={13} />
+                              <span>Details</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => openManifestBuilder(manifest)}
-                              className="px-3 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-lg hover:bg-black transition-colors whitespace-nowrap"
+                              className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-lg hover:bg-black transition-colors whitespace-nowrap cursor-pointer"
                             >
-                              Items Builder
+                              <Layers size={13} />
+                              <span>Items Builder</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => openEditModal(manifest)}
-                              className="px-2.5 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold rounded-lg hover:bg-amber-100 transition-colors"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold rounded-lg hover:bg-amber-100 transition-colors cursor-pointer"
                             >
-                              Edit
+                              <Edit3 size={13} />
+                              <span>Edit</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => setManifestToDelete(manifest)}
-                              className="px-2.5 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg hover:bg-rose-100 transition-colors"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg hover:bg-rose-100 transition-colors cursor-pointer"
                             >
-                              Del
+                              <Trash2 size={13} />
+                              <span>Del</span>
                             </button>
                           </div>
                         </div>
@@ -1550,7 +1647,7 @@ export default function UserManifestManagementPage() {
                       type="button"
                       onClick={() => setActivePage((p) => Math.max(1, p - 1))}
                       disabled={safeActivePage === 1}
-                      className="px-3 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-100 disabled:opacity-40 text-emerald-900 text-xs font-bold rounded-lg"
+                      className="px-3 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-100 disabled:opacity-40 text-emerald-900 text-xs font-bold rounded-lg cursor-pointer"
                     >
                       Prev
                     </button>
@@ -1558,7 +1655,7 @@ export default function UserManifestManagementPage() {
                       type="button"
                       onClick={() => setActivePage((p) => Math.min(totalActivePages, p + 1))}
                       disabled={safeActivePage === totalActivePages}
-                      className="px-3 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-100 disabled:opacity-40 text-emerald-900 text-xs font-bold rounded-lg"
+                      className="px-3 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-100 disabled:opacity-40 text-emerald-900 text-xs font-bold rounded-lg cursor-pointer"
                     >
                       Next
                     </button>
@@ -1646,23 +1743,26 @@ export default function UserManifestManagementPage() {
                             <button
                               type="button"
                               onClick={() => openDetailsView(manifest)}
-                              className="px-2.5 py-1.5 bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold rounded-lg hover:bg-slate-200"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold rounded-lg hover:bg-slate-200 cursor-pointer"
                             >
-                              Details
+                              <Eye size={13} />
+                              <span>Details</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => openEditModal(manifest)}
-                              className="px-2.5 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold rounded-lg hover:bg-amber-100"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold rounded-lg hover:bg-amber-100 cursor-pointer"
                             >
-                              Edit
+                              <Edit3 size={13} />
+                              <span>Edit</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => setManifestToDelete(manifest)}
-                              className="px-2.5 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg hover:bg-rose-100"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg hover:bg-rose-100 cursor-pointer"
                             >
-                              Del
+                              <Trash2 size={13} />
+                              <span>Del</span>
                             </button>
                           </div>
                         </div>
@@ -1682,7 +1782,7 @@ export default function UserManifestManagementPage() {
                       type="button"
                       onClick={() => setInactivePage((p) => Math.max(1, p - 1))}
                       disabled={safeInactivePage === 1}
-                      className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-40 text-slate-800 text-xs font-bold rounded-lg"
+                      className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-40 text-slate-800 text-xs font-bold rounded-lg cursor-pointer"
                     >
                       Prev
                     </button>
@@ -1690,7 +1790,7 @@ export default function UserManifestManagementPage() {
                       type="button"
                       onClick={() => setInactivePage((p) => Math.min(totalInactivePages, p + 1))}
                       disabled={safeInactivePage === totalInactivePages}
-                      className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-40 text-slate-800 text-xs font-bold rounded-lg"
+                      className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-40 text-slate-800 text-xs font-bold rounded-lg cursor-pointer"
                     >
                       Next
                     </button>
@@ -1723,9 +1823,9 @@ export default function UserManifestManagementPage() {
               <button
                 type="button"
                 onClick={() => setIsSequenceModalOpen(false)}
-                className="px-2.5 py-1 bg-white border border-emerald-200 text-emerald-700 rounded-lg hover:bg-emerald-100 font-bold text-xs"
+                className="p-1.5 bg-white border border-emerald-200 text-emerald-700 rounded-lg hover:bg-emerald-100 cursor-pointer"
               >
-                ✕
+                <X size={16} />
               </button>
             </div>
 
@@ -1736,7 +1836,7 @@ export default function UserManifestManagementPage() {
               <select
                 value={sequenceModalDp}
                 onChange={(e) => handleSequenceModalDpChange(e.target.value)}
-                className="sm:w-72 px-3 py-2 bg-white border-2 border-emerald-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                className="sm:w-72 px-3 py-2 bg-white border-2 border-emerald-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 cursor-pointer"
               >
                 <option value="ALL">All Assigned DPs</option>
                 {distributionPoints.map((dp) => (
@@ -1791,7 +1891,7 @@ export default function UserManifestManagementPage() {
                         type="button"
                         onClick={() => handleMoveSeqModalItem(idx, 'up')}
                         disabled={idx === 0}
-                        className="px-2 py-1 bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 rounded-lg text-xs font-black disabled:opacity-30"
+                        className="px-2 py-1 bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 rounded-lg text-xs font-black disabled:opacity-30 cursor-pointer"
                       >
                         ▲
                       </button>
@@ -1799,7 +1899,7 @@ export default function UserManifestManagementPage() {
                         type="button"
                         onClick={() => handleMoveSeqModalItem(idx, 'down')}
                         disabled={idx === sequenceModalItems.length - 1}
-                        className="px-2 py-1 bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 rounded-lg text-xs font-black disabled:opacity-30"
+                        className="px-2 py-1 bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 rounded-lg text-xs font-black disabled:opacity-30 cursor-pointer"
                       >
                         ▼
                       </button>
@@ -1814,7 +1914,7 @@ export default function UserManifestManagementPage() {
                 type="button"
                 onClick={() => setIsSequenceModalOpen(false)}
                 disabled={isSavingManifestOrder}
-                className="px-5 py-2.5 bg-white border border-slate-300 text-slate-700 font-bold rounded-xl text-xs hover:bg-slate-100"
+                className="px-5 py-2.5 bg-white border border-slate-300 text-slate-700 font-bold rounded-xl text-xs hover:bg-slate-100 cursor-pointer"
               >
                 Cancel
               </button>
@@ -1822,7 +1922,7 @@ export default function UserManifestManagementPage() {
                 type="button"
                 onClick={handleSaveSequenceModal}
                 disabled={isSavingManifestOrder || sequenceModalItems.length === 0}
-                className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-md disabled:opacity-50"
+                className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-md disabled:opacity-50 cursor-pointer"
               >
                 {isSavingManifestOrder ? 'Saving...' : '✓ Save Sequence'}
               </button>
@@ -1831,7 +1931,7 @@ export default function UserManifestManagementPage() {
         </div>
       )}
 
-      {/* EDIT MANIFEST MODAL */}
+      {/* EDIT MANIFEST MODAL (WITH SPORTY DATE PICKERS) */}
       {isEditModalOpen && manifestToEdit && (
         <div
           className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4"
@@ -1843,7 +1943,7 @@ export default function UserManifestManagementPage() {
           >
             <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center shrink-0">
               <div>
-                <h3 className="font-bold text-lg text-slate-900">Edit Manifest</h3>
+                <h3 className="font-black text-lg text-slate-900">Edit Manifest</h3>
                 <p className="text-xs text-indigo-600 font-mono mt-0.5 font-bold">
                   {manifestToEdit.manifest_code || manifestToEdit.id.slice(0, 8)}
                 </p>
@@ -1852,9 +1952,9 @@ export default function UserManifestManagementPage() {
                 type="button"
                 disabled={isSubmittingEdit}
                 onClick={() => setIsEditModalOpen(false)}
-                className="px-2.5 py-1 bg-white border border-slate-200 text-slate-500 rounded-lg hover:bg-slate-100 font-bold text-xs"
+                className="p-1.5 bg-white border border-slate-200 text-slate-500 rounded-lg hover:bg-slate-100 cursor-pointer"
               >
-                ✕
+                <X size={16} />
               </button>
             </div>
 
@@ -1880,7 +1980,7 @@ export default function UserManifestManagementPage() {
                   <select
                     value={editManifestType}
                     onChange={(e) => setEditManifestType(e.target.value)}
-                    className="w-full px-3 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600"
+                    className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 cursor-pointer"
                   >
                     {editManifestType &&
                       !activeManifestTypes.some((t) => t.name === editManifestType) && (
@@ -1901,7 +2001,7 @@ export default function UserManifestManagementPage() {
                   <select
                     value={editStatus}
                     onChange={(e) => setEditStatus(e.target.value)}
-                    className="w-full px-3 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600"
+                    className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 cursor-pointer"
                   >
                     {STATUS_OPTIONS.map((s) => (
                       <option key={s} value={s}>
@@ -1921,7 +2021,7 @@ export default function UserManifestManagementPage() {
                     value={editSelectedDp}
                     onChange={(e) => setEditSelectedDp(e.target.value)}
                     required
-                    className="w-full px-3 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600"
+                    className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-200 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-600 cursor-pointer"
                   >
                     <option value="">-- Select DP --</option>
                     {distributionPoints.map((dp) => (
@@ -1951,26 +2051,26 @@ export default function UserManifestManagementPage() {
               </div>
 
               <div className="space-y-3">
-                <InteractiveDateCalendar
-                  label="Valid From (Begin Date) *"
+                <SportyDatePicker
+                  label="Valid From (Begin Date • GMT+6)"
                   value={editValidFrom}
-                  onChange={(d) => setEditValidFrom(d)}
-                  highlighted={true}
-                  compact={true}
+                  onChange={setEditValidFrom}
+                  compact
+                  required
                 />
-                <InteractiveDateCalendar
-                  label="Valid To (End Date) *"
+                <SportyDatePicker
+                  label="Valid To (End Date • GMT+6)"
                   value={editValidTo}
-                  onChange={(d) => setEditValidTo(d)}
-                  highlighted={true}
-                  compact={true}
+                  onChange={setEditValidTo}
+                  compact
+                  required
                 />
               </div>
 
               <button
                 type="submit"
                 disabled={isSubmittingEdit}
-                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl text-sm shadow-md transition-colors disabled:opacity-50"
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black py-3 rounded-xl text-sm shadow-md transition-colors disabled:opacity-50 cursor-pointer"
               >
                 {isSubmittingEdit ? 'Saving Changes...' : '✓ Save Changes'}
               </button>
@@ -1991,7 +2091,7 @@ export default function UserManifestManagementPage() {
           >
             <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center shrink-0">
               <div>
-                <h3 className="font-bold text-lg text-slate-900">{activeManifest.title}</h3>
+                <h3 className="font-black text-lg text-slate-900">{activeManifest.title}</h3>
                 <p className="text-xs text-indigo-600 font-mono mt-0.5 font-bold">
                   {activeManifest.manifest_code || activeManifest.id.slice(0, 8)}
                 </p>
@@ -1999,9 +2099,9 @@ export default function UserManifestManagementPage() {
               <button
                 type="button"
                 onClick={() => setIsDetailsOpen(false)}
-                className="px-2.5 py-1 bg-white border border-slate-200 text-slate-500 rounded-lg hover:bg-slate-100 font-bold text-xs"
+                className="p-1.5 bg-white border border-slate-200 text-slate-500 rounded-lg hover:bg-slate-100 cursor-pointer"
               >
-                ✕
+                <X size={16} />
               </button>
             </div>
 
@@ -2020,7 +2120,9 @@ export default function UserManifestManagementPage() {
                   </p>
                 </div>
                 <div>
-                  <p className="text-[10px] font-black text-slate-500 uppercase">Manifest Target</p>
+                  <p className="text-[10px] font-black text-slate-500 uppercase">
+                    Manifest Target
+                  </p>
                   <p className="font-black text-purple-800 text-sm">
                     {Number(activeManifest.target_total) > 0
                       ? `${Number(activeManifest.target_total).toLocaleString()} HH`
@@ -2056,8 +2158,9 @@ export default function UserManifestManagementPage() {
               </div>
 
               {isLoadingDetails ? (
-                <div className="text-center py-10 text-slate-500 font-bold text-xs">
-                  Loading manifest items...
+                <div className="text-center py-10 text-slate-500 font-bold text-xs flex items-center justify-center gap-2">
+                  <Loader2 size={16} className="animate-spin text-indigo-600" /> Loading manifest
+                  items...
                 </div>
               ) : detailsItems.length === 0 ? (
                 <div className="text-center py-10 text-slate-500 font-bold text-sm">
@@ -2150,7 +2253,7 @@ export default function UserManifestManagementPage() {
               <button
                 type="button"
                 onClick={handleCloseBuilder}
-                className="text-white bg-slate-800 px-3 py-1.5 rounded-lg hover:bg-slate-700 font-bold text-xs"
+                className="text-white bg-slate-800 px-3 py-1.5 rounded-lg hover:bg-slate-700 font-bold text-xs cursor-pointer"
               >
                 ✕ Close
               </button>
@@ -2165,7 +2268,7 @@ export default function UserManifestManagementPage() {
                       <button
                         type="button"
                         onClick={() => setActiveTab('products')}
-                        className={`px-3 py-1 text-[11px] font-black rounded-md transition ${
+                        className={`px-3 py-1 text-[11px] font-black rounded-md transition cursor-pointer ${
                           activeTab === 'products'
                             ? 'bg-white text-slate-900 shadow-2xs'
                             : 'text-slate-600'
@@ -2176,7 +2279,7 @@ export default function UserManifestManagementPage() {
                       <button
                         type="button"
                         onClick={() => setActiveTab('packages')}
-                        className={`px-3 py-1 text-[11px] font-black rounded-md transition ${
+                        className={`px-3 py-1 text-[11px] font-black rounded-md transition cursor-pointer ${
                           activeTab === 'packages'
                             ? 'bg-white text-slate-900 shadow-2xs'
                             : 'text-slate-600'
@@ -2236,7 +2339,7 @@ export default function UserManifestManagementPage() {
                             className={`px-3 py-1.5 rounded-lg text-xs font-extrabold shrink-0 transition-colors ${
                               alreadyAdded
                                 ? 'bg-emerald-100 text-emerald-700 cursor-default'
-                                : 'bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-600 hover:text-white'
+                                : 'bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-600 hover:text-white cursor-pointer'
                             }`}
                           >
                             {alreadyAdded ? '✓ Added' : '+ Add'}
@@ -2264,7 +2367,7 @@ export default function UserManifestManagementPage() {
                           <button
                             type="button"
                             onClick={() => handleAddPackageToBag(pkg)}
-                            className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-bold hover:bg-indigo-700 shrink-0"
+                            className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-bold hover:bg-indigo-700 shrink-0 cursor-pointer"
                           >
                             + Add Full Pack
                           </button>
@@ -2368,7 +2471,7 @@ export default function UserManifestManagementPage() {
                               type="button"
                               onClick={() => handleMoveBagItem(index, 'up')}
                               disabled={index === 0 || isSavingBagOrder}
-                              className="px-1.5 py-1 bg-slate-100 hover:bg-indigo-100 text-slate-600 hover:text-indigo-800 rounded text-[10px] font-black disabled:opacity-30"
+                              className="px-1.5 py-1 bg-slate-100 hover:bg-indigo-100 text-slate-600 hover:text-indigo-800 rounded text-[10px] font-black disabled:opacity-30 cursor-pointer"
                             >
                               ▲
                             </button>
@@ -2376,14 +2479,14 @@ export default function UserManifestManagementPage() {
                               type="button"
                               onClick={() => handleMoveBagItem(index, 'down')}
                               disabled={index === bagItems.length - 1 || isSavingBagOrder}
-                              className="px-1.5 py-1 bg-slate-100 hover:bg-indigo-100 text-slate-600 hover:text-indigo-800 rounded text-[10px] font-black disabled:opacity-30"
+                              className="px-1.5 py-1 bg-slate-100 hover:bg-indigo-100 text-slate-600 hover:text-indigo-800 rounded text-[10px] font-black disabled:opacity-30 cursor-pointer"
                             >
                               ▼
                             </button>
                             <button
                               type="button"
                               onClick={() => handleRemoveFromBag(item.db_id)}
-                              className="px-2 py-1 text-[10px] font-bold text-rose-600 bg-rose-50 hover:bg-rose-600 hover:text-white border border-rose-200 rounded transition-colors"
+                              className="px-2 py-1 text-[10px] font-bold text-rose-600 bg-rose-50 hover:bg-rose-600 hover:text-white border border-rose-200 rounded transition-colors cursor-pointer"
                             >
                               Remove
                             </button>
@@ -2421,7 +2524,7 @@ export default function UserManifestManagementPage() {
                     type="button"
                     onClick={handleCloseBuilder}
                     disabled={isSavingBagOrder}
-                    className="w-full bg-slate-900 hover:bg-black text-white font-bold py-2.5 rounded-xl text-sm shadow-md disabled:opacity-50"
+                    className="w-full bg-slate-900 hover:bg-black text-white font-bold py-2.5 rounded-xl text-sm shadow-md disabled:opacity-50 cursor-pointer"
                   >
                     {isSavingBagOrder ? 'Saving Sequence...' : '✓ Done & Close Builder'}
                   </button>
@@ -2458,9 +2561,9 @@ export default function UserManifestManagementPage() {
                 type="button"
                 disabled={isDeleting}
                 onClick={() => setManifestToDelete(null)}
-                className="px-2 py-1 bg-white border border-rose-200 text-rose-600 rounded-lg font-bold text-xs"
+                className="p-1.5 bg-white border border-rose-200 text-rose-600 rounded-lg cursor-pointer"
               >
-                ✕
+                <X size={15} />
               </button>
             </div>
             <div className="p-5 space-y-3 text-xs">
@@ -2486,7 +2589,7 @@ export default function UserManifestManagementPage() {
                 type="button"
                 disabled={isDeleting}
                 onClick={handleConfirmDeleteManifest}
-                className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm shadow-sm disabled:opacity-50"
+                className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm shadow-sm disabled:opacity-50 cursor-pointer"
               >
                 {isDeleting ? 'Deleting...' : 'Yes, Permanently Delete Manifest'}
               </button>
@@ -2494,7 +2597,7 @@ export default function UserManifestManagementPage() {
                 type="button"
                 disabled={isDeleting}
                 onClick={() => setManifestToDelete(null)}
-                className="w-full py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-sm"
+                className="w-full py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-sm cursor-pointer"
               >
                 Cancel
               </button>
@@ -2539,7 +2642,7 @@ export default function UserManifestManagementPage() {
               <button
                 type="button"
                 onClick={() => setSuccessPopup(null)}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md"
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md cursor-pointer"
               >
                 OK, Done
               </button>

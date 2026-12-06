@@ -8,6 +8,7 @@ import autoTable from 'jspdf-autotable';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
   ArrowLeft,
+  Calendar,
   CheckCircle2,
   FileSpreadsheet,
   FileText,
@@ -93,8 +94,9 @@ export default function OurWarehouseStockPage() {
   const [todayGmt6, setTodayGmt6] = useState<string>('');
   const [monthStartGmt6, setMonthStartGmt6] = useState<string>('');
 
-  // Main Filters
+  // Main Filters (Default: Single Day = Today GMT+6)
   const [selectedWh, setSelectedWh] = useState('ALL_SUM');
+  const [dateMode, setDateMode] = useState<'single' | 'range'>('single');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
 
@@ -333,7 +335,7 @@ export default function OurWarehouseStockPage() {
     includeZero = showZeroRows
   ) => {
     if (!targetFrom || !targetTo) {
-      showMessage('Please select both From Date and To Date.', 'error');
+      showMessage('Please select a valid date.', 'error');
       return;
     }
     if (targetFrom > targetTo) {
@@ -414,11 +416,14 @@ export default function OurWarehouseStockPage() {
         setRecentDates(dates);
         setTodayGmt6(tToday);
         setMonthStartGmt6(mStart);
-        setFromDate(mStart);
+
+        // Default: Single Day = Current Date (From & To both = Today GMT+6)
+        setDateMode('single');
+        setFromDate(tToday);
         setToDate(tToday);
 
-        if (myWhs.length > 0 && mStart && tToday) {
-          await loadOurStockRange(mStart, tToday, 'ALL_SUM', myWhs, pDict, false);
+        if (myWhs.length > 0 && tToday) {
+          await loadOurStockRange(tToday, tToday, 'ALL_SUM', myWhs, pDict, false);
         } else {
           if (myWhs.length === 0) {
             showMessage('No warehouses assigned to your account.', 'error');
@@ -441,11 +446,31 @@ export default function OurWarehouseStockPage() {
     return Array.from(set).sort();
   }, [displayData]);
 
+  const effectiveFrom = dateMode === 'single' ? toDate : fromDate;
+
+  const handleSingleDateChange = (nextDate: string) => {
+    setFromDate(nextDate);
+    setToDate(nextDate);
+  };
+
+  const handleSwitchToRangeMode = () => {
+    setDateMode('range');
+    if (!fromDate && toDate) setFromDate(toDate);
+  };
+
+  const handleSwitchToSingleMode = () => {
+    const activeDate = toDate || fromDate || todayGmt6;
+    setDateMode('single');
+    setFromDate(activeDate);
+    setToDate(activeDate);
+  };
+
   const handleApplyFilters = () => {
-    loadOurStockRange(fromDate, toDate, selectedWh);
+    loadOurStockRange(effectiveFrom, toDate, selectedWh);
   };
 
   const handleQuickSingleDayClick = (dateStr: string) => {
+    setDateMode('single');
     setFromDate(dateStr);
     setToDate(dateStr);
     loadOurStockRange(dateStr, dateStr, selectedWh);
@@ -453,6 +478,7 @@ export default function OurWarehouseStockPage() {
 
   const handleThisMonthClick = () => {
     if (!monthStartGmt6 || !todayGmt6) return;
+    setDateMode('range');
     setFromDate(monthStartGmt6);
     setToDate(todayGmt6);
     loadOurStockRange(monthStartGmt6, todayGmt6, selectedWh);
@@ -466,7 +492,7 @@ export default function OurWarehouseStockPage() {
       selectedWh,
       warehouses,
       productsById,
-      fromDate,
+      effectiveFrom,
       toDate,
       checked
     );
@@ -540,13 +566,13 @@ export default function OurWarehouseStockPage() {
   );
   const filteredTotalDiff = filteredTotalClosing - filteredTotalOpening;
 
-  const isSingleDay = fromDate === toDate;
+  const isSingleDay = effectiveFrom === toDate;
   const stockDateRangeLabel = isSingleDay
     ? formatDisplayDate(toDate)
-    : `${formatDisplayDate(fromDate)} to ${formatDisplayDate(toDate)}`;
-  const openingDateLabel = formatDisplayDate(fromDate);
+    : `${formatDisplayDate(effectiveFrom)} to ${formatDisplayDate(toDate)}`;
+  const openingDateLabel = formatDisplayDate(effectiveFrom);
   const openingPrevLabel = formatDisplayDate(
-    summary.openingSourceDate || getPreviousDateStr(fromDate)
+    summary.openingSourceDate || getPreviousDateStr(effectiveFrom)
   );
   const closingDateLabel = formatDisplayDate(toDate);
 
@@ -771,7 +797,7 @@ export default function OurWarehouseStockPage() {
         selectedWh === 'ALL_SUM' || selectedWh === 'ALL_SEP'
           ? selectedWh
           : warehouses.find((w) => w.id === selectedWh)?.code || 'WH';
-      const fileDateSuffix = isSingleDay ? toDate : `${fromDate}_to_${toDate}`;
+      const fileDateSuffix = isSingleDay ? toDate : `${effectiveFrom}_to_${toDate}`;
 
       const buffer = await workbook.xlsx.writeBuffer();
       saveAs(
@@ -899,7 +925,7 @@ export default function OurWarehouseStockPage() {
       selectedWh === 'ALL_SUM' || selectedWh === 'ALL_SEP'
         ? selectedWh
         : warehouses.find((w) => w.id === selectedWh)?.code || 'WH';
-    const fileDateSuffix = isSingleDay ? toDate : `${fromDate}_to_${toDate}`;
+    const fileDateSuffix = isSingleDay ? toDate : `${effectiveFrom}_to_${toDate}`;
     doc.save(`Our_Warehouse_Stock_${whFileLabel}_${fileDateSuffix}.pdf`);
   };
 
@@ -950,7 +976,7 @@ export default function OurWarehouseStockPage() {
                 Our Warehouse Stock
               </h1>
               <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-                Opening vs Closing balance calculated from internal transaction ledger (GMT+6)
+                Opening vs Closing balance calculated from internal ledger (Single Day or Date Range)
               </p>
             </div>
           </div>
@@ -983,85 +1009,201 @@ export default function OurWarehouseStockPage() {
       </header>
 
       <div className="max-w-[1580px] mx-auto p-3.5 sm:p-5 space-y-4">
-        {/* 1. SPACIOUS 2-ROW FILTER BAR (Dedicated Wide Row for SportyDatePicker) */}
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-          {/* Row 1: Warehouse Selector + Load Button */}
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
-            <div className="md:col-span-9">
-              <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
-                Our Warehouse
-              </label>
-              <select
-                value={selectedWh}
-                onChange={(e) => {
-                  const nextWh = e.target.value;
-                  setSelectedWh(nextWh);
-                  processViewData(
-                    rawInventoryRows,
-                    rawTxnRows,
-                    nextWh,
-                    warehouses,
-                    productsById,
-                    fromDate,
-                    toDate,
-                    showZeroRows
-                  );
-                }}
-                className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-indigo-500 focus:bg-white cursor-pointer"
-              >
-                {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    [{w.code}] {w.name}
-                  </option>
-                ))}
-                <option disabled>──────────</option>
-                <option value="ALL_SUM">All Warehouses (Sum)</option>
-                <option value="ALL_SEP">All Warehouses (Separate)</option>
-              </select>
+        {/* 1. CLEAN ADAPTIVE FILTER BAR (Matches CUBOID Top Line — Zero Congestion) */}
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+          {dateMode === 'single' ? (
+            /* SINGLE DAY MODE: 1 Spacious Top Line */
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-end">
+              <div className="lg:col-span-5">
+                <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
+                  Our Warehouse
+                </label>
+                <select
+                  value={selectedWh}
+                  onChange={(e) => {
+                    const nextWh = e.target.value;
+                    setSelectedWh(nextWh);
+                    processViewData(
+                      rawInventoryRows,
+                      rawTxnRows,
+                      nextWh,
+                      warehouses,
+                      productsById,
+                      effectiveFrom,
+                      toDate,
+                      showZeroRows
+                    );
+                  }}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-indigo-500 focus:bg-white cursor-pointer h-[46px]"
+                >
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      [{w.code}] {w.name}
+                    </option>
+                  ))}
+                  <option disabled>──────────</option>
+                  <option value="ALL_SUM">All Warehouses (Sum)</option>
+                  <option value="ALL_SEP">All Warehouses (Separate)</option>
+                </select>
+              </div>
+
+              <div className="lg:col-span-5">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="text-[10.5px] font-black text-slate-600 uppercase tracking-wider truncate">
+                    Stock Date <span className="text-slate-400 font-bold">(Opening = Prev)</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleSwitchToRangeMode}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-600 hover:text-white transition cursor-pointer shrink-0"
+                  >
+                    <Calendar size={11} />
+                    <span>+ Date Range</span>
+                  </button>
+                </div>
+                <SportyDatePicker
+                  value={toDate}
+                  onChange={handleSingleDateChange}
+                  compact
+                />
+              </div>
+
+              <div className="lg:col-span-2">
+                <button
+                  type="button"
+                  onClick={handleApplyFilters}
+                  disabled={isLoading || !toDate || warehouses.length === 0}
+                  className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black shadow-md transition text-xs sm:text-sm disabled:opacity-45 flex justify-center items-center gap-1.5 h-[46px] cursor-pointer"
+                >
+                  {isLoading ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <>
+                      <RefreshCw size={14} />
+                      <span>Load</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
+          ) : (
+            /* DATE RANGE MODE: 1 Line on xl (1280px+), Auto-Wraps Cleanly on Smaller Screens */
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
+              <div className="md:col-span-12 xl:col-span-4">
+                <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
+                  Our Warehouse
+                </label>
+                <select
+                  value={selectedWh}
+                  onChange={(e) => {
+                    const nextWh = e.target.value;
+                    setSelectedWh(nextWh);
+                    processViewData(
+                      rawInventoryRows,
+                      rawTxnRows,
+                      nextWh,
+                      warehouses,
+                      productsById,
+                      fromDate,
+                      toDate,
+                      showZeroRows
+                    );
+                  }}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-indigo-500 focus:bg-white cursor-pointer h-[46px]"
+                >
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      [{w.code}] {w.name}
+                    </option>
+                  ))}
+                  <option disabled>──────────</option>
+                  <option value="ALL_SUM">All Warehouses (Sum)</option>
+                  <option value="ALL_SEP">All Warehouses (Separate)</option>
+                </select>
+              </div>
 
-            <div className="md:col-span-3">
-              <button
-                type="button"
-                onClick={handleApplyFilters}
-                disabled={isLoading || !fromDate || !toDate || warehouses.length === 0}
-                className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black shadow-md transition text-xs sm:text-sm disabled:opacity-45 flex justify-center items-center gap-2 h-[46px] cursor-pointer"
-              >
-                {isLoading ? (
-                  <Loader2 size={16} className="animate-spin" />
-                ) : (
-                  <>
-                    <RefreshCw size={14} />
-                    <span>Load Stock Range</span>
-                  </>
-                )}
-              </button>
+              <div className="md:col-span-6 xl:col-span-3">
+                <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5 truncate">
+                  From Date (Opening = Prev)
+                </label>
+                <SportyDatePicker
+                  value={fromDate}
+                  onChange={(d) => {
+                    setFromDate(d);
+                    if (toDate && d > toDate) setToDate(d);
+                  }}
+                  compact
+                />
+              </div>
+
+              <div className="md:col-span-6 xl:col-span-3">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="text-[10.5px] font-black text-slate-600 uppercase tracking-wider truncate">
+                    To Date (Closing)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleSwitchToSingleMode}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-600 hover:text-white transition cursor-pointer shrink-0"
+                  >
+                    <span>← Single Day</span>
+                  </button>
+                </div>
+                <SportyDatePicker
+                  value={toDate}
+                  onChange={(d) => {
+                    setToDate(d);
+                    if (fromDate && d < fromDate) setFromDate(d);
+                  }}
+                  compact
+                  align="right"
+                />
+              </div>
+
+              <div className="md:col-span-12 xl:col-span-2">
+                <button
+                  type="button"
+                  onClick={handleApplyFilters}
+                  disabled={isLoading || !fromDate || !toDate || warehouses.length === 0}
+                  className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black shadow-md transition text-xs sm:text-sm disabled:opacity-45 flex justify-center items-center gap-1.5 h-[46px] cursor-pointer"
+                >
+                  {isLoading ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <>
+                      <RefreshCw size={14} />
+                      <span>Load</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* Row 2: Dedicated Spacious Row for SportyDatePickers (No truncation!) */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <SportyDatePicker
-              label="From Date (Opening = Previous Day Closing)"
-              value={fromDate}
-              onChange={setFromDate}
-              required
-            />
-            <SportyDatePicker
-              label="To Date (Closing Balance • GMT+6)"
-              value={toDate}
-              onChange={setToDate}
-              required
-            />
-          </div>
-
-          {/* Row 3: Quick Presets + Recent Transaction Dates + Zero Row Toggle */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+          {/* Quick Presets + Recent Transaction Dates + Mode Switcher + Zero Row Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-1.5">
+              {todayGmt6 && (
+                <button
+                  type="button"
+                  onClick={() => handleQuickSingleDayClick(todayGmt6)}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition cursor-pointer ${
+                    dateMode === 'single' && toDate === todayGmt6
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                      : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+                  }`}
+                >
+                  Today
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleThisMonthClick}
-                className="px-2.5 py-1 rounded-xl text-[11px] font-extrabold border bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 transition mr-1 cursor-pointer"
+                className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition mr-1 cursor-pointer ${
+                  dateMode === 'range' && fromDate === monthStartGmt6 && toDate === todayGmt6
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                    : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+                }`}
               >
                 This Month
               </button>
@@ -1076,7 +1218,7 @@ export default function OurWarehouseStockPage() {
                       type="button"
                       onClick={() => handleQuickSingleDayClick(d)}
                       className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition cursor-pointer ${
-                        fromDate === d && toDate === d
+                        isSingleDay && toDate === d
                           ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
                           : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200'
                       }`}
@@ -1088,15 +1230,42 @@ export default function OurWarehouseStockPage() {
               )}
             </div>
 
-            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={showZeroRows}
-                onChange={(e) => handleToggleZeroRows(e.target.checked)}
-                className="accent-indigo-600 rounded cursor-pointer"
-              />
-              Show 0-Balance Items
-            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200 text-[11px]">
+                <button
+                  type="button"
+                  onClick={handleSwitchToSingleMode}
+                  className={`px-2.5 py-1 rounded-lg font-extrabold transition cursor-pointer ${
+                    dateMode === 'single'
+                      ? 'bg-slate-900 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Single Day
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSwitchToRangeMode}
+                  className={`px-2.5 py-1 rounded-lg font-extrabold transition cursor-pointer ${
+                    dateMode === 'range'
+                      ? 'bg-indigo-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Date Range
+                </button>
+              </div>
+
+              <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showZeroRows}
+                  onChange={(e) => handleToggleZeroRows(e.target.checked)}
+                  className="accent-indigo-600 rounded cursor-pointer"
+                />
+                Show 0-Balance Items
+              </label>
+            </div>
           </div>
         </div>
 

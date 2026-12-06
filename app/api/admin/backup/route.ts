@@ -13,6 +13,32 @@ import {
 
 export const maxDuration = 60;
 
+function getNowDhakaHHMM(): string {
+  const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const hh = String(nowGmt6.getUTCHours()).padStart(2, '0');
+  const mi = String(nowGmt6.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mi}`;
+}
+
+function getNowDhakaHMS(): string {
+  const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const hh = String(nowGmt6.getUTCHours()).padStart(2, '0');
+  const mi = String(nowGmt6.getUTCMinutes()).padStart(2, '0');
+  const ss = String(nowGmt6.getUTCSeconds()).padStart(2, '0');
+  return `${hh}:${mi}:${ss}`;
+}
+
+function toDhakaDateKey(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return String(iso).split('T')[0] || '';
+  const shifted = new Date(dt.getTime() + 6 * 60 * 60 * 1000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+}
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await resolveWarehouseAuth(req);
@@ -127,39 +153,118 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // ৩. ব্যাকআপ সেন্টারের সব তথ্য লোড
-    const [{ data: backups, error: bErr }, { data: settingsRow }] = await Promise.all([
+    // ৩. ব্যাকআপ সেন্টার + লাইভ Cloud VM স্ট্যাটাস + লাইভ লগ + ইউনিফাইড অ্যালার্ট লোড
+    const todayGmt6 = getTodayGmt6();
+    const nowHHMM = getNowDhakaHHMM();
+
+    const [backupsRes, settingsRes, cloudRes, jobsRes, alertsRes] = await Promise.all([
       supabase
         .from('database_backups')
         .select('*')
         .order('created_at', { ascending: false })
         .limit(100),
       supabase.from('backup_settings').select('*').eq('id', 1).maybeSingle(),
+      supabase
+        .from('cuboid_server_status')
+        .select('*')
+        .eq('id', 'cloud-gcp-vm')
+        .maybeSingle(),
+      supabase
+        .from('backup_jobs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(15),
+      supabase
+        .from('system_alerts')
+        .select('*')
+        .eq('is_resolved', false)
+        .order('alert_date', { ascending: false })
+        .limit(20),
     ]);
 
-    if (bErr) throw bErr;
+    if (backupsRes.error) throw backupsRes.error;
 
-    const totalSizeBytes = (backups || []).reduce(
+    const backups = backupsRes.data || [];
+    const totalSizeBytes = backups.reduce(
       (sum: number, b: any) => sum + (Number(b.file_size_bytes) || 0),
       0
+    );
+
+    const settings = settingsRes.data || {
+      id: 1,
+      auto_backup_enabled: true,
+      backup_time_gmt6: '02:00',
+      retention_days: 14,
+      include_logs_tables: false,
+      github_repo: '',
+      last_auto_backup_date: null,
+      last_auto_backup_at: null,
+      instant_retry_count: 3,
+      max_hourly_retries: 3,
+      notify_on_success: false,
+      notify_on_error: true,
+      whatsapp_enabled: false,
+      telegram_enabled: false,
+      telegram_bot_token: '',
+      telegram_chat_id: '',
+    };
+
+    const cloudRow = cloudRes.data || null;
+    const lastHbMs = cloudRow?.last_heartbeat ? new Date(cloudRow.last_heartbeat).getTime() : 0;
+    const isVmOnline = Boolean(
+      cloudRow &&
+        cloudRow.status !== 'offline' &&
+        lastHbMs > 0 &&
+        Math.abs(Date.now() - lastHbMs) < 95000
+    );
+
+    const cloudVm = {
+      id: cloudRow?.id || 'cloud-gcp-vm',
+      runner_name: cloudRow?.runner_name || 'Google Cloud VM (Auto Server)',
+      hostname: cloudRow?.hostname || null,
+      status: !isVmOnline ? 'offline' : cloudRow?.status === 'busy' ? 'busy' : 'online',
+      is_online: isVmOnline,
+      last_heartbeat: cloudRow?.last_heartbeat || null,
+    };
+
+    const backupJobs = jobsRes.error ? [] : jobsRes.data || [];
+    const allActiveAlerts = alertsRes.error ? [] : alertsRes.data || [];
+    const backupAlerts = allActiveAlerts.filter((a: any) => a.module === 'BACKUP');
+    const cuboidAlertCount = allActiveAlerts.filter((a: any) => a.module === 'CUBOID').length;
+
+    // আজকের নির্ধারিত সময় পার হয়ে গেছে অথচ আজকের কোনো কমপ্লিটেড ব্যাকআপ নেই কি না যাচাই
+    const scheduledHHMM = String(settings.backup_time_gmt6 || '02:00')
+      .trim()
+      .substring(0, 5);
+    const hasCompletedBackupToday = backups.some(
+      (b: any) => b.status === 'completed' && toDhakaDateKey(b.created_at) === todayGmt6
+    );
+    const hasActiveJobToday = backupJobs.some(
+      (j: any) =>
+        String(j.target_date || '').split('T')[0] === todayGmt6 &&
+        (j.status === 'pending' || j.status === 'running')
+    );
+
+    const missingTodayBackup = Boolean(
+      settings.auto_backup_enabled &&
+        nowHHMM > scheduledHHMM &&
+        !hasCompletedBackupToday &&
+        !hasActiveJobToday
     );
 
     return NextResponse.json(
       {
         ok: true,
-        today_gmt6: getTodayGmt6(),
-        backups: backups || [],
+        today_gmt6: todayGmt6,
+        now_hhmm_gmt6: nowHHMM,
+        backups,
         total_size_bytes: totalSizeBytes,
-        settings: settingsRow || {
-          id: 1,
-          auto_backup_enabled: true,
-          backup_time_gmt6: '02:00',
-          retention_days: 14,
-          include_logs_tables: false,
-          github_repo: '',
-          last_auto_backup_date: null,
-          last_auto_backup_at: null,
-        },
+        settings,
+        cloud_vm: cloudVm,
+        backup_jobs: backupJobs,
+        backup_alerts: backupAlerts,
+        cuboid_alert_count: cuboidAlertCount,
+        missing_today_backup: missingTodayBackup,
         github_env_configured: {
           has_token: Boolean(process.env.GITHUB_BACKUP_TOKEN),
           env_repo: process.env.GITHUB_REPO || '',
@@ -189,7 +294,103 @@ export async function POST(req: NextRequest) {
     const { action, payload, masterPassword } = body || {};
     const supabase = getGdtAdminSupabase();
 
-    // ১. ম্যানুয়াল ব্যাকআপ তৈরি
+    // ১. Google Cloud VM-এ লাইভ ব্যাকআপ জব কিউ করা (রিয়েল-টাইম কনসোল লগসহ)
+    if (action === 'trigger_cloud_backup') {
+      const { data: settingsRow } = await supabase
+        .from('backup_settings')
+        .select('include_logs_tables')
+        .eq('id', 1)
+        .maybeSingle();
+
+      const includeLogs =
+        payload?.include_logs_tables !== undefined
+          ? Boolean(payload.include_logs_tables)
+          : Boolean(settingsRow?.include_logs_tables);
+
+      const todayGmt6 = getTodayGmt6();
+      const { data: createdJob, error } = await supabase
+        .from('backup_jobs')
+        .insert([
+          {
+            job_type: 'manual_cloud',
+            trigger_source: 'MANUAL_UI',
+            target_date: todayGmt6,
+            status: 'pending',
+            include_logs: includeLogs,
+            retry_round: 0,
+            created_by_name: auth.userName || 'Super Admin',
+            logs: [
+              {
+                time: getNowDhakaHMS(),
+                level: 'info',
+                message: `Backup job queued by ${auth.userName || 'Super Admin'}. Waiting for Google Cloud VM...`,
+              },
+            ],
+          },
+        ])
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      return NextResponse.json({
+        ok: true,
+        job: createdJob,
+        message: 'Live Cloud VM backup job queued! Streaming logs below...',
+      });
+    }
+
+    // ২. চলমান/পেন্ডিং Cloud VM ব্যাকআপ জব ক্যান্সেল করা
+    if (action === 'cancel_backup_job') {
+      const jobId = String(payload?.job_id || '').trim();
+      if (!jobId) {
+        return NextResponse.json({ error: 'Job ID is required.' }, { status: 400 });
+      }
+      await supabase
+        .from('backup_jobs')
+        .update({
+          status: 'cancelled',
+          error_message: 'Cancelled manually by user.',
+          next_retry_at: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', jobId)
+        .in('status', ['pending', 'running']);
+
+      return NextResponse.json({ ok: true, message: 'Stop signal sent to backup job.' });
+    }
+
+    // ৩. অ্যালার্ট একনলেজ করা
+    if (action === 'acknowledge_alert') {
+      const alertId = String(payload?.alert_id || '').trim();
+      const jobId = String(payload?.job_id || '').trim();
+      const nowIso = new Date().toISOString();
+
+      if (alertId) {
+        await supabase
+          .from('system_alerts')
+          .update({
+            is_acknowledged: true,
+            acknowledged_by: auth.userName || auth.userEmail || 'Super Admin',
+            acknowledged_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', alertId);
+      }
+      if (jobId) {
+        await supabase
+          .from('backup_jobs')
+          .update({
+            alert_acknowledged: true,
+            updated_at: nowIso,
+          })
+          .eq('id', jobId);
+      }
+
+      return NextResponse.json({ ok: true, message: 'Alert acknowledged.' });
+    }
+
+    // ৪. ইনস্ট্যান্ট ওয়েব-সার্ভার ম্যানুয়াল ব্যাকআপ (যদি Cloud VM অফলাইন থাকে)
     if (action === 'create_backup') {
       const { data: settingsRow } = await supabase
         .from('backup_settings')
@@ -211,6 +412,19 @@ export async function POST(req: NextRequest) {
         createdByEmail: auth.userEmail,
       });
 
+      const todayGmt6 = getTodayGmt6();
+      const nowIso = new Date().toISOString();
+      // আজকের কোনো ব্যাকআপ অ্যালার্ট থাকলে অটো-রিজলভ
+      await supabase
+        .from('system_alerts')
+        .update({
+          is_resolved: true,
+          resolved_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('alert_key', `BACKUP:${todayGmt6}`)
+        .eq('is_resolved', false);
+
       const pruned = await pruneExpiredBackups(Number(settingsRow?.retention_days) || 14);
 
       return NextResponse.json({
@@ -221,7 +435,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ২. ব্যাকআপ সেটিংস সেভ
+    // ৫. ব্যাকআপ, রিট্রাই ও নোটিফিকেশন সেটিংস সেভ
     if (action === 'save_settings') {
       const autoEnabled = Boolean(payload?.auto_backup_enabled);
       const backupTime = String(payload?.backup_time_gmt6 || '02:00').trim();
@@ -231,6 +445,14 @@ export async function POST(req: NextRequest) {
       );
       const includeLogs = Boolean(payload?.include_logs_tables);
       const githubRepo = String(payload?.github_repo || '').trim();
+      const instantRetryCount = Math.max(
+        1,
+        Math.min(5, parseInt(String(payload?.instant_retry_count ?? 3), 10) || 3)
+      );
+      const maxHourlyRetries = Math.max(
+        0,
+        Math.min(6, parseInt(String(payload?.max_hourly_retries ?? 3), 10) || 3)
+      );
 
       const { error } = await supabase.from('backup_settings').upsert(
         [
@@ -241,6 +463,15 @@ export async function POST(req: NextRequest) {
             retention_days: retentionDays,
             include_logs_tables: includeLogs,
             github_repo: githubRepo || null,
+            instant_retry_count: instantRetryCount,
+            max_hourly_retries: maxHourlyRetries,
+            notify_on_success: Boolean(payload?.notify_on_success),
+            notify_on_error:
+              payload?.notify_on_error !== undefined ? Boolean(payload.notify_on_error) : true,
+            whatsapp_enabled: Boolean(payload?.whatsapp_enabled),
+            telegram_enabled: Boolean(payload?.telegram_enabled),
+            telegram_bot_token: String(payload?.telegram_bot_token || '').trim() || null,
+            telegram_chat_id: String(payload?.telegram_chat_id || '').trim() || null,
             updated_by_name: auth.userName,
             updated_at: new Date().toISOString(),
           },
@@ -251,11 +482,11 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         ok: true,
-        message: 'Backup schedule & retention settings saved!',
+        message: 'Backup schedule, hourly retry & notification settings saved!',
       });
     }
 
-    // ৩. ১-ক্লিক রিস্টোর
+    // ৬. ১-ক্লিক রিস্টোর (Cloud Backup থেকে অথবা আপলোড করা ফাইল থেকে)
     if (action === 'restore_backup') {
       const validPwd = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!validPwd) {
@@ -324,7 +555,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৪. একটি ব্যাকআপ ডিলিট
+    // ৭. একটি ব্যাকআপ ডিলিট
     if (action === 'delete_backup') {
       const validPwd = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!validPwd) {
@@ -353,7 +584,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Backup deleted permanently.' });
     }
 
-    // ৫. সব ব্যাকআপ একসাথে ডিলিট
+    // ৮. সব ব্যাকআপ একসাথে ডিলিট
     if (action === 'delete_all_backups') {
       const validPwd = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!validPwd) {

@@ -1,13 +1,31 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Icons } from '../../components/Icons';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  Edit3,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldAlert,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
 
 const INCIDENT_TYPES = [
   'Damaged / Broken',
@@ -523,6 +541,11 @@ export default function GapDamagePage() {
     });
   }, [damageLogs, tableSearch, historyWhFilter, historyDateFilter]);
 
+  const filteredTotalLoss = useMemo(
+    () => filteredLogs.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0),
+    [filteredLogs]
+  );
+
   const totalPages = Math.ceil(filteredLogs.length / itemsPerPage);
   const currentChunkStartPage = pageChunk * 5 + 1;
   const currentChunkEndPage = Math.min(currentChunkStartPage + 4, totalPages);
@@ -705,10 +728,35 @@ export default function GapDamagePage() {
   const selectedWhObj = warehouses.find((w) => w.id === selectedWh);
 
   return (
-    <div className="flex flex-col h-full bg-slate-100/80 w-full animate-in fade-in duration-500 relative">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Floating Gradient Toast */}
+      {msg.text && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              msg.type === 'error'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {msg.type === 'error' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{msg.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMsg({ text: '', type: '' })}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Sporty Dark Gradient Header */}
-      <header className="bg-gradient-to-r from-slate-950 via-rose-950 to-red-950 text-white border-b border-rose-900/50 px-4 md:px-6 py-3.5 shrink-0 shadow-md z-10">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <header className="bg-gradient-to-r from-slate-950 via-rose-950 to-red-950 text-white border-b border-rose-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1620px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -716,21 +764,17 @@ export default function GapDamagePage() {
               className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
               title="Go Back"
             >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
-                />
-              </svg>
+              <ArrowLeft size={18} />
             </button>
+            <div className="w-9 h-9 rounded-xl bg-rose-500/25 border border-rose-400/50 flex items-center justify-center text-rose-300 shrink-0">
+              <ShieldAlert size={20} />
+            </div>
             <div className="min-w-0">
-              <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
+              <h1 className="text-base sm:text-xl font-black tracking-tight truncate">
                 Gap, Damage &amp; Loss
-              </h2>
+              </h1>
               <p className="text-[11px] text-rose-200/85 font-semibold hidden md:block truncate">
-                Log damaged, leaked, expired or missing inventory with atomic stock deduction
+                Log damaged, leaked, expired or missing inventory with atomic stock deduction (GMT+6)
               </p>
             </div>
           </div>
@@ -739,36 +783,15 @@ export default function GapDamagePage() {
             type="button"
             onClick={fetchGapDamageData}
             disabled={isLoading}
-            className="text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 transition disabled:opacity-50 shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 transition disabled:opacity-50 shrink-0 cursor-pointer"
           >
-            {isLoading ? 'Refreshing...' : '↻ Refresh'}
+            <RefreshCw size={13} className={isLoading ? 'animate-spin' : ''} />
+            <span>{isLoading ? 'Refreshing...' : 'Refresh'}</span>
           </button>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-6 space-y-6 custom-scrollbar">
-        {/* Toast Notification */}
-        {msg.text && (
-          <div
-            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
-              msg.type === 'error'
-                ? 'bg-rose-50 text-rose-800 border-rose-300'
-                : 'bg-emerald-50 text-emerald-800 border-emerald-300'
-            }`}
-          >
-            <span className="flex items-center">
-              <span className="mr-2 text-lg">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}
-            </span>
-            <button
-              type="button"
-              onClick={() => setMsg({ text: '', type: '' })}
-              className="p-1 rounded-md hover:bg-black/5 cursor-pointer"
-            >
-              <Icons.Close />
-            </button>
-          </div>
-        )}
-
+      <div className="max-w-[1620px] mx-auto p-3.5 sm:p-5 space-y-5">
         {!isLoading && noWhAssigned ? (
           <div className="bg-white border-2 border-dashed border-rose-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
             <p className="text-3xl">🔒</p>
@@ -782,30 +805,18 @@ export default function GapDamagePage() {
           </div>
         ) : (
           <>
-            {/* Top Settings Card */}
-            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
-                    Incident Date (GMT+6)
-                  </label>
-                  <input
-                    type="date"
-                    value={entryDate}
-                    onChange={(e) => setEntryDate(e.target.value)}
-                    required
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-rose-500 focus:bg-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-extrabold text-rose-600 uppercase tracking-wide mb-1.5">
+            {/* Spacious 2-Row Settings Card (Zero Date Picker Congestion) */}
+            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+              {/* Row 1: Affected Warehouse + Spacious SportyDatePicker */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+                <div className="lg:col-span-7">
+                  <label className="block text-[10.5px] font-black text-rose-700 uppercase tracking-wider mb-1.5">
                     Affected Warehouse *
                   </label>
                   <select
                     value={selectedWh}
                     onChange={(e) => handleSelectWarehouse(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-rose-50/40 border-2 border-rose-300 rounded-xl text-sm text-slate-900 font-extrabold outline-none focus:border-rose-600"
+                    className="w-full px-3.5 py-2.5 bg-rose-50/40 border-2 border-rose-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-rose-600 focus:bg-white cursor-pointer h-[48px]"
                   >
                     {warehouses.length > 1 && (
                       <option value="">-- Choose Affected Warehouse --</option>
@@ -819,14 +830,27 @@ export default function GapDamagePage() {
                   </select>
                 </div>
 
+                <div className="lg:col-span-5">
+                  <SportyDatePicker
+                    label="Incident Date (GMT+6)"
+                    value={entryDate}
+                    onChange={setEntryDate}
+                    align="right"
+                    required
+                  />
+                </div>
+              </div>
+
+              {/* Row 2: Incident Type + Live Warehouse Context */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100 items-end">
                 <div>
-                  <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
+                  <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
                     Incident / Loss Type
                   </label>
                   <select
                     value={incidentType}
                     onChange={(e) => setIncidentType(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-rose-500 focus:bg-white"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-rose-500 focus:bg-white cursor-pointer"
                   >
                     {INCIDENT_TYPES.map((type) => (
                       <option key={type} value={type}>
@@ -834,6 +858,20 @@ export default function GapDamagePage() {
                       </option>
                     ))}
                   </select>
+                </div>
+
+                <div className="px-3.5 py-2.5 rounded-2xl bg-rose-50/60 border border-rose-200/80 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-rose-900 flex items-center gap-1.5">
+                    <AlertTriangle size={14} className="text-rose-600 shrink-0" />
+                    <span>
+                      {selectedWhObj
+                        ? `${availableStock.length} active product(s) available in ${selectedWhObj.name}`
+                        : 'Select an affected warehouse to view available stock'}
+                    </span>
+                  </span>
+                  <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-white text-rose-700 border border-rose-200 shrink-0">
+                    Atomic Out
+                  </span>
                 </div>
               </div>
             </div>
@@ -853,23 +891,40 @@ export default function GapDamagePage() {
                       </span>
                     )}
                   </div>
-                  <input
-                    type="text"
-                    placeholder="Search available items by name or code..."
-                    value={stockSearch}
-                    onChange={(e) => setStockSearch(e.target.value)}
-                    disabled={!selectedWh}
-                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500 focus:bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
-                  />
+                  <div className="relative">
+                    <Search
+                      size={14}
+                      className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Search available items by name or code..."
+                      value={stockSearch}
+                      onChange={(e) => setStockSearch(e.target.value)}
+                      disabled={!selectedWh}
+                      className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500 focus:bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                    />
+                    {stockSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setStockSearch('')}
+                        className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                        title="Clear search"
+                      >
+                        <X size={14} />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[500px] custom-scrollbar">
                   {isLoading ? (
-                    <div className="p-8 text-center">
-                      <Icons.Spinner />
+                    <div className="p-10 flex flex-col items-center justify-center gap-2 text-slate-400">
+                      <Loader2 size={24} className="animate-spin text-rose-600" />
+                      <span className="text-xs font-bold">Loading warehouse stock...</span>
                     </div>
                   ) : !selectedWh ? (
-                    <div className="text-center p-8 text-slate-400 text-sm font-semibold border-2 border-dashed border-slate-200 rounded-xl m-2">
+                    <div className="text-center p-8 text-slate-400 text-xs font-bold border-2 border-dashed border-slate-200 rounded-xl m-2">
                       Select an affected warehouse above to view available stock.
                     </div>
                   ) : filteredStock.length === 0 ? (
@@ -928,7 +983,7 @@ export default function GapDamagePage() {
                             {alreadyAdded ? (
                               <span className="text-xs font-black">✓</span>
                             ) : (
-                              <Icons.Plus />
+                              <Plus size={15} />
                             )}
                           </button>
                         </div>
@@ -940,13 +995,14 @@ export default function GapDamagePage() {
 
               {/* Right Column: Deduction Bag & Bottom Fields */}
               <div className="w-full md:w-1/2 flex flex-col bg-white min-h-[420px]">
-                <div className="p-4 border-b border-rose-200 bg-rose-50 shrink-0 flex justify-between items-center">
-                  <h4 className="font-black text-rose-950 text-xs uppercase tracking-wide flex items-center">
-                    <span className="mr-2 text-base">⚠️</span> Loss / Damage Deduction Bag
+                <div className="p-4 border-b border-rose-200 bg-gradient-to-r from-rose-50 to-orange-50 shrink-0 flex justify-between items-center">
+                  <h4 className="font-black text-rose-950 text-xs uppercase tracking-wide flex items-center gap-2">
+                    <AlertTriangle size={15} className="text-rose-600" />
+                    <span>Loss / Damage Deduction Bag</span>
                   </h4>
                   <div className="flex items-center gap-2">
                     {bagTotalLoss > 0 && (
-                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-white text-rose-800 border border-rose-200">
+                      <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-white text-rose-800 border border-rose-200 tabular-nums">
                         Total: -{bagTotalLoss.toLocaleString()}
                       </span>
                     )}
@@ -988,7 +1044,7 @@ export default function GapDamagePage() {
                             className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5 cursor-pointer"
                             title="Remove"
                           >
-                            <Icons.Trash />
+                            <Trash2 size={14} />
                           </button>
                         </div>
                         <div className="flex items-center justify-between mt-2">
@@ -1070,7 +1126,7 @@ export default function GapDamagePage() {
                   <button
                     type="submit"
                     disabled={isSubmitting || bagItems.length === 0 || !selectedWh}
-                    className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
+                    className="w-full bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-700 hover:to-red-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
                   >
                     Review &amp; Deduct Damaged Stock ({bagItems.length} Item
                     {bagItems.length === 1 ? '' : 's'})
@@ -1079,51 +1135,20 @@ export default function GapDamagePage() {
               </div>
             </div>
 
-            {/* Bottom List: Historical Gap & Damage Logs with Filters & Pagination */}
+            {/* Bottom List: Historical Gap & Damage Logs with Spacious SportyDatePicker */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-              <div className="p-4 border-b border-slate-200 bg-slate-50/70 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3">
-                <div>
-                  <h3 className="font-black text-slate-900 text-sm uppercase tracking-wide">
-                    Recorded Gap &amp; Damage History ({filteredLogs.length})
-                  </h3>
-                  <p className="text-[11px] text-slate-500 font-semibold">
-                    Editing or deleting restores/adjusts warehouse stock atomically
-                  </p>
-                </div>
-
-                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
-                  <input
-                    type="date"
-                    value={historyDateFilter}
-                    onChange={(e) => setHistoryDateFilter(e.target.value)}
-                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500"
-                    title="Filter by GMT+6 Incident Date"
-                  />
-
-                  <select
-                    value={historyWhFilter}
-                    onChange={(e) => setHistoryWhFilter(e.target.value)}
-                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500"
-                  >
-                    <option value="ALL">All Assigned Warehouses</option>
-                    {warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="relative sm:w-56">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <Icons.Search />
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Search TXN, Product, Cause..."
-                      value={tableSearch}
-                      onChange={(e) => setTableSearch(e.target.value)}
-                      className="w-full pl-10 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500"
-                    />
+              <div className="p-4 border-b border-slate-200 bg-slate-50/80 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-black text-slate-900 text-sm uppercase tracking-wide flex items-center gap-2">
+                      <span>📉</span> Recorded Gap &amp; Damage History ({filteredLogs.length})
+                      <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 tabular-nums">
+                        -{filteredTotalLoss.toLocaleString()} Units
+                      </span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 font-semibold mt-0.5">
+                      Editing or deleting restores/adjusts warehouse stock atomically
+                    </p>
                   </div>
 
                   <div className="flex gap-2 shrink-0">
@@ -1131,25 +1156,68 @@ export default function GapDamagePage() {
                       type="button"
                       onClick={handleExportExcel}
                       disabled={filteredLogs.length === 0 || exportingExcel}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
-                      <Icons.Download />{' '}
-                      <span className="ml-1">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
+                      <FileSpreadsheet size={14} />
+                      <span>{exportingExcel ? 'Exporting...' : 'Excel'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleExportPDF}
                       disabled={filteredLogs.length === 0}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
-                      <Icons.Download /> <span className="ml-1">PDF</span>
+                      <FileText size={14} />
+                      <span>PDF</span>
                     </button>
+                  </div>
+                </div>
+
+                {/* Dedicated Spacious Filter Row (No Congested Date Picker) */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                  <div className="md:col-span-4">
+                    <SportyDatePicker
+                      value={historyDateFilter}
+                      onChange={setHistoryDateFilter}
+                      placeholder="Filter by Incident Date"
+                      allowClear
+                      compact
+                    />
+                  </div>
+
+                  <div className="md:col-span-4">
+                    <select
+                      value={historyWhFilter}
+                      onChange={(e) => setHistoryWhFilter(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500 cursor-pointer"
+                    >
+                      <option value="ALL">All Assigned Warehouses</option>
+                      {warehouses.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-4 relative">
+                    <Search
+                      size={14}
+                      className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Search TXN, Product, Cause..."
+                      value={tableSearch}
+                      onChange={(e) => setTableSearch(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500"
+                    />
                   </div>
                 </div>
               </div>
 
               <div className="overflow-x-auto w-full custom-scrollbar">
-                <table className="w-full text-left border-collapse table-auto min-w-[920px]">
+                <table className="w-full text-left border-collapse table-auto min-w-[840px]">
                   <thead className="bg-slate-100 border-b border-slate-200">
                     <tr>
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase w-36">
@@ -1176,7 +1244,7 @@ export default function GapDamagePage() {
                     {isLoading ? (
                       <tr>
                         <td colSpan={6} className="p-10 text-center">
-                          <Icons.Spinner />
+                          <Loader2 size={24} className="animate-spin text-rose-600 mx-auto" />
                         </td>
                       </tr>
                     ) : paginatedLogs.length === 0 ? (
@@ -1267,9 +1335,10 @@ export default function GapDamagePage() {
                                     setSelectedTxnDetails(txn);
                                     setDetailsModalOpen(true);
                                   }}
-                                  className="px-2.5 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-extrabold border border-indigo-200 transition-colors cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-extrabold border border-indigo-200 transition-colors cursor-pointer"
                                 >
-                                  Details
+                                  <Eye size={12} />
+                                  <span>Details</span>
                                 </button>
                                 <button
                                   type="button"
@@ -1277,7 +1346,7 @@ export default function GapDamagePage() {
                                   className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
                                   title="Edit Quantity & Remarks"
                                 >
-                                  <Icons.Edit />
+                                  <Edit3 size={15} />
                                 </button>
                                 <button
                                   type="button"
@@ -1288,7 +1357,7 @@ export default function GapDamagePage() {
                                   className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                                   title="Delete & Restore Stock"
                                 >
-                                  <Icons.Trash />
+                                  <Trash2 size={15} />
                                 </button>
                               </div>
                             </td>
@@ -1390,7 +1459,7 @@ export default function GapDamagePage() {
                 onClick={() => setConfirmSaveOpen(false)}
                 className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-700 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 
@@ -1443,11 +1512,12 @@ export default function GapDamagePage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={handleConfirmLossDeduction}
-                className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50 cursor-pointer"
+                className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-sm shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? (
                   <>
-                    <Icons.Spinner /> <span className="ml-2">Deducting Atomically...</span>
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>Deducting Atomically...</span>
                   </>
                 ) : (
                   '✓ Yes, Confirm & Deduct Stock'
@@ -1527,7 +1597,7 @@ export default function GapDamagePage() {
                 onClick={() => setDetailsModalOpen(false)}
                 className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
             <div className="p-5 space-y-4">
@@ -1616,7 +1686,7 @@ export default function GapDamagePage() {
                 onClick={() => setEditModalOpen(false)}
                 className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
             <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
@@ -1714,12 +1784,12 @@ export default function GapDamagePage() {
                 onClick={() => setRevertModalOpen(false)}
                 className="text-rose-500 hover:text-rose-700 bg-white p-1.5 rounded-lg border border-rose-200 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
             <div className="p-6 text-center">
-              <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">
-                🔄
+              <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4">
+                <RotateCcw size={28} />
               </div>
               <h4 className="text-lg font-black text-slate-900 mb-2">Restore Damaged Stock?</h4>
               <p className="text-xs text-slate-600 mb-6 leading-relaxed">

@@ -1,14 +1,31 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Icons } from '../../components/Icons';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Download,
+  Edit3,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  PackagePlus,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  Upload,
+  X,
+  XCircle,
+} from 'lucide-react';
 
 interface WarehouseLite {
   id: string;
@@ -723,7 +740,9 @@ export default function BulkEntryPage() {
     ]);
 
     autoTable(doc, {
-      head: [['SL', 'Date & TXN', 'Warehouse', 'Product', 'Qty (IN)', 'Source / Remarks', 'Logged By']],
+      head: [
+        ['SL', 'Date & TXN', 'Warehouse', 'Product', 'Qty (IN)', 'Source / Remarks', 'Logged By'],
+      ],
       body: tableRows,
       startY: 26,
       theme: 'grid',
@@ -742,14 +761,44 @@ export default function BulkEntryPage() {
     [bagItems]
   );
 
+  const filteredTotalQty = useMemo(
+    () => filteredTransactions.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0),
+    [filteredTransactions]
+  );
+
   const selectedWhObj = warehouses.find((w) => w.id === bulkWarehouseId);
   const selectedPartnerObj = partners.find((p) => p.id === bulkPartnerId);
 
   return (
-    <div className="flex flex-col h-full bg-slate-100/80 w-full animate-in fade-in duration-500 relative">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Floating Gradient Toast */}
+      {msg.text && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              msg.type === 'error'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {msg.type === 'error' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{msg.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMsg({ text: '', type: '' })}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Sporty Dark Gradient Header */}
-      <header className="bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950 text-white border-b border-emerald-900/50 px-4 md:px-6 py-3.5 shrink-0 shadow-md z-10">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <header className="bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950 text-white border-b border-emerald-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1620px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -757,21 +806,17 @@ export default function BulkEntryPage() {
               className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
               title="Go Back"
             >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
-                />
-              </svg>
+              <ArrowLeft size={18} />
             </button>
+            <div className="w-9 h-9 rounded-xl bg-emerald-500/25 border border-emerald-400/50 flex items-center justify-center text-emerald-300 shrink-0">
+              <PackagePlus size={20} />
+            </div>
             <div className="min-w-0">
-              <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
+              <h1 className="text-base sm:text-xl font-black tracking-tight truncate">
                 Direct Stock Entry (Bulk)
-              </h2>
+              </h1>
               <p className="text-[11px] text-emerald-200/85 font-semibold hidden md:block truncate">
-                Atomic inbound stock receipts from Donor, Partner or Contingency
+                Atomic inbound stock receipts from Donor, Partner or Contingency (GMT+6)
               </p>
             </div>
           </div>
@@ -779,18 +824,30 @@ export default function BulkEntryPage() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={downloadDemoExcel}
-              className="hidden sm:flex bg-white/10 border border-white/15 text-white hover:bg-white/20 font-extrabold py-2 px-3 rounded-xl text-xs items-center transition-colors cursor-pointer"
+              onClick={fetchEntryData}
+              disabled={isLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-extrabold transition disabled:opacity-50 cursor-pointer"
+              title="Refresh Data"
             >
-              <Icons.Download /> <span className="ml-1">Demo Format</span>
+              <RefreshCw size={13} className={isLoading ? 'animate-spin' : ''} />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+            <button
+              type="button"
+              onClick={downloadDemoExcel}
+              className="hidden sm:inline-flex items-center gap-1.5 bg-white/10 border border-white/15 text-white hover:bg-white/20 font-extrabold py-2 px-3 rounded-xl text-xs transition-colors cursor-pointer"
+            >
+              <Download size={13} />
+              <span>Demo Format</span>
             </button>
             <button
               type="button"
               disabled={noWhAssigned}
               onClick={() => fileInputRef.current?.click()}
-              className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black py-2 px-3.5 rounded-xl text-xs shadow-sm flex items-center transition-colors disabled:opacity-40 cursor-pointer"
+              className="inline-flex items-center gap-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black py-2 px-3.5 rounded-xl text-xs shadow-sm transition-colors disabled:opacity-40 cursor-pointer"
             >
-              <span className="mr-1.5 text-sm">📊</span> Excel Upload
+              <Upload size={14} />
+              <span>Excel Upload</span>
             </button>
             <input
               type="file"
@@ -803,28 +860,7 @@ export default function BulkEntryPage() {
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-6 space-y-6 custom-scrollbar">
-        {msg.text && (
-          <div
-            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
-              msg.type === 'error'
-                ? 'bg-rose-50 text-rose-800 border-rose-300'
-                : 'bg-emerald-50 text-emerald-800 border-emerald-300'
-            }`}
-          >
-            <span className="flex items-center">
-              <span className="mr-2 text-lg">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}
-            </span>
-            <button
-              type="button"
-              onClick={() => setMsg({ text: '', type: '' })}
-              className="p-1 rounded-md hover:bg-black/5 cursor-pointer"
-            >
-              <Icons.Close />
-            </button>
-          </div>
-        )}
-
+      <div className="max-w-[1620px] mx-auto p-3.5 sm:p-5 space-y-5">
         {!isLoading && noWhAssigned ? (
           <div className="bg-white border-2 border-dashed border-rose-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
             <p className="text-3xl">🔒</p>
@@ -838,72 +874,18 @@ export default function BulkEntryPage() {
           </div>
         ) : (
           <>
-            {/* Compact Settings Card */}
-            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div>
-                  <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
-                    Entry Date (GMT+6)
-                  </label>
-                  <input
-                    type="date"
-                    value={entryDate}
-                    onChange={(e) => setEntryDate(e.target.value)}
-                    required
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
-                    Source Type
-                  </label>
-                  <select
-                    value={receiveSourceType}
-                    onChange={(e) => {
-                      setReceiveSourceType(e.target.value);
-                      setBulkPartnerId('');
-                    }}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white"
-                  >
-                    <option value="DONOR_PARTNER">Donor / Partner</option>
-                    <option value="CONTINGENCY">Contingency Stock</option>
-                    <option value="BULK_ENTRY">Initial Bulk Entry</option>
-                  </select>
-                </div>
-
-                {receiveSourceType === 'DONOR_PARTNER' && (
-                  <div className="animate-in fade-in">
-                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase tracking-wide mb-1.5">
-                      Select Partner
-                    </label>
-                    <select
-                      value={bulkPartnerId}
-                      onChange={(e) => setBulkPartnerId(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white"
-                    >
-                      <option value="">-- Internal / Direct --</option>
-                      {partners.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div
-                  className={
-                    receiveSourceType === 'DONOR_PARTNER' ? '' : 'sm:col-span-2 lg:col-span-2'
-                  }
-                >
-                  <label className="block text-[11px] font-extrabold text-emerald-700 uppercase tracking-wide mb-1.5">
+            {/* Spacious 2-Row Settings Card (Zero Date Picker Congestion) */}
+            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+              {/* Row 1: Receiving Warehouse + Spacious SportyDatePicker */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+                <div className="lg:col-span-7">
+                  <label className="block text-[10.5px] font-black text-emerald-700 uppercase tracking-wider mb-1.5">
                     Receiving Warehouse *
                   </label>
                   <select
                     value={bulkWarehouseId}
                     onChange={(e) => setBulkWarehouseId(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-emerald-50/40 border-2 border-emerald-300 rounded-xl text-sm text-slate-900 font-extrabold outline-none focus:border-emerald-600"
+                    className="w-full px-3.5 py-2.5 bg-emerald-50/40 border-2 border-emerald-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-emerald-600 focus:bg-white cursor-pointer h-[48px]"
                   >
                     {warehouses.length > 1 && <option value="">-- Select Destination --</option>}
                     {warehouses.map((w) => (
@@ -914,6 +896,65 @@ export default function BulkEntryPage() {
                     ))}
                   </select>
                 </div>
+
+                <div className="lg:col-span-5">
+                  <SportyDatePicker
+                    label="Entry Date (GMT+6)"
+                    value={entryDate}
+                    onChange={setEntryDate}
+                    align="right"
+                    required
+                  />
+                </div>
+              </div>
+
+              {/* Row 2: Source Type + Partner */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+                <div>
+                  <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
+                    Source Type
+                  </label>
+                  <select
+                    value={receiveSourceType}
+                    onChange={(e) => {
+                      setReceiveSourceType(e.target.value);
+                      setBulkPartnerId('');
+                    }}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white cursor-pointer"
+                  >
+                    <option value="DONOR_PARTNER">Donor / Partner</option>
+                    <option value="CONTINGENCY">Contingency Stock</option>
+                    <option value="BULK_ENTRY">Initial Bulk Entry</option>
+                  </select>
+                </div>
+
+                {receiveSourceType === 'DONOR_PARTNER' ? (
+                  <div className="animate-in fade-in">
+                    <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
+                      Select Partner
+                    </label>
+                    <select
+                      value={bulkPartnerId}
+                      onChange={(e) => setBulkPartnerId(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white cursor-pointer"
+                    >
+                      <option value="">-- Internal / Direct --</option>
+                      {partners.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="flex items-end">
+                    <div className="w-full px-3.5 py-2.5 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-xs font-bold text-slate-500">
+                      {receiveSourceType === 'CONTINGENCY'
+                        ? 'Recording direct receipt from Contingency Stock reserve.'
+                        : 'Recording initial / opening bulk warehouse stock balance.'}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -930,18 +971,25 @@ export default function BulkEntryPage() {
                       Drag or click + to add
                     </span>
                   </div>
-                  <input
-                    type="text"
-                    placeholder="Search by name, code or type..."
-                    value={productSearch}
-                    onChange={(e) => setProductSearch(e.target.value)}
-                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-                  />
+                  <div className="relative">
+                    <Search
+                      size={14}
+                      className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Search by name, code or type..."
+                      value={productSearch}
+                      onChange={(e) => setProductSearch(e.target.value)}
+                      className="w-full pl-9 pr-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                    />
+                  </div>
                 </div>
                 <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[480px] custom-scrollbar">
                   {isLoading ? (
-                    <div className="p-8 text-center">
-                      <Icons.Spinner />
+                    <div className="p-10 flex flex-col items-center justify-center gap-2 text-slate-400">
+                      <Loader2 size={24} className="animate-spin text-emerald-600" />
+                      <span className="text-xs font-bold">Loading catalog...</span>
                     </div>
                   ) : filteredProducts.length === 0 ? (
                     <div className="p-8 text-center text-xs font-bold text-slate-400">
@@ -997,7 +1045,7 @@ export default function BulkEntryPage() {
                             {alreadyInBag ? (
                               <span className="text-xs font-black">✓</span>
                             ) : (
-                              <Icons.Plus />
+                              <Plus size={15} />
                             )}
                           </button>
                         </div>
@@ -1013,13 +1061,13 @@ export default function BulkEntryPage() {
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={handleDrop}
               >
-                <div className="p-4 border-b border-emerald-200 bg-emerald-50 shrink-0 flex justify-between items-center">
+                <div className="p-4 border-b border-emerald-200 bg-gradient-to-r from-emerald-50 to-teal-50 shrink-0 flex justify-between items-center">
                   <h4 className="font-black text-emerald-950 text-xs uppercase tracking-wide flex items-center">
                     <span className="mr-2 text-base">📥</span> Entry Bag
                   </h4>
                   <div className="flex items-center gap-2">
                     {bagTotalQty > 0 && (
-                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200">
+                      <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200 tabular-nums">
                         Total: +{bagTotalQty.toLocaleString()}
                       </span>
                     )}
@@ -1059,7 +1107,7 @@ export default function BulkEntryPage() {
                             className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5 cursor-pointer"
                             title="Remove"
                           >
-                            <Icons.Trash />
+                            <Trash2 size={14} />
                           </button>
                         </div>
                         <div className="flex items-center justify-between mt-2">
@@ -1122,7 +1170,7 @@ export default function BulkEntryPage() {
                   <button
                     type="submit"
                     disabled={isSubmitting || bagItems.length === 0 || !bulkWarehouseId}
-                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
+                    className="w-full bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
                   >
                     Review &amp; Save Stock ({bagItems.length} Item{bagItems.length === 1 ? '' : 's'})
                   </button>
@@ -1132,49 +1180,18 @@ export default function BulkEntryPage() {
 
             {/* --- BOTTOM SECTION: Recent Bulk Entries History --- */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col shrink-0">
-              <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row justify-between items-start lg:items-center bg-slate-50/70 gap-3">
-                <div>
-                  <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide">
-                    Recent Bulk Entries ({filteredTransactions.length})
-                  </h3>
-                  <p className="text-[11px] text-slate-500 font-semibold">
-                    Edits and reverts update warehouse inventory atomically with stock protection
-                  </p>
-                </div>
-
-                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
-                  <input
-                    type="date"
-                    value={historyDateFilter}
-                    onChange={(e) => setHistoryDateFilter(e.target.value)}
-                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
-                    title="Filter by GMT+6 Entry Date"
-                  />
-
-                  <select
-                    value={historyWhFilter}
-                    onChange={(e) => setHistoryWhFilter(e.target.value)}
-                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
-                  >
-                    <option value="ALL">All Assigned Warehouses</option>
-                    {warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="relative sm:w-56">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <Icons.Search />
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Search TXN, Product, Code..."
-                      value={searchTable}
-                      onChange={(e) => setSearchTable(e.target.value)}
-                      className="w-full pl-10 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
-                    />
+              <div className="p-4 border-b border-slate-200 bg-slate-50/80 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide flex items-center gap-2">
+                      <span>📋</span> Recent Bulk Entries ({filteredTransactions.length})
+                      <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 tabular-nums">
+                        +{filteredTotalQty.toLocaleString()} Units
+                      </span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 font-semibold mt-0.5">
+                      Edits and reverts update warehouse inventory atomically with stock protection
+                    </p>
                   </div>
 
                   <div className="flex gap-2 shrink-0">
@@ -1182,25 +1199,68 @@ export default function BulkEntryPage() {
                       type="button"
                       onClick={handleExportExcel}
                       disabled={filteredTransactions.length === 0 || exportingExcel}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
-                      <Icons.Download />{' '}
-                      <span className="ml-1">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
+                      <FileSpreadsheet size={14} />
+                      <span>{exportingExcel ? 'Exporting...' : 'Excel'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleExportPDF}
                       disabled={filteredTransactions.length === 0}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
-                      <Icons.Download /> <span className="ml-1">PDF</span>
+                      <FileText size={14} />
+                      <span>PDF</span>
                     </button>
+                  </div>
+                </div>
+
+                {/* Dedicated Spacious Filter Row (No Congested Date Picker) */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                  <div className="md:col-span-4">
+                    <SportyDatePicker
+                      value={historyDateFilter}
+                      onChange={setHistoryDateFilter}
+                      placeholder="Filter by Entry Date"
+                      allowClear
+                      compact
+                    />
+                  </div>
+
+                  <div className="md:col-span-4">
+                    <select
+                      value={historyWhFilter}
+                      onChange={(e) => setHistoryWhFilter(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      <option value="ALL">All Assigned Warehouses</option>
+                      {warehouses.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-4 relative">
+                    <Search
+                      size={14}
+                      className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Search TXN, Product, Code..."
+                      value={searchTable}
+                      onChange={(e) => setSearchTable(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                    />
                   </div>
                 </div>
               </div>
 
               <div className="overflow-x-auto w-full custom-scrollbar">
-                <table className="w-full text-left border-collapse table-auto min-w-[900px]">
+                <table className="w-full text-left border-collapse table-auto min-w-[820px]">
                   <thead className="bg-slate-100 border-b border-slate-200">
                     <tr>
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase w-36">
@@ -1227,7 +1287,7 @@ export default function BulkEntryPage() {
                     {isLoading ? (
                       <tr>
                         <td colSpan={6} className="p-10 text-center">
-                          <Icons.Spinner />
+                          <Loader2 size={24} className="animate-spin text-emerald-600 mx-auto" />
                         </td>
                       </tr>
                     ) : paginatedTransactions.length === 0 ? (
@@ -1332,7 +1392,7 @@ export default function BulkEntryPage() {
                                   className="p-1.5 rounded-lg transition-colors border text-emerald-600 hover:bg-emerald-50 border-transparent hover:border-emerald-200 cursor-pointer"
                                   title="Edit Entry"
                                 >
-                                  <Icons.Edit />
+                                  <Edit3 size={15} />
                                 </button>
                                 <button
                                   type="button"
@@ -1343,7 +1403,7 @@ export default function BulkEntryPage() {
                                   className="p-1.5 rounded-lg transition-colors border text-rose-500 hover:bg-rose-50 border-transparent hover:border-rose-200 cursor-pointer"
                                   title="Delete & Revert Stock"
                                 >
-                                  <Icons.Trash />
+                                  <Trash2 size={15} />
                                 </button>
                               </div>
                             </td>
@@ -1443,14 +1503,16 @@ export default function BulkEntryPage() {
                 onClick={() => setConfirmSaveOpen(false)}
                 className="p-1.5 bg-white border border-emerald-200 rounded-lg text-emerald-700 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 
             <div className="p-5 overflow-y-auto space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
                 <div>
-                  <span className="text-[10px] font-bold text-slate-500 uppercase block">Source</span>
+                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
+                    Source
+                  </span>
                   <span className="font-extrabold text-slate-900">
                     {receiveSourceType === 'DONOR_PARTNER'
                       ? selectedPartnerObj?.name || 'Donor / Partner'
@@ -1496,11 +1558,12 @@ export default function BulkEntryPage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={handleConfirmStockEntry}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50 cursor-pointer"
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? (
                   <>
-                    <Icons.Spinner /> <span className="ml-2">Saving Atomically...</span>
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>Saving Atomically...</span>
                   </>
                 ) : (
                   '✓ Yes, Confirm & Add to Stock'
@@ -1573,7 +1636,7 @@ export default function BulkEntryPage() {
                 onClick={() => setIsExcelPreviewOpen(false)}
                 className="text-slate-500 hover:text-slate-800 bg-white p-2 rounded-lg border border-slate-200 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 
@@ -1672,7 +1735,7 @@ export default function BulkEntryPage() {
                 onClick={() => setIsEditModalOpen(false)}
                 className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-slate-700 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 
@@ -1769,7 +1832,7 @@ export default function BulkEntryPage() {
                 onClick={() => setRevertModalOpen(false)}
                 className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-500 hover:text-rose-700 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 

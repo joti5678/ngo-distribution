@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import InteractiveDateCalendar, { getTodayGmt6 } from '../components/InteractiveDateCalendar';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import DistributionHistorySection, {
   HistoryDistributionRecord,
   formatDisplayDate,
@@ -15,6 +15,18 @@ import ReportSubmitModals, {
   PendingSaveGroup,
   StockShortageItem,
 } from '../../automation/dp-daily-report/components/ReportSubmitModals';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  ClipboardCheck,
+  ClipboardList,
+  Copy,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Send,
+  XCircle,
+} from 'lucide-react';
 
 interface PortalItem {
   id: string;
@@ -137,6 +149,14 @@ const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.preventDefault();
   }
 };
+
+function getTodayGmt6(): string {
+  const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const yyyy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
 
 function generateClientRequestId(prefix = 'dist'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -372,7 +392,7 @@ export default function UserDailyDistributionReportPage() {
     setTimeout(() => setNotice(null), 6000);
   };
 
-  // GMT+6 আজকের তারিখ সেট
+  // GMT+6 আজকের তারিখ সেট (useEffect — Next.js 16 প্রি-রেন্ডার-সেফ)
   useEffect(() => {
     setReportDate((prev) => prev || getTodayGmt6());
   }, []);
@@ -1381,7 +1401,7 @@ export default function UserDailyDistributionReportPage() {
   const nfiInDraftCount = draftBlocks.filter((b) => b.stream_type === 'NFI').length;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-12">
       <style
         dangerouslySetInnerHTML={{
           __html: `
@@ -1407,81 +1427,86 @@ export default function UserDailyDistributionReportPage() {
         }}
       />
 
-      {/* Clean Header Bar */}
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-xs">
+      {/* Floating Gradient Toast */}
+      {notice && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              notice.type === 'err'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {notice.type === 'err' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{notice.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sporty Dark Gradient Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
         <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => window.history.back()}
-              className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors shrink-0"
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
               title="Go Back"
             >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
-                />
-              </svg>
+              <ArrowLeft size={18} />
             </button>
+            <div className="w-9 h-9 rounded-xl bg-emerald-500/25 border border-emerald-400/50 flex items-center justify-center text-emerald-300 shrink-0">
+              <ClipboardCheck size={20} />
+            </div>
             <div className="min-w-0">
-              <h1 className="text-lg md:text-xl font-black text-slate-900 leading-tight truncate">
+              <h1 className="text-base md:text-xl font-black tracking-tight truncate">
                 Daily Distribution Report
               </h1>
-              <p className="text-[11px] text-slate-500 font-semibold truncate">
+              <p className="text-[11px] text-indigo-200/85 font-semibold truncate">
                 Submit combined LPG &amp; NFI daily distribution quantities for your assigned DP
+                (GMT+6)
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="hidden sm:inline-block text-xs font-bold px-3 py-1.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+            <span className="hidden sm:inline-block text-xs font-bold px-3 py-1.5 rounded-full bg-white/10 text-indigo-100 border border-white/15">
               👤 {authUserName}
             </span>
             <Link
               href="/distribution/manifests"
-              className="text-xs font-bold px-3.5 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 text-xs font-black px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white shadow-sm transition-colors whitespace-nowrap"
             >
-              📋 Manage Manifests
+              <ClipboardList size={14} />
+              <span>Manage Manifests</span>
             </Link>
           </div>
         </div>
       </header>
 
-      <div className="w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-5 pb-12">
-        {notice && (
-          <div
-            className={`px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
-              notice.type === 'ok'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-800'
-            }`}
-          >
-            <span>{notice.text}</span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              className="text-xs font-black opacity-70 hover:opacity-100"
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
-        {/* Top Control Bar */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
-            <div className="md:col-span-5">
-              <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
+      <div className="w-full max-w-[1680px] mx-auto p-3.5 sm:p-5 space-y-5">
+        {/* Spacious 2-Row Top Control Bar (Zero Date Picker Congestion) */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+          {/* Row 1: Assigned DP (7 cols) + Spacious SportyDatePicker (5 cols) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+            <div className="lg:col-span-7">
+              <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
                 Assigned Distribution Point (DP) *
               </label>
               <select
                 value={selectedDpId}
                 onChange={(e) => setSelectedDpId(e.target.value)}
                 disabled={dps.length === 0}
-                className="w-full px-3.5 py-2.5 border-2 border-indigo-300 rounded-xl bg-indigo-50/40 font-extrabold text-sm text-slate-900 outline-none focus:border-indigo-600 disabled:opacity-50 cursor-pointer"
+                className="w-full px-3.5 py-2.5 border-2 border-indigo-300 rounded-2xl bg-indigo-50/40 font-black text-sm text-slate-900 outline-none focus:border-indigo-600 focus:bg-white disabled:opacity-50 cursor-pointer h-[48px]"
               >
                 {dps.length === 0 ? (
                   <option value="">No Assigned Distribution Points</option>
@@ -1495,74 +1520,80 @@ export default function UserDailyDistributionReportPage() {
               </select>
             </div>
 
-            <div className="md:col-span-4">
-              <InteractiveDateCalendar
-                label="Report Date (Select Carefully)"
+            <div className="lg:col-span-5">
+              <SportyDatePicker
+                label="Report Date (GMT+6 • Select Carefully)"
                 value={reportDate}
                 onChange={(nextDate) => setReportDate(nextDate)}
-                highlighted={true}
+                align="right"
+                required
               />
             </div>
+          </div>
 
-            <div className="md:col-span-3">
-              <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
-                View Filter ({lpgInDraftCount} LPG • {nfiInDraftCount} NFI)
-              </label>
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200">
+          {/* Row 2: Stream View Filter + Counts + Refresh */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">
+                Stream View:
+              </span>
+              <div className="inline-flex gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200">
                 <button
                   type="button"
                   onClick={() => setStreamFilter('ALL')}
-                  className={`py-2 rounded-lg font-extrabold text-xs transition ${
+                  className={`px-3.5 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
                     streamFilter === 'ALL'
                       ? 'bg-slate-900 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  All
+                  All ({draftBlocks.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => setStreamFilter('LPG')}
-                  className={`py-2 rounded-lg font-extrabold text-xs transition ${
+                  className={`px-3.5 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
                     streamFilter === 'LPG'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  LPG
+                  LPG ({lpgInDraftCount})
                 </button>
                 <button
                   type="button"
                   onClick={() => setStreamFilter('NFI')}
-                  className={`py-2 rounded-lg font-extrabold text-xs transition ${
+                  className={`px-3.5 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
                     streamFilter === 'NFI'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  NFI
+                  NFI ({nfiInDraftCount})
                 </button>
               </div>
             </div>
-          </div>
 
-          {prefilledCount > 0 && !loadedDist && (
-            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
-                <span>✓</span> Pre-filled data available from system database for{' '}
-                <strong>{prefilledCount}</strong> manifest(s) on{' '}
-                <strong>{formatDisplayDate(reportDate)}</strong> — verify quantities before
-                submitting.
-              </span>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {prefilledCount > 0 && !loadedDist && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
+                  <CheckCircle2 size={13} className="text-emerald-600" />
+                  <span>
+                    Pre-filled for <strong>{prefilledCount}</strong> manifest(s) on{' '}
+                    <strong>{formatDisplayDate(reportDate)}</strong>
+                  </span>
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => fetchData(reportDate, historyLimit)}
-                className="text-[11px] font-bold text-indigo-600 hover:underline"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold border border-slate-200 transition cursor-pointer"
               >
-                ↻ Refresh Data
+                <RefreshCw size={12} />
+                <span>Refresh</span>
               </button>
             </div>
-          )}
+          </div>
         </div>
 
         {/* No Assigned DP Guard */}
@@ -1604,7 +1635,7 @@ export default function UserDailyDistributionReportPage() {
                 <button
                   type="button"
                   onClick={handleExitLoadedEditMode}
-                  className="px-4 py-2 rounded-xl bg-white text-amber-950 font-extrabold text-xs hover:bg-amber-50 shadow-md shrink-0 transition-transform active:scale-95"
+                  className="px-4 py-2 rounded-xl bg-white text-amber-950 font-extrabold text-xs hover:bg-amber-50 shadow-md shrink-0 transition-transform active:scale-95 cursor-pointer"
                 >
                   ✕ Cancel Edit Mode
                 </button>
@@ -1671,16 +1702,19 @@ export default function UserDailyDistributionReportPage() {
 
             {/* Main 2-Column Workspace */}
             {loading ? (
-              <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500 font-semibold">
-                Loading your assigned Distribution Point &amp; manifests...
+              <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center flex flex-col items-center justify-center gap-2 text-slate-500 font-bold">
+                <Loader2 size={26} className="animate-spin text-indigo-600" />
+                <span className="text-xs uppercase tracking-wider">
+                  Loading your assigned Distribution Point &amp; manifests...
+                </span>
               </div>
             ) : (
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
                 {/* LEFT (8 cols): Active Manifests Input Blocks */}
                 <div className="xl:col-span-8 space-y-4">
-                  <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-sm space-y-3">
+                  <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
-                      <span className="text-xs sm:text-sm font-extrabold text-slate-900">
+                      <span className="text-xs sm:text-sm font-black text-slate-900">
                         Active Manifests ({draftBlocks.length}) — {selectedDp?.name || 'Select DP'}{' '}
                         <span className="text-slate-500 font-bold">
                           ({streamFilter === 'ALL' ? 'LPG + NFI Combined' : streamFilter})
@@ -1695,7 +1729,7 @@ export default function UserDailyDistributionReportPage() {
                           href="/distribution/manifests"
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-extrabold shadow-xs hover:scale-[1.03] active:scale-[0.98] transition-all whitespace-nowrap"
                         >
-                          <span>+</span>
+                          <Plus size={12} />
                           <span>Create Manifest</span>
                         </Link>
                       </div>
@@ -1705,7 +1739,7 @@ export default function UserDailyDistributionReportPage() {
                       <select
                         value={manualAddManifestId}
                         onChange={(e) => setManualAddManifestId(e.target.value)}
-                        className="flex-1 min-w-[220px] text-xs px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold outline-none focus:border-indigo-500"
+                        className="flex-1 min-w-[220px] text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold outline-none focus:border-indigo-500 cursor-pointer"
                       >
                         <option value="">+ Add another existing manifest manually...</option>
                         {manifests
@@ -1724,7 +1758,7 @@ export default function UserDailyDistributionReportPage() {
                         type="button"
                         onClick={handleAddManualManifestBlock}
                         disabled={!manualAddManifestId}
-                        className="text-xs font-bold px-4 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 transition-colors"
+                        className="text-xs font-bold px-4 py-2 rounded-xl bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
                       >
                         Add to Draft
                       </button>
@@ -1732,7 +1766,7 @@ export default function UserDailyDistributionReportPage() {
                   </div>
 
                   {draftBlocks.length === 0 ? (
-                    <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3 shadow-sm">
+                    <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-3 shadow-sm">
                       <p className="text-sm font-bold text-slate-700">
                         No active manifests found for {selectedDp?.name || 'this DP'} on{' '}
                         {formatDisplayDate(reportDate)}
@@ -1745,7 +1779,8 @@ export default function UserDailyDistributionReportPage() {
                           href="/distribution/manifests"
                           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold shadow-sm transition-colors"
                         >
-                          + Create New Manifest
+                          <Plus size={14} />
+                          <span>Create New Manifest</span>
                         </Link>
                       </div>
                     </div>
@@ -1755,7 +1790,7 @@ export default function UserDailyDistributionReportPage() {
                       return (
                         <div
                           key={block.manifest_id}
-                          className={`bg-white rounded-xl border overflow-hidden shadow-sm border-l-4 ${
+                          className={`bg-white rounded-2xl border overflow-hidden shadow-sm border-l-4 ${
                             isLpg ? 'border-l-indigo-600' : 'border-l-emerald-600'
                           } ${
                             block.prefilled_from_portal
@@ -1799,7 +1834,7 @@ export default function UserDailyDistributionReportPage() {
                             </div>
 
                             <div
-                              className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-lg px-3 py-1.5"
+                              className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-xl px-3 py-1.5"
                               title="Optional manifest-level Total HH. Does not change product quantities."
                             >
                               <label className="text-xs font-bold text-slate-600">
@@ -1823,7 +1858,7 @@ export default function UserDailyDistributionReportPage() {
 
                           <div className="p-3.5 space-y-2">
                             {block.products.length === 0 ? (
-                              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
                                 <span>
                                   No warehouse products assigned to this manifest yet. Add a product
                                   row below.
@@ -1831,7 +1866,7 @@ export default function UserDailyDistributionReportPage() {
                                 <button
                                   type="button"
                                   onClick={() => addManualProductLine(block.manifest_id)}
-                                  className="text-xs font-bold px-2.5 py-1 rounded bg-slate-900 text-white"
+                                  className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white cursor-pointer"
                                 >
                                   + Add Product Row
                                 </button>
@@ -1873,7 +1908,7 @@ export default function UserDailyDistributionReportPage() {
                                                     product_id: e.target.value,
                                                   })
                                                 }
-                                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold"
+                                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold cursor-pointer"
                                               >
                                                 <option value="">-- Select Product --</option>
                                                 {products.map((p) => (
@@ -1883,7 +1918,7 @@ export default function UserDailyDistributionReportPage() {
                                                 ))}
                                               </select>
                                             </td>
-                                            <td className="py-2 px-2 text-right font-mono">
+                                            <td className="py-2 px-2 text-right font-mono tabular-nums">
                                               {isOpenStock ? (
                                                 <span className="font-bold text-amber-600">∞</span>
                                               ) : whId && pl.product_id ? (
@@ -1955,7 +1990,7 @@ export default function UserDailyDistributionReportPage() {
                                   <button
                                     type="button"
                                     onClick={() => addManualProductLine(block.manifest_id)}
-                                    className="text-[11px] font-bold text-indigo-600 hover:underline"
+                                    className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
                                   >
                                     + Add Manual Product Row
                                   </button>
@@ -1969,7 +2004,7 @@ export default function UserDailyDistributionReportPage() {
                   )}
 
                   {/* Remarks Box */}
-                  <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-2">
+                  <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
                     <label className="block text-xs font-bold text-slate-700">
                       Distribution Remarks / Daily Summary Note (optional)
                     </label>
@@ -1978,16 +2013,16 @@ export default function UserDailyDistributionReportPage() {
                       value={remarks}
                       onChange={(e) => setRemarks(e.target.value)}
                       placeholder="Add any field remarks or notes..."
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs outline-none focus:border-indigo-500"
                     />
                   </div>
                 </div>
 
                 {/* RIGHT (4 cols): Stock Check Summary + Load Previous Report */}
                 <div className="xl:col-span-4 space-y-4">
-                  <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-                    <div className="p-4 bg-slate-900 text-white space-y-1">
-                      <h2 className="text-sm font-bold">Stock Check &amp; Final Report Summary</h2>
+                  <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+                    <div className="p-4 bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 text-white space-y-1">
+                      <h2 className="text-sm font-black">Stock Check &amp; Final Report Summary</h2>
                       <p className="text-[11px] text-slate-300">
                         {selectedDp?.name || 'DP'} •{' '}
                         {streamFilter === 'ALL' ? 'LPG & NFI Combined' : streamFilter} •{' '}
@@ -1999,7 +2034,7 @@ export default function UserDailyDistributionReportPage() {
 
                     <div className="p-4 space-y-4">
                       {stockShortages.length > 0 && (
-                        <div className="p-3 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
                           <p className="font-extrabold">
                             ⚠ Stock Mismatch Warning ({stockShortages.length} product(s))
                           </p>
@@ -2019,7 +2054,7 @@ export default function UserDailyDistributionReportPage() {
                             No non-zero product quantities entered yet.
                           </p>
                         ) : (
-                          <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                          <div className="border border-slate-200 rounded-xl overflow-x-auto">
                             <table className="w-full text-[11px] text-left border-collapse">
                               <thead className="bg-slate-100 text-slate-600">
                                 <tr>
@@ -2030,7 +2065,7 @@ export default function UserDailyDistributionReportPage() {
                                   <th className="px-2.5 py-2 text-right">Rem.</th>
                                 </tr>
                               </thead>
-                              <tbody className="divide-y divide-slate-100">
+                              <tbody className="divide-y divide-slate-100 tabular-nums">
                                 {productSummaryList.map((ps) => (
                                   <tr
                                     key={ps.key}
@@ -2083,38 +2118,42 @@ export default function UserDailyDistributionReportPage() {
                           type="button"
                           onClick={handleInitiateSubmit}
                           disabled={saveGroups.length === 0 || checkingDuplicate || savingReport}
-                          className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-40 shadow-sm"
+                          className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-black disabled:opacity-40 shadow-md inline-flex items-center justify-center gap-2 cursor-pointer"
                         >
-                          {checkingDuplicate
-                            ? 'Checking Same-Day Reports...'
-                            : loadedDist
-                            ? `Review & Update DIST-${loadedDist.id.split('-')[0].toUpperCase()}`
-                            : `Review & Submit Combined Report (${totalLinesToSave} Lines)`}
+                          <Send size={13} />
+                          <span>
+                            {checkingDuplicate
+                              ? 'Checking Same-Day Reports...'
+                              : loadedDist
+                              ? `Review & Update DIST-${loadedDist.id.split('-')[0].toUpperCase()}`
+                              : `Review & Submit Combined Report (${totalLinesToSave} Lines)`}
+                          </span>
                         </button>
 
                         <button
                           type="button"
                           onClick={handleCopyWhatsAppSummary}
                           disabled={saveGroups.length === 0}
-                          className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40"
+                          className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          Copy WhatsApp EOD Summary
+                          <Copy size={13} />
+                          <span>Copy WhatsApp EOD Summary</span>
                         </button>
                       </div>
                     </div>
                   </div>
 
                   {/* Load Previous Report Card */}
-                  <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+                  <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                     <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-800">
+                      <span className="text-xs font-black text-slate-800">
                         Load Previous Report ({formatDisplayDate(reportDate)}) •{' '}
                         {sameDateReportsForSelectedDp.length}
                       </span>
                       <button
                         type="button"
                         onClick={() => fetchData(reportDate, historyLimit)}
-                        className="text-[11px] font-semibold text-indigo-600 hover:underline shrink-0"
+                        className="text-[11px] font-bold text-indigo-600 hover:underline shrink-0 cursor-pointer"
                       >
                         Refresh
                       </button>
@@ -2183,7 +2222,7 @@ export default function UserDailyDistributionReportPage() {
                                   <button
                                     type="button"
                                     onClick={() => handleLoadPreviousReport(dist)}
-                                    className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                                    className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
                                   >
                                     Load
                                   </button>

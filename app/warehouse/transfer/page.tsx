@@ -1,13 +1,31 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Icons } from '../../components/Icons';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
   StyledExcelColumn,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
+import {
+  ArrowLeft,
+  ArrowRightLeft,
+  CheckCircle2,
+  Edit3,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  Package,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
 
 interface WarehouseLite {
   id: string;
@@ -601,6 +619,17 @@ export default function ProductTransferPage() {
     });
   }, [recentTransfers, searchQuery, historyWhFilter, historyDateFilter]);
 
+  const filteredCompletedUnits = useMemo(() => {
+    return filteredTransfers.reduce((sum, t) => {
+      if (t.status === 'Cancelled' || t.status === 'Rejected') return sum;
+      const qty = (t.stock_transfer_items || []).reduce(
+        (s, i) => s + (Number(i.quantity) || 0),
+        0
+      );
+      return sum + qty;
+    }, 0);
+  }, [filteredTransfers]);
+
   const totalPages = Math.ceil(filteredTransfers.length / itemsPerPage);
   const currentChunkStartPage = pageChunk * 5 + 1;
   const currentChunkEndPage = Math.min(currentChunkStartPage + 4, totalPages);
@@ -803,10 +832,35 @@ export default function ProductTransferPage() {
       : 'Contingency Stock';
 
   return (
-    <div className="flex flex-col h-full bg-slate-100/80 w-full animate-in fade-in duration-500 relative">
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      {/* Floating Gradient Toast */}
+      {msg.text && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              msg.type === 'error'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {msg.type === 'error' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{msg.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMsg({ text: '', type: '' })}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Sporty Dark Gradient Header */}
-      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-blue-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 shrink-0 shadow-md z-10">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-blue-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1620px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -814,21 +868,17 @@ export default function ProductTransferPage() {
               className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors shrink-0 cursor-pointer"
               title="Go Back"
             >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
-                />
-              </svg>
+              <ArrowLeft size={18} />
             </button>
+            <div className="w-9 h-9 rounded-xl bg-indigo-500/25 border border-indigo-400/50 flex items-center justify-center text-cyan-300 shrink-0">
+              <ArrowRightLeft size={20} />
+            </div>
             <div className="min-w-0">
-              <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
-                Direct Store / Transfer
-              </h2>
+              <h1 className="text-base sm:text-xl font-black tracking-tight truncate">
+                Stock Transfer
+              </h1>
               <p className="text-[11px] text-indigo-200/85 font-semibold hidden md:block truncate">
-                Atomic double-ledger transfer to Warehouses, Partners or Contingency
+                Atomic double-ledger transfer to Warehouses, Partners or Contingency (GMT+6)
               </p>
             </div>
           </div>
@@ -837,35 +887,15 @@ export default function ProductTransferPage() {
             type="button"
             onClick={fetchTransferData}
             disabled={isLoading}
-            className="text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 transition disabled:opacity-50 shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 transition disabled:opacity-50 shrink-0 cursor-pointer"
           >
-            {isLoading ? 'Refreshing...' : '↻ Refresh'}
+            <RefreshCw size={13} className={isLoading ? 'animate-spin' : ''} />
+            <span>{isLoading ? 'Refreshing...' : 'Refresh'}</span>
           </button>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-6 flex flex-col space-y-6 custom-scrollbar">
-        {msg.text && (
-          <div
-            className={`p-4 rounded-xl shadow-lg border text-sm font-bold animate-in slide-in-from-top-2 flex justify-between items-center shrink-0 fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md ${
-              msg.type === 'error'
-                ? 'bg-rose-50 text-rose-800 border-rose-300'
-                : 'bg-emerald-50 text-emerald-800 border-emerald-300'
-            }`}
-          >
-            <span className="flex items-center">
-              <span className="mr-2 text-lg">{msg.type === 'error' ? '⚠️' : '✅'}</span> {msg.text}
-            </span>
-            <button
-              type="button"
-              onClick={() => setMsg({ text: '', type: '' })}
-              className="p-1 rounded-md hover:bg-black/5 cursor-pointer"
-            >
-              <Icons.Close />
-            </button>
-          </div>
-        )}
-
+      <div className="max-w-[1620px] mx-auto p-3.5 sm:p-5 space-y-5">
         {!isLoading && noWhAssigned ? (
           <div className="bg-white border-2 border-dashed border-rose-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
             <p className="text-3xl">🔒</p>
@@ -878,39 +908,33 @@ export default function ProductTransferPage() {
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 shrink-0">
-              {/* Left Form Card */}
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm xl:col-span-1 h-fit flex flex-col">
-                <h3 className="text-base font-black text-slate-900 mb-4 flex items-center">
-                  <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center mr-2.5 border border-indigo-100">
-                    <Icons.Upload />
-                  </div>
-                  Issue Details
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+              {/* Left Form Card (4 cols — Full Width SportyDatePicker) */}
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm xl:col-span-4 h-fit flex flex-col">
+                <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide mb-4 flex items-center gap-2.5">
+                  <span className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center border border-indigo-200 shrink-0">
+                    <Send size={15} />
+                  </span>
+                  <span>Issue &amp; Transfer Details</span>
                 </h3>
 
                 <form id="transfer-form" onSubmit={handleInitiateTransfer} className="space-y-4">
-                  <div>
-                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
-                      Date (GMT+6)
-                    </label>
-                    <input
-                      type="date"
-                      value={transferDate}
-                      onChange={(e) => setTransferDate(e.target.value)}
-                      required
-                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 focus:bg-white transition-all"
-                    />
-                  </div>
+                  <SportyDatePicker
+                    label="Transfer Date (GMT+6)"
+                    value={transferDate}
+                    onChange={setTransferDate}
+                    required
+                  />
 
                   <div>
-                    <label className="block text-[11px] font-extrabold text-indigo-700 uppercase mb-1.5">
+                    <label className="block text-[10.5px] font-black text-indigo-700 uppercase tracking-wider mb-1.5">
                       Source Warehouse *
                     </label>
                     <select
                       value={sourceWh}
                       onChange={(e) => handleSelectSourceWh(e.target.value)}
                       required
-                      className="w-full px-3.5 py-2.5 bg-indigo-50/50 border-2 border-indigo-300 rounded-xl text-sm text-slate-900 font-extrabold outline-none focus:border-indigo-600 transition-colors"
+                      className="w-full px-3.5 py-2.5 bg-indigo-50/50 border-2 border-indigo-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-indigo-600 focus:bg-white transition-colors cursor-pointer"
                     >
                       {warehouses.length > 1 && <option value="">-- Select Origin --</option>}
                       {warehouses.map((w) => (
@@ -922,9 +946,9 @@ export default function ProductTransferPage() {
                     </select>
                   </div>
 
-                  <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3.5">
+                  <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3.5">
                     <div>
-                      <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                      <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
                         Destination Type
                       </label>
                       <select
@@ -933,9 +957,9 @@ export default function ProductTransferPage() {
                           setDestType(e.target.value as 'WH' | 'PARTNER' | 'CONTINGENCY');
                           setDestId('');
                         }}
-                        className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 cursor-pointer"
                       >
-                        <option value="WH">Another Warehouse (Direct Store)</option>
+                        <option value="WH">Another Warehouse (Direct Transfer)</option>
                         <option value="PARTNER">Issued to Other Partner / Inst.</option>
                         <option value="CONTINGENCY">Issued to Contingency Stock</option>
                       </select>
@@ -943,14 +967,14 @@ export default function ProductTransferPage() {
 
                     {destType !== 'CONTINGENCY' && (
                       <div className="animate-in fade-in">
-                        <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                        <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
                           Select Target *
                         </label>
                         <select
                           value={destId}
                           onChange={(e) => setDestId(e.target.value)}
                           required
-                          className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
+                          className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 cursor-pointer"
                         >
                           <option value="">-- Choose Target --</option>
                           {destType === 'WH'
@@ -973,20 +997,20 @@ export default function ProductTransferPage() {
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                    <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
                       Remarks / Details
                     </label>
                     <input
                       type="text"
                       value={remarks}
                       onChange={(e) => setRemarks(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
                       placeholder="e.g. Sent via Truck DHA-11"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-extrabold text-slate-600 uppercase mb-1.5">
+                    <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
                       PO / Ref No (Optional)
                     </label>
                     <input
@@ -994,14 +1018,14 @@ export default function ProductTransferPage() {
                       value={referenceNo}
                       onChange={(e) => setReferenceNo(e.target.value)}
                       placeholder="Leave blank if N/A"
-                      className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 transition-colors"
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-indigo-500 transition-colors"
                     />
                   </div>
                 </form>
               </div>
 
-              {/* Right 2-Column Stock & Issue Bag Builder */}
-              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm xl:col-span-2 flex flex-col min-h-[520px] overflow-hidden">
+              {/* Right 2-Column Stock & Issue Bag Builder (8 cols) */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm xl:col-span-8 flex flex-col min-h-[540px] overflow-hidden">
                 <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
                   {/* Available in Source */}
                   <div className="w-full md:w-1/2 flex flex-col border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 min-h-[360px]">
@@ -1020,9 +1044,10 @@ export default function ProductTransferPage() {
                       </div>
 
                       <div className="relative">
-                        <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
-                          <Icons.Search />
-                        </div>
+                        <Search
+                          size={14}
+                          className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                        />
                         <input
                           type="text"
                           placeholder="Search by name, code, or type..."
@@ -1038,16 +1063,17 @@ export default function ProductTransferPage() {
                             className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
                             title="Clear search"
                           >
-                            <Icons.Close />
+                            <X size={14} />
                           </button>
                         )}
                       </div>
                     </div>
 
-                    <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[460px] custom-scrollbar">
+                    <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[470px] custom-scrollbar">
                       {isLoading ? (
-                        <div className="text-center p-8">
-                          <Icons.Spinner />
+                        <div className="p-10 flex flex-col items-center justify-center gap-2 text-slate-400">
+                          <Loader2 size={24} className="animate-spin text-indigo-600" />
+                          <span className="text-xs font-bold">Loading source stock...</span>
                         </div>
                       ) : !sourceWh ? (
                         <div className="text-center p-8 text-slate-400 text-xs font-bold border-2 border-dashed border-slate-200 rounded-xl m-2">
@@ -1119,7 +1145,7 @@ export default function ProductTransferPage() {
                                 {alreadyAdded ? (
                                   <span className="text-xs font-black">✓</span>
                                 ) : (
-                                  <Icons.Plus />
+                                  <Plus size={15} />
                                 )}
                               </button>
                             </div>
@@ -1131,13 +1157,14 @@ export default function ProductTransferPage() {
 
                   {/* Issue Bag */}
                   <div className="w-full md:w-1/2 flex flex-col bg-white min-h-[400px]">
-                    <div className="p-4 border-b border-indigo-200 bg-indigo-50 shrink-0 flex justify-between items-center">
-                      <h4 className="font-black text-indigo-950 text-xs uppercase flex items-center">
-                        <Icons.Manifest /> <span className="ml-2">Issue Bag</span>
+                    <div className="p-4 border-b border-indigo-200 bg-gradient-to-r from-indigo-50 to-blue-50 shrink-0 flex justify-between items-center">
+                      <h4 className="font-black text-indigo-950 text-xs uppercase flex items-center gap-2">
+                        <Package size={15} className="text-indigo-600" />
+                        <span>Issue Bag</span>
                       </h4>
                       <div className="flex items-center gap-2">
                         {bagTotalQty > 0 && (
-                          <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-white text-indigo-800 border border-indigo-200">
+                          <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-white text-indigo-800 border border-indigo-200 tabular-nums">
                             Total: {bagTotalQty.toLocaleString()}
                           </span>
                         )}
@@ -1147,7 +1174,7 @@ export default function ProductTransferPage() {
                       </div>
                     </div>
 
-                    <div className="flex-1 overflow-y-auto p-3 space-y-2.5 max-h-[400px] md:max-h-[430px] custom-scrollbar relative">
+                    <div className="flex-1 overflow-y-auto p-3 space-y-2.5 max-h-[400px] md:max-h-[440px] custom-scrollbar relative">
                       {transferItems.length === 0 ? (
                         <div className="h-full min-h-[240px] flex flex-col items-center justify-center text-slate-400 text-center p-4">
                           <span className="text-4xl mb-3 opacity-50">📦</span>
@@ -1177,7 +1204,7 @@ export default function ProductTransferPage() {
                                 className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5 cursor-pointer"
                                 title="Remove"
                               >
-                                <Icons.Trash />
+                                <Trash2 size={14} />
                               </button>
                             </div>
                             <div className="flex items-center justify-between mt-2 pt-2 border-t border-slate-200">
@@ -1220,7 +1247,7 @@ export default function ProductTransferPage() {
                         type="submit"
                         form="transfer-form"
                         disabled={isSubmitting || transferItems.length === 0 || !sourceWh}
-                        className="w-full bg-slate-900 hover:bg-black text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex justify-center disabled:opacity-45 cursor-pointer"
+                        className="w-full bg-gradient-to-r from-slate-900 to-indigo-950 hover:from-black hover:to-indigo-900 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex justify-center disabled:opacity-45 cursor-pointer"
                       >
                         Review &amp; Confirm Direct Transfer ({transferItems.length} Item
                         {transferItems.length === 1 ? '' : 's'})
@@ -1233,49 +1260,18 @@ export default function ProductTransferPage() {
 
             {/* BOTTOM SECTION: Recent Transfers History */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col shrink-0">
-              <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row justify-between items-start lg:items-center bg-slate-50/70 gap-3">
-                <div>
-                  <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide">
-                    Recent Transfers / Issues ({filteredTransfers.length})
-                  </h3>
-                  <p className="text-[11px] text-slate-500 font-semibold">
-                    Edits and cancellations adjust both Source &amp; Destination stock atomically
-                  </p>
-                </div>
-
-                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
-                  <input
-                    type="date"
-                    value={historyDateFilter}
-                    onChange={(e) => setHistoryDateFilter(e.target.value)}
-                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
-                    title="Filter by Transfer Date"
-                  />
-
-                  <select
-                    value={historyWhFilter}
-                    onChange={(e) => setHistoryWhFilter(e.target.value)}
-                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
-                  >
-                    <option value="ALL">All Assigned Warehouses</option>
-                    {warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="relative sm:w-56">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <Icons.Search />
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Search TXN, Product, WH..."
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      className="w-full pl-10 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
-                    />
+              <div className="p-4 border-b border-slate-200 bg-slate-50/80 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide flex items-center gap-2">
+                      <span>🚚</span> Recent Transfers / Issues ({filteredTransfers.length})
+                      <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 tabular-nums">
+                        {filteredCompletedUnits.toLocaleString()} Active Units
+                      </span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 font-semibold mt-0.5">
+                      Edits and cancellations adjust both Source &amp; Destination stock atomically
+                    </p>
                   </div>
 
                   <div className="flex gap-2 shrink-0">
@@ -1283,25 +1279,68 @@ export default function ProductTransferPage() {
                       type="button"
                       onClick={handleExportExcel}
                       disabled={filteredTransfers.length === 0 || exportingExcel}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-extrabold rounded-xl hover:bg-emerald-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
-                      <Icons.Download />{' '}
-                      <span className="ml-1">{exportingExcel ? 'Exporting...' : 'Excel'}</span>
+                      <FileSpreadsheet size={14} />
+                      <span>{exportingExcel ? 'Exporting...' : 'Excel'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleExportPDF}
                       disabled={filteredTransfers.length === 0}
-                      className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold rounded-xl hover:bg-rose-100 transition-colors disabled:opacity-40 cursor-pointer"
                     >
-                      <Icons.Download /> <span className="ml-1">PDF</span>
+                      <FileText size={14} />
+                      <span>PDF</span>
                     </button>
+                  </div>
+                </div>
+
+                {/* Dedicated Spacious Filter Row (No Congested Date Picker) */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                  <div className="md:col-span-4">
+                    <SportyDatePicker
+                      value={historyDateFilter}
+                      onChange={setHistoryDateFilter}
+                      placeholder="Filter by Transfer Date"
+                      allowClear
+                      compact
+                    />
+                  </div>
+
+                  <div className="md:col-span-4">
+                    <select
+                      value={historyWhFilter}
+                      onChange={(e) => setHistoryWhFilter(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 cursor-pointer"
+                    >
+                      <option value="ALL">All Assigned Warehouses</option>
+                      {warehouses.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-4 relative">
+                    <Search
+                      size={14}
+                      className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Search TXN, Product, WH..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                    />
                   </div>
                 </div>
               </div>
 
               <div className="overflow-x-auto w-full custom-scrollbar">
-                <table className="w-full text-left border-collapse table-auto min-w-[920px]">
+                <table className="w-full text-left border-collapse table-auto min-w-[840px]">
                   <thead className="bg-slate-100 border-b border-slate-200">
                     <tr>
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase w-36">
@@ -1328,7 +1367,7 @@ export default function ProductTransferPage() {
                     {isLoading ? (
                       <tr>
                         <td colSpan={6} className="p-10 text-center">
-                          <Icons.Spinner />
+                          <Loader2 size={24} className="animate-spin text-indigo-600 mx-auto" />
                         </td>
                       </tr>
                     ) : paginatedTransfers.length === 0 ? (
@@ -1454,9 +1493,10 @@ export default function ProductTransferPage() {
                                     setSelectedTransferDetails(t);
                                     setDetailsModalOpen(true);
                                   }}
-                                  className="px-2.5 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-extrabold border border-indigo-200 transition-colors whitespace-nowrap cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[10px] font-extrabold border border-indigo-200 transition-colors whitespace-nowrap cursor-pointer"
                                 >
-                                  Details
+                                  <Eye size={12} />
+                                  <span>Details</span>
                                 </button>
                                 <button
                                   type="button"
@@ -1475,7 +1515,7 @@ export default function ProductTransferPage() {
                                       : 'Edit Quantities & Date'
                                   }
                                 >
-                                  <Icons.Edit />
+                                  <Edit3 size={15} />
                                 </button>
                                 <button
                                   type="button"
@@ -1494,7 +1534,7 @@ export default function ProductTransferPage() {
                                       : 'Cancel & Revert Stock'
                                   }
                                 >
-                                  <Icons.Trash />
+                                  <Trash2 size={15} />
                                 </button>
                               </div>
                             </td>
@@ -1594,7 +1634,7 @@ export default function ProductTransferPage() {
                 onClick={() => setConfirmTransferOpen(false)}
                 className="p-1.5 bg-white border border-indigo-200 rounded-lg text-indigo-700 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 
@@ -1649,11 +1689,12 @@ export default function ProductTransferPage() {
                 type="button"
                 disabled={isSubmitting}
                 onClick={handleConfirmDirectTransfer}
-                className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm shadow-md flex items-center justify-center disabled:opacity-50 cursor-pointer"
+                className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? (
                   <>
-                    <Icons.Spinner /> <span className="ml-2">Transferring Atomically...</span>
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>Transferring Atomically...</span>
                   </>
                 ) : (
                   '✓ Yes, Execute Direct Transfer'
@@ -1736,7 +1777,7 @@ export default function ProductTransferPage() {
                 onClick={() => setDetailsModalOpen(false)}
                 className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 
@@ -1838,7 +1879,7 @@ export default function ProductTransferPage() {
         </div>
       )}
 
-      {/* --- EDIT MODAL --- */}
+      {/* --- EDIT MODAL (WITH SPORTY DATE PICKER) --- */}
       {editModalOpen && transferToEdit && (
         <div
           className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
@@ -1861,26 +1902,21 @@ export default function ProductTransferPage() {
                 onClick={() => setEditModalOpen(false)}
                 className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 
             <form
               onSubmit={handleSaveEdit}
-              className="p-5 space-y-4 max-h-[75vh] overflow-y-auto custom-scrollbar"
+              className="p-5 space-y-4 max-h-[78vh] overflow-y-auto custom-scrollbar"
             >
-              <div>
-                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
-                  Transfer Date (GMT+6)
-                </label>
-                <input
-                  type="date"
-                  value={editDate}
-                  onChange={(e) => setEditDate(e.target.value)}
-                  required
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 font-bold outline-none focus:border-indigo-500"
-                />
-              </div>
+              <SportyDatePicker
+                label="Transfer Date (GMT+6)"
+                value={editDate}
+                onChange={setEditDate}
+                compact
+                required
+              />
 
               <div>
                 <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
@@ -1889,7 +1925,8 @@ export default function ProductTransferPage() {
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 max-h-56 overflow-y-auto space-y-3 custom-scrollbar">
                   {loadingEditItems ? (
                     <div className="text-center text-xs text-slate-500 py-5 flex items-center justify-center gap-2">
-                      <Icons.Spinner /> Loading live capacities...
+                      <Loader2 size={15} className="animate-spin text-indigo-600" /> Loading live
+                      capacities...
                     </div>
                   ) : editItems.length === 0 ? (
                     <div className="text-center text-xs text-slate-400 py-4">No items found.</div>
@@ -1988,7 +2025,7 @@ export default function ProductTransferPage() {
                 onClick={() => setCancelModalOpen(false)}
                 className="text-rose-500 hover:text-rose-700 bg-white p-1.5 rounded-lg border border-rose-200 cursor-pointer"
               >
-                <Icons.Close />
+                <X size={16} />
               </button>
             </div>
 

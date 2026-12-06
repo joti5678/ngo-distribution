@@ -54,12 +54,44 @@ function normalizeProductKey(code: any): string {
   return cleaned;
 }
 
+// নন-অ্যাডমিন ইউজারের জন্য কেবল তার অ্যাসাইন করা ওয়্যারহাউসের donor_wh_code গুলো বের করা
+async function resolveAllowedDonorCodes(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  auth: { isSuperAdmin: boolean; assignedWhIds: string[] }
+): Promise<string[] | undefined> {
+  if (auth.isSuperAdmin) return undefined; // Super Admin সব ওয়্যারহাউস দেখবে
+
+  const assignedIds = (auth.assignedWhIds || []).map(String).filter(Boolean);
+  if (assignedIds.length === 0) return [];
+
+  const [whRes, mapRes] = await Promise.all([
+    supabase.from('warehouses').select('id, code').in('id', assignedIds),
+    supabase
+      .from('warehouse_mappings')
+      .select('system_wh_id, donor_wh_code')
+      .in('system_wh_id', assignedIds),
+  ]);
+
+  const codeSet = new Set<string>();
+  (mapRes.data || []).forEach((m: any) => {
+    if (m.donor_wh_code) codeSet.add(String(m.donor_wh_code).trim());
+  });
+  (whRes.data || []).forEach((w: any) => {
+    if (w.code) codeSet.add(String(w.code).trim());
+  });
+
+  return Array.from(codeSet);
+}
+
 async function fetchAllCuboidForDate(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   targetDate: string,
   allowedDonorCodes?: string[]
 ) {
   if (!targetDate) return [];
+  // নন-অ্যাডমিনের কোনো ওয়্যারহাউস অ্যাসাইন না থাকলে খালি অ্যারে রিটার্ন করবে
+  if (allowedDonorCodes !== undefined && allowedDonorCodes.length === 0) return [];
+
   const allRows: any[] = [];
   const batchSize = 1000;
   let offset = 0;
@@ -74,7 +106,7 @@ async function fetchAllCuboidForDate(
       .order('id', { ascending: true })
       .range(offset, offset + batchSize - 1);
 
-    if (allowedDonorCodes && allowedDonorCodes.length > 0) {
+    if (allowedDonorCodes !== undefined) {
       q = q.in('warehouse_code', allowedDonorCodes);
     }
 
@@ -162,17 +194,36 @@ export async function GET(req: NextRequest) {
     const monthStartGmt6 = `${todayGmt6.slice(0, 7)}-01`;
 
     // =========================================================================
-    // 1. CUBOID STOCK PAGE — METADATA & RANGE
+    // 1. CUBOID STOCK PAGE — METADATA & RANGE (Role & Warehouse Scoped)
     // =========================================================================
     if (mode === 'cuboid_meta') {
-      const [mapRes, recentRes] = await Promise.all([
-        supabase.from('warehouse_mappings').select('donor_wh_code, donor_wh_name'),
-        supabase
-          .from('donor_warehouse_stock')
-          .select('warehouse_code, warehouse_name, stock_date')
-          .order('stock_date', { ascending: false })
-          .limit(1000),
-      ]);
+      const allowedDonorCodes = await resolveAllowedDonorCodes(supabase, auth);
+      if (allowedDonorCodes !== undefined && allowedDonorCodes.length === 0) {
+        return NextResponse.json(
+          {
+            ok: true,
+            today_gmt6: todayGmt6,
+            month_start_gmt6: monthStartGmt6,
+            cuboid_warehouses: [],
+            recent_dates: [],
+          },
+          { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+      }
+
+      let mapQuery = supabase.from('warehouse_mappings').select('donor_wh_code, donor_wh_name');
+      let recentQuery = supabase
+        .from('donor_warehouse_stock')
+        .select('warehouse_code, warehouse_name, stock_date')
+        .order('stock_date', { ascending: false })
+        .limit(1000);
+
+      if (allowedDonorCodes !== undefined) {
+        mapQuery = mapQuery.in('donor_wh_code', allowedDonorCodes);
+        recentQuery = recentQuery.in('warehouse_code', allowedDonorCodes);
+      }
+
+      const [mapRes, recentRes] = await Promise.all([mapQuery, recentQuery]);
 
       const whMap = new Map<string, string>();
       (mapRes.data || []).forEach((m: any) => {
@@ -227,10 +278,11 @@ export async function GET(req: NextRequest) {
         );
       }
 
+      const allowedDonorCodes = await resolveAllowedDonorCodes(supabase, auth);
       const prevDateForOpening = getPreviousDateStr(fromDate);
       const [openingRows, closingRows] = await Promise.all([
-        fetchAllCuboidForDate(supabase, prevDateForOpening),
-        fetchAllCuboidForDate(supabase, toDate),
+        fetchAllCuboidForDate(supabase, prevDateForOpening, allowedDonorCodes),
+        fetchAllCuboidForDate(supabase, toDate, allowedDonorCodes),
       ]);
 
       return NextResponse.json(
@@ -451,9 +503,7 @@ export async function GET(req: NextRequest) {
       const [invRows, txnRows, donorRows] = await Promise.all([
         fetchAllInventory(supabase, targetWhIds),
         fetchAllTxnsUpToDate(supabase, targetWhIds, targetDate),
-        allDonorCodes.length > 0
-          ? fetchAllCuboidForDate(supabase, targetDate, allDonorCodes)
-          : Promise.resolve([]),
+        fetchAllCuboidForDate(supabase, targetDate, allDonorCodes),
       ]);
 
       const activeProdById = new Map<string, any>();
@@ -730,30 +780,15 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: 'Invalid date parameter.' }, { status: 400 });
       }
 
-      const [whRes, mapRes] = await Promise.all([
-        supabase.from('warehouses').select('id, code'),
-        supabase.from('warehouse_mappings').select('system_wh_id, donor_wh_code'),
-      ]);
+      const { data: whRows } = await supabase.from('warehouses').select('id');
       const assignedSet = new Set(auth.assignedWhIds.map(String));
-      const allowedWhs = auth.isSuperAdmin
-        ? whRes.data || []
-        : (whRes.data || []).filter((w: any) => assignedSet.has(String(w.id)));
-      const sysWhIds = allowedWhs.map((w: any) => String(w.id));
+      const sysWhIds = (
+        auth.isSuperAdmin
+          ? whRows || []
+          : (whRows || []).filter((w: any) => assignedSet.has(String(w.id)))
+      ).map((w: any) => String(w.id));
 
-      let allowedDonorCodes: string[] | undefined = undefined;
-      if (!auth.isSuperAdmin) {
-        const dSet = new Set<string>();
-        const sysIdSet = new Set(sysWhIds);
-        (mapRes.data || []).forEach((m: any) => {
-          if (sysIdSet.has(String(m.system_wh_id)) && m.donor_wh_code) {
-            dSet.add(String(m.donor_wh_code).trim());
-          }
-        });
-        allowedWhs.forEach((w: any) => {
-          if (w.code) dSet.add(String(w.code).trim());
-        });
-        allowedDonorCodes = Array.from(dSet);
-      }
+      const allowedDonorCodes = await resolveAllowedDonorCodes(supabase, auth);
 
       const [cuboidRows, invRows, txnRows] = await Promise.all([
         fetchAllCuboidForDate(supabase, targetDate, allowedDonorCodes),
