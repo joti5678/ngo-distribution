@@ -4,6 +4,12 @@ import { isDpPermitted, resolveWarehouseAuth } from '@/lib/warehouseServer';
 
 export const maxDuration = 60;
 
+type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
+
+function isValidHhCalcMode(val: any): val is HhCalcMode {
+  return val === 'max_item_hh' || val === 'sum_item_hh' || val === 'manual_required';
+}
+
 function getGmt6NowParts() {
   const nowGmt6 = new Date(Date.now() + 6 * 60 * 60 * 1000);
   const yyyy = nowGmt6.getUTCFullYear();
@@ -148,6 +154,7 @@ export async function GET(req: NextRequest) {
           sites: [],
           distribution_points: [],
           products: [],
+          manifest_types: [],
           manifests: [],
           manifest_items: [],
           inventory: [],
@@ -156,6 +163,7 @@ export async function GET(req: NextRequest) {
           history_distributions: [],
           total_history_count: 0,
           live_results: [],
+          saved_drafts: [],
           workers: [],
           default_target_worker: 'AUTO',
           worker: { status: 'offline', online_count: 0, busy_count: 0 },
@@ -207,10 +215,17 @@ export async function GET(req: NextRequest) {
     let histCountQuery = supabase.from('distributions').select('*', { count: 'exact', head: true });
     if (hasDpScope) histCountQuery = histCountQuery.in('distribution_point_id', scopedDpIds);
 
+    let draftsQuery = supabase
+      .from('distribution_report_drafts')
+      .select('*')
+      .eq('report_date', targetDate);
+    if (hasDpScope) draftsQuery = draftsQuery.in('distribution_point_id', scopedDpIds);
+
     const [
       { data: sites },
       { data: dps },
       { data: products },
+      { data: manifestTypes },
       { data: manifests },
       { data: manifestItems },
       { data: inventoryRows },
@@ -218,6 +233,7 @@ export async function GET(req: NextRequest) {
       { data: historyDistributions },
       { count: totalHistoryCount },
       { data: liveResults },
+      draftsRes,
       { data: workerRows },
       { data: legacyWorker },
       { data: sysSettings },
@@ -233,6 +249,10 @@ export async function GET(req: NextRequest) {
         .select('id, name, code, unit_type, product_type, status, is_open_stock, sort_order')
         .order('sort_order', { ascending: true })
         .order('name', { ascending: true }),
+      supabase
+        .from('manifest_types')
+        .select('id, name, hh_calc_mode, is_active, sort_order')
+        .order('sort_order', { ascending: true }),
       manifestsQuery,
       supabase.from('manifest_items').select('*').order('sort_order', { ascending: true }),
       supabase.from('inventory').select('id, warehouse_id, product_id, quantity, last_updated'),
@@ -245,6 +265,7 @@ export async function GET(req: NextRequest) {
         .eq('begin_date', targetDate)
         .order('created_at', { ascending: false })
         .limit(250),
+      draftsQuery,
       auth.isSuperAdmin
         ? supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true })
         : Promise.resolve({ data: [] }),
@@ -259,6 +280,13 @@ export async function GET(req: NextRequest) {
             .maybeSingle()
         : Promise.resolve({ data: null }),
     ]);
+
+    const typeHhModeMap = new Map<string, HhCalcMode>();
+    for (const t of manifestTypes || []) {
+      if (t.name && isValidHhCalcMode(t.hh_calc_mode)) {
+        typeHhModeMap.set(String(t.name).trim().toLowerCase(), t.hh_calc_mode);
+      }
+    }
 
     const distIds = (dateDistributions || []).map((d) => d.id);
     let distItems: any[] = [];
@@ -281,10 +309,21 @@ export async function GET(req: NextRequest) {
       jobs = jobsData || [];
     }
 
-    const enrichedManifests = (manifests || []).map((m) => ({
-      ...m,
-      effective_active: computeEffectiveActive(m, targetDate),
-    }));
+    const enrichedManifests = (manifests || []).map((m) => {
+      const overrideValid = isValidHhCalcMode(m.hh_calc_mode);
+      const typeKey = String(m.manifest_type || '').trim().toLowerCase();
+      const effectiveHhMode: HhCalcMode = overrideValid
+        ? m.hh_calc_mode
+        : typeHhModeMap.get(typeKey) || 'sum_item_hh';
+
+      return {
+        ...m,
+        effective_active: computeEffectiveActive(m, targetDate),
+        effective_hh_calc_mode: effectiveHhMode,
+      };
+    });
+
+    const savedDrafts = draftsRes.error ? [] : draftsRes.data || [];
 
     const workers = normalizeWorkers(workerRows || []);
     const onlineWorkers = workers.filter((w) => w.status === 'online' || w.status === 'busy');
@@ -309,6 +348,7 @@ export async function GET(req: NextRequest) {
         sites: sites || [],
         distribution_points: dps || [],
         products: products || [],
+        manifest_types: manifestTypes || [],
         manifests: enrichedManifests,
         manifest_items: manifestItems || [],
         inventory: inventoryRows || [],
@@ -317,6 +357,7 @@ export async function GET(req: NextRequest) {
         history_distributions: historyDistributions || [],
         total_history_count: totalHistoryCount || 0,
         live_results: liveResults || [],
+        saved_drafts: savedDrafts,
         workers,
         default_target_worker: sysSettings?.default_target_worker || 'AUTO',
         worker: {
@@ -349,7 +390,110 @@ export async function POST(req: NextRequest) {
     const { action, payload } = body;
     const supabase = getGdtAdminSupabase();
 
-    // ১. Auto-Fetch Jobs (শুধুমাত্র অ্যাডমিন/সুপার অ্যাডমিন)
+    // ১. Shared DP + Date ড্রাফট সেভ (একটি বা একাধিক DP একসাথে)
+    if (action === 'save_draft') {
+      const reportDate = String(payload?.report_date || '').split('T')[0].trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(reportDate)) {
+        return NextResponse.json({ error: 'Valid report_date is required.' }, { status: 400 });
+      }
+
+      const rawDrafts: any[] = Array.isArray(payload?.drafts)
+        ? payload.drafts
+        : payload?.distribution_point_id
+        ? [
+            {
+              distribution_point_id: payload.distribution_point_id,
+              remarks: payload.remarks ?? null,
+              draft_data: payload.draft_data ?? {},
+            },
+          ]
+        : [];
+
+      if (rawDrafts.length === 0) {
+        return NextResponse.json({ error: 'No draft payload provided.' }, { status: 400 });
+      }
+
+      const nowIso = new Date().toISOString();
+      const { displayDateTime: gmt6DisplayNow } = getGmt6NowParts();
+      const rowsToUpsert: any[] = [];
+
+      for (const d of rawDrafts) {
+        const dpId = String(d?.distribution_point_id || '').trim();
+        if (!dpId || !isDpPermitted(auth, dpId)) {
+          return NextResponse.json(
+            { error: 'You are not authorized to save a draft for this Distribution Point.' },
+            { status: 403 }
+          );
+        }
+        rowsToUpsert.push({
+          distribution_point_id: dpId,
+          report_date: reportDate,
+          remarks: d.remarks ? String(d.remarks) : null,
+          draft_data: d.draft_data && typeof d.draft_data === 'object' ? d.draft_data : {},
+          updated_by_id: auth.userId,
+          updated_by_name: auth.userName,
+          updated_by_email: auth.userEmail || null,
+          updated_at_gmt6: gmt6DisplayNow,
+          updated_at: nowIso,
+        });
+      }
+
+      const { data: savedRows, error: upsertErr } = await supabase
+        .from('distribution_report_drafts')
+        .upsert(rowsToUpsert, { onConflict: 'distribution_point_id,report_date' })
+        .select('*');
+
+      if (upsertErr) throw upsertErr;
+
+      return NextResponse.json({
+        ok: true,
+        saved_drafts: savedRows || [],
+        saved_at_gmt6: gmt6DisplayNow,
+        saved_by_name: auth.userName,
+        message: `Draft saved (${gmt6DisplayNow}).`,
+      });
+    }
+
+    // ২. Shared DP + Date ড্রাফট ডিলিট (Discard Draft)
+    if (action === 'delete_draft') {
+      const reportDate = String(payload?.report_date || '').split('T')[0].trim();
+      const dpIds: string[] = Array.isArray(payload?.distribution_point_ids)
+        ? payload.distribution_point_ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+        : payload?.distribution_point_id
+        ? [String(payload.distribution_point_id).trim()]
+        : [];
+
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(reportDate) || dpIds.length === 0) {
+        return NextResponse.json(
+          { error: 'Valid report_date and distribution_point_id are required.' },
+          { status: 400 }
+        );
+      }
+
+      for (const dpId of dpIds) {
+        if (!isDpPermitted(auth, dpId)) {
+          return NextResponse.json(
+            { error: 'You are not authorized to discard draft for this Distribution Point.' },
+            { status: 403 }
+          );
+        }
+      }
+
+      const { error: delErr } = await supabase
+        .from('distribution_report_drafts')
+        .delete()
+        .eq('report_date', reportDate)
+        .in('distribution_point_id', dpIds);
+
+      if (delErr) throw delErr;
+
+      return NextResponse.json({
+        ok: true,
+        message: 'Saved draft discarded.',
+      });
+    }
+
+    // ৩. Auto-Fetch Jobs (শুধুমাত্র অ্যাডমিন/সুপার অ্যাডমিন)
     if (action === 'trigger_auto_fetch') {
       if (!auth.isSuperAdmin) {
         return NextResponse.json(
@@ -449,7 +593,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ২. Same-Day Duplicate Check (অনুমোদিত DP-তে সীমাবদ্ধ)
+    // ৪. Same-Day Duplicate Check (অনুমোদিত DP-তে সীমাবদ্ধ)
     if (action === 'check_same_day_duplicates') {
       const { distribution_date, dp_ids, exclude_distribution_id } = payload || {};
       if (!distribution_date || !Array.isArray(dp_ids) || dp_ids.length === 0) {
@@ -494,7 +638,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৩. Atomic Combined Save / Update (সার্ভার-ভেরিফাইড DP ও অপারেটর আইডেন্টিটি)
+    // ৫. Atomic Combined Save / Update + অটো ড্রাফট ক্লিনআপ
     if (action === 'save_distribution_batch') {
       const { distribution_date, remarks, client_request_id, groups } = payload || {};
 
@@ -505,6 +649,8 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const submittedDpIds: string[] = [];
+
       for (const g of groups) {
         const dpId = String(g?.distribution_point_id || '').trim();
         if (!dpId || !isDpPermitted(auth, dpId)) {
@@ -513,6 +659,7 @@ export async function POST(req: NextRequest) {
             { status: 403 }
           );
         }
+        submittedDpIds.push(dpId);
 
         if (g?.distribution_id) {
           const { data: existingDist } = await supabase
@@ -553,6 +700,21 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // সফল সাবমিশনের পর ওই DP + তারিখের ড্রাফট স্বয়ংক্রিয়ভাবে মুছে ফেলা
+      try {
+        const uniqueDpIds = Array.from(new Set(submittedDpIds));
+        const cleanDate = String(distribution_date).split('T')[0];
+        if (uniqueDpIds.length > 0 && /^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+          await supabase
+            .from('distribution_report_drafts')
+            .delete()
+            .eq('report_date', cleanDate)
+            .in('distribution_point_id', uniqueDpIds);
+        }
+      } catch {
+        // ড্রাফট ক্লিনআপ এরর কখনো মূল সফল সাবমিশন আটকাবে না
+      }
+
       const createdCount = Number(rpcRes?.created_count || 0);
       const updatedCount = Number(rpcRes?.updated_count || 0);
       const idempotentCount = Number(rpcRes?.idempotent_count || 0);
@@ -582,7 +744,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৪. Atomic Edit Existing Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
+    // ৬. Atomic Edit Existing Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
     if (action === 'edit_distribution') {
       const { distribution_id, distribution_date, remarks, client_request_id, items } =
         payload || {};
@@ -647,7 +809,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৫. Atomic Delete / Revert Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
+    // ৭. Atomic Delete / Revert Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
     if (action === 'delete_distribution') {
       const { distribution_id } = payload || {};
       if (!distribution_id) {

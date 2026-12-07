@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
 import DistributionHistorySection, {
@@ -24,9 +24,14 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Save,
   Send,
+  Trash2,
   XCircle,
 } from 'lucide-react';
+
+type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
 
 interface PortalItem {
   id: string;
@@ -54,6 +59,12 @@ interface ProductItem {
   is_open_stock?: boolean | null;
 }
 
+interface ManifestTypeItem {
+  id: string;
+  name: string;
+  hh_calc_mode?: HhCalcMode | null;
+}
+
 interface MasterManifest {
   id: string;
   title: string;
@@ -71,6 +82,8 @@ interface MasterManifest {
   review_status: string | null;
   report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
   source_daily_report_name: string | null;
+  hh_calc_mode?: HhCalcMode | null;
+  effective_hh_calc_mode?: HhCalcMode;
   target_total: number;
   delivered_count: number;
   pending_count: number;
@@ -112,6 +125,46 @@ interface LiveResultRow {
   updated_at?: string | null;
 }
 
+interface SavedManifestDraftOverlay {
+  manifest_id: string;
+  total_hh: string;
+  total_hh_manually_edited: boolean;
+  products: {
+    product_id: string;
+    quantity: number;
+    item_hh: number;
+    hh_manually_edited: boolean;
+  }[];
+}
+
+interface SavedDraftPayload {
+  version: 1;
+  saved_at_ms: number;
+  manifests: Record<string, SavedManifestDraftOverlay>;
+}
+
+interface SavedDraftRow {
+  id: string;
+  distribution_point_id: string;
+  report_date: string;
+  remarks: string | null;
+  draft_data: SavedDraftPayload | null;
+  updated_by_id: string | null;
+  updated_by_name: string | null;
+  updated_by_email: string | null;
+  updated_at_gmt6: string | null;
+  updated_at: string;
+}
+
+interface LocalDraftRecord {
+  distribution_point_id: string;
+  report_date: string;
+  remarks: string;
+  draft_data: SavedDraftPayload;
+  saved_at_ms: number;
+  saved_by_name: string;
+}
+
 interface DraftProductLine {
   key: string;
   product_id: string;
@@ -132,14 +185,19 @@ interface DraftManifestBlock {
   manifest_type: string | null;
   report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
   source_daily_report_name: string | null;
+  hh_calc_mode: HhCalcMode;
   valid_from: string | null;
   valid_to: string | null;
   effective_active: boolean;
   total_hh: string;
+  total_hh_manually_edited: boolean;
   prefilled_from_portal: boolean;
+  restored_from_draft: boolean;
   last_synced_at: string | null;
   products: DraftProductLine[];
 }
+
+const LOCAL_DRAFT_PREFIX = 'dp_daily_draft_v1::';
 
 const NO_SPINNER_CLS =
   '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
@@ -149,6 +207,103 @@ const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.preventDefault();
   }
 };
+
+function isValidHhCalcMode(val: any): val is HhCalcMode {
+  return val === 'max_item_hh' || val === 'sum_item_hh' || val === 'manual_required';
+}
+
+function getHhModeBadgeMeta(mode: HhCalcMode): { label: string; cls: string } {
+  if (mode === 'max_item_hh') {
+    return { label: 'Auto: MAX HH', cls: 'bg-teal-50 text-teal-800 border-teal-200' };
+  }
+  if (mode === 'manual_required') {
+    return { label: 'Manual HH Required', cls: 'bg-orange-50 text-orange-800 border-orange-300' };
+  }
+  return { label: 'Auto: SUM HH', cls: 'bg-blue-50 text-blue-800 border-blue-200' };
+}
+
+function computeAutoManifestHh(mode: HhCalcMode, lines: DraftProductLine[]): string {
+  const activeLines = lines.filter((pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0));
+  if (activeLines.length === 0) return '';
+  if (mode === 'manual_required') return '';
+  if (mode === 'max_item_hh') {
+    const maxVal = activeLines.reduce((mx, pl) => Math.max(mx, Number(pl.item_hh) || 0), 0);
+    return maxVal > 0 ? String(maxVal) : '';
+  }
+  const sumVal = activeLines.reduce((sum, pl) => sum + (Number(pl.item_hh) || 0), 0);
+  return sumVal > 0 ? String(sumVal) : '';
+}
+
+function getLocalDraftKey(dpId: string, reportDate: string): string {
+  return `${LOCAL_DRAFT_PREFIX}${dpId}::${reportDate}`;
+}
+
+function readLocalDraft(dpId: string, reportDate: string): LocalDraftRecord | null {
+  if (typeof window === 'undefined' || !dpId || !reportDate) return null;
+  try {
+    const raw = window.localStorage.getItem(getLocalDraftKey(dpId, reportDate));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.draft_data && typeof parsed.draft_data === 'object') {
+      return parsed as LocalDraftRecord;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalDraft(record: LocalDraftRecord) {
+  if (typeof window === 'undefined' || !record.distribution_point_id || !record.report_date) return;
+  try {
+    window.localStorage.setItem(
+      getLocalDraftKey(record.distribution_point_id, record.report_date),
+      JSON.stringify(record)
+    );
+  } catch {
+    // স্টোরেজ কোটা পূর্ণ হলে সাইলেন্টলি স্কিপ করবে
+  }
+}
+
+function removeLocalDraft(dpId: string, reportDate: string) {
+  if (typeof window === 'undefined' || !dpId || !reportDate) return;
+  try {
+    window.localStorage.removeItem(getLocalDraftKey(dpId, reportDate));
+  } catch {
+    // ignore
+  }
+}
+
+function serializeBlocksToDraftPayload(blocks: DraftManifestBlock[]): SavedDraftPayload {
+  const manifestsMap: Record<string, SavedManifestDraftOverlay> = {};
+  for (const b of blocks) {
+    const hasProducts = b.products.some(
+      (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+    );
+    const hasHh = b.total_hh.trim() !== '';
+    if (!hasProducts && !hasHh) continue;
+
+    manifestsMap[b.manifest_id] = {
+      manifest_id: b.manifest_id,
+      total_hh: b.total_hh,
+      total_hh_manually_edited: b.total_hh_manually_edited,
+      products: b.products
+        .filter((pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0))
+        .map((pl) => ({
+          product_id: pl.product_id,
+          quantity: pl.quantity,
+          item_hh: pl.item_hh,
+          hh_manually_edited: pl.hh_manually_edited,
+        })),
+    };
+  }
+
+  return {
+    version: 1,
+    saved_at_ms: Date.now(),
+    manifests: manifestsMap,
+  };
+}
 
 function getTodayGmt6(): string {
   const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000);
@@ -262,13 +417,14 @@ function extractAutoQuantitiesFromLiveResult(
   rules: ManifestItemRule[]
 ): {
   productQuantities: Record<string, { qty: number }>;
+  extractedTotalCount: number;
   hasData: boolean;
 } {
   const headers = Array.isArray(liveRes.headers) ? liveRes.headers : [];
   const rows = Array.isArray(liveRes.rows) ? liveRes.rows : [];
 
   if (headers.length === 0 || rows.length === 0) {
-    return { productQuantities: {}, hasData: false };
+    return { productQuantities: {}, extractedTotalCount: 0, hasData: false };
   }
 
   const totalRows = rows.filter(isTotalSummaryRow);
@@ -327,7 +483,7 @@ function extractAutoQuantitiesFromLiveResult(
         qty: colIdx >= 0 ? Math.round(colValues[colIdx] || 0) : 0,
       };
     }
-    return { productQuantities, hasData: true };
+    return { productQuantities, extractedTotalCount, hasData: true };
   }
 
   for (const rule of rules) {
@@ -335,18 +491,19 @@ function extractAutoQuantitiesFromLiveResult(
     productQuantities[rule.product_id] = { qty: Math.round(extractedTotalCount * mult) };
   }
 
-  return { productQuantities, hasData: true };
+  return { productQuantities, extractedTotalCount, hasData: true };
 }
 
 export default function UserDailyDistributionReportPage() {
-  // সার্ভার-ভেরিফাইড ইউজার ইনফো ও DP অ্যাক্সেস
   const [authUserName, setAuthUserName] = useState<string>('User');
   const [noDpAssigned, setNoDpAssigned] = useState<boolean>(false);
 
   const [loading, setLoading] = useState<boolean>(true);
+  const [fetchedForDate, setFetchedForDate] = useState<string>('');
   const [sites, setSites] = useState<PortalItem[]>([]);
   const [dps, setDps] = useState<DpItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
+  const [manifestTypes, setManifestTypes] = useState<ManifestTypeItem[]>([]);
   const [manifests, setManifests] = useState<MasterManifest[]>([]);
   const [manifestItems, setManifestItems] = useState<ManifestItemRule[]>([]);
   const [inventoryRows, setInventoryRows] = useState<InventoryRow[]>([]);
@@ -355,6 +512,7 @@ export default function UserDailyDistributionReportPage() {
   const [historyLimit, setHistoryLimit] = useState<number>(25);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState<boolean>(false);
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
+  const [savedDrafts, setSavedDrafts] = useState<SavedDraftRow[]>([]);
 
   // Workspace Selection (GMT+6 তারিখ)
   const [reportDate, setReportDate] = useState<string>('');
@@ -365,10 +523,35 @@ export default function UserDailyDistributionReportPage() {
   // Loaded Previous Report Editing Mode
   const [loadedDist, setLoadedDist] = useState<HistoryDistributionRecord | null>(null);
 
-  // Unified Draft State
+  // Unified Draft State (সবসময় LPG + NFI দুটোই থাকে, streamFilter শুধু ভিউ ফিল্টার করে)
   const [draftBlocks, setDraftBlocks] = useState<DraftManifestBlock[]>([]);
   const [draftInitializedKey, setDraftInitializedKey] = useState<string>('');
   const [manualAddManifestId, setManualAddManifestId] = useState<string>('');
+
+  // Hybrid Shared Draft (Cloud + LocalStorage) States
+  const [isUserDirty, setIsUserDirty] = useState<boolean>(false);
+  const [draftSaveState, setDraftSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>(
+    'idle'
+  );
+  const [activeDraftMeta, setActiveDraftMeta] = useState<{
+    source: 'cloud' | 'local';
+    savedAtText: string;
+    savedByName: string;
+  } | null>(null);
+  const [discardingDraft, setDiscardingDraft] = useState<boolean>(false);
+
+  const contextVersionRef = useRef<number>(0);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestDraftBlocksRef = useRef<DraftManifestBlock[]>([]);
+  const latestRemarksRef = useRef<string>('');
+
+  useEffect(() => {
+    latestDraftBlocksRef.current = draftBlocks;
+  }, [draftBlocks]);
+
+  useEffect(() => {
+    latestRemarksRef.current = remarks;
+  }, [remarks]);
 
   // Notification banner
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -387,72 +570,79 @@ export default function UserDailyDistributionReportPage() {
   const [successPopup, setSuccessPopup] = useState<ActionSuccessInfo | null>(null);
   const activeRequestIdRef = useRef<string | null>(null);
 
-  const showNotice = (type: 'ok' | 'err', text: string) => {
+  const showNotice = useCallback((type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
     setTimeout(() => setNotice(null), 6000);
-  };
+  }, []);
 
-  // GMT+6 আজকের তারিখ সেট (useEffect — Next.js 16 প্রি-রেন্ডার-সেফ)
   useEffect(() => {
     setReportDate((prev) => prev || getTodayGmt6());
   }, []);
 
-  const fetchData = async (dateOverride?: string, histLimitOverride?: number) => {
-    const targetDate = dateOverride || reportDate;
-    if (!targetDate) return;
+  const fetchData = useCallback(
+    async (dateOverride?: string, histLimitOverride?: number) => {
+      const targetDate = dateOverride || reportDate;
+      if (!targetDate) return;
 
-    try {
-      const targetHistLimit = histLimitOverride !== undefined ? histLimitOverride : historyLimit;
-      const params = new URLSearchParams({
-        date: targetDate,
-        historyLimit: String(targetHistLimit),
-      });
+      try {
+        const targetHistLimit = histLimitOverride !== undefined ? histLimitOverride : historyLimit;
+        const params = new URLSearchParams({
+          date: targetDate,
+          historyLimit: String(targetHistLimit),
+        });
 
-      const res = await fetch(`/api/dp/daily-report?${params.toString()}`, {
-        cache: 'no-store',
-      });
-      if (res.status === 401) {
-        window.location.replace('/login');
-        return;
+        const res = await fetch(`/api/dp/daily-report?${params.toString()}`, {
+          cache: 'no-store',
+        });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to load daily report data');
+
+        if (data.auth_user) {
+          setAuthUserName(data.auth_user.name || 'User');
+          setNoDpAssigned(Boolean(data.auth_user.no_dp_assigned));
+        }
+
+        const allowedDps: DpItem[] = data.distribution_points || [];
+        setSites(data.sites || []);
+        setDps(allowedDps);
+        setProducts(data.products || []);
+        setManifestTypes(data.manifest_types || []);
+        setManifests(data.manifests || []);
+        setManifestItems(data.manifest_items || []);
+        setInventoryRows(data.inventory || []);
+        setHistoryDistributions(data.history_distributions || []);
+        setTotalHistoryCount(data.total_history_count || 0);
+        setLiveResults(data.live_results || []);
+        setSavedDrafts(data.saved_drafts || []);
+        setFetchedForDate(targetDate);
+
+        if (allowedDps.length === 0) {
+          setSelectedDpId('');
+        } else {
+          setSelectedDpId((prev) =>
+            prev && allowedDps.some((d) => d.id === prev) ? prev : allowedDps[0].id
+          );
+        }
+      } catch (err: any) {
+        showNotice('err', err.message || 'Failed to load data.');
+      } finally {
+        setLoading(false);
       }
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load daily report data');
-
-      if (data.auth_user) {
-        setAuthUserName(data.auth_user.name || 'User');
-        setNoDpAssigned(Boolean(data.auth_user.no_dp_assigned));
-      }
-
-      const allowedDps: DpItem[] = data.distribution_points || [];
-      setSites(data.sites || []);
-      setDps(allowedDps);
-      setProducts(data.products || []);
-      setManifests(data.manifests || []);
-      setManifestItems(data.manifest_items || []);
-      setInventoryRows(data.inventory || []);
-      setHistoryDistributions(data.history_distributions || []);
-      setTotalHistoryCount(data.total_history_count || 0);
-      setLiveResults(data.live_results || []);
-
-      if (allowedDps.length === 0) {
-        setSelectedDpId('');
-      } else if (!selectedDpId || !allowedDps.some((d) => d.id === selectedDpId)) {
-        setSelectedDpId(allowedDps[0].id);
-      }
-    } catch (err: any) {
-      showNotice('err', err.message || 'Failed to load data.');
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [reportDate, historyLimit, showNotice]
+  );
 
   useEffect(() => {
     if (!reportDate) return;
     fetchData(reportDate, historyLimit);
   }, [reportDate]);
 
-  const callApi = async (action: string, payload?: any) => {
+  const callApi = useCallback(async (action: string, payload?: any) => {
     const res = await fetch('/api/dp/daily-report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -466,9 +656,8 @@ export default function UserDailyDistributionReportPage() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
-  };
+  }, []);
 
-  // Safe Idempotent Auto-Retry helper (2s -> 4s -> 8s)
   const callApiWithRetry = async (
     action: string,
     payload: any,
@@ -545,6 +734,17 @@ export default function UserDailyDistributionReportPage() {
   const productById = (id: string) => products.find((p) => p.id === id) || null;
   const dpNameById = (id: string | null) => dpById(id)?.name || 'Distribution Point';
 
+  const resolveManifestHhMode = (m: MasterManifest): HhCalcMode => {
+    if (isValidHhCalcMode(m.effective_hh_calc_mode)) return m.effective_hh_calc_mode;
+    if (isValidHhCalcMode(m.hh_calc_mode)) return m.hh_calc_mode;
+    const typeKey = String(m.manifest_type || '').trim().toLowerCase();
+    const matchedType = manifestTypes.find(
+      (t) => String(t.name || '').trim().toLowerCase() === typeKey
+    );
+    if (isValidHhCalcMode(matchedType?.hh_calc_mode)) return matchedType!.hh_calc_mode;
+    return 'sum_item_hh';
+  };
+
   const getWarehouseIdFor = (dpId: string, stream: 'LPG' | 'NFI'): string | null => {
     const dp = dpById(dpId);
     if (!dp) return null;
@@ -567,20 +767,77 @@ export default function UserDailyDistributionReportPage() {
     return looksLpg ? 'LPG' : 'NFI';
   };
 
-  const computeContextKey = (dpId: string, dt: string, sf: 'ALL' | 'LPG' | 'NFI') =>
-    `${dpId}|${dt}|${sf}`;
+  const computeContextKey = (dpId: string, dt: string) => `${dpId}|${dt}`;
 
-  // Build fresh draft blocks
-  const buildFreshDraftBlocks = () => {
+  // Build blocks with strict priority: Saved Draft (Cloud/Local) > GDT Live Pre-fill > Blank
+  const buildDraftBlocksForContext = (ignoreSavedDraft = false) => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
+      setActiveDraftMeta(null);
+      setIsUserDirty(false);
       return;
     }
 
+    contextVersionRef.current += 1;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+
+    // ১. ড্রাফট খোঁজা (Cloud DB + LocalStorage)
+    let chosenDraftPayload: SavedDraftPayload | null = null;
+    let chosenDraftRemarks = '';
+    let chosenMeta: { source: 'cloud' | 'local'; savedAtText: string; savedByName: string } | null =
+      null;
+    let needsCloudSyncFromLocal = false;
+
+    if (!ignoreSavedDraft) {
+      const cloudRow =
+        savedDrafts.find(
+          (d) =>
+            d.distribution_point_id === selectedDpId &&
+            String(d.report_date || '').split('T')[0] === reportDate
+        ) || null;
+      const localRow = readLocalDraft(selectedDpId, reportDate);
+
+      const cloudTimeMs = cloudRow?.updated_at ? new Date(cloudRow.updated_at).getTime() : 0;
+      const localTimeMs = localRow?.saved_at_ms || 0;
+
+      if (localRow && localTimeMs > cloudTimeMs + 2000) {
+        chosenDraftPayload = localRow.draft_data;
+        chosenDraftRemarks = localRow.remarks || '';
+        chosenMeta = {
+          source: 'local',
+          savedAtText: formatDhakaTime(new Date(localTimeMs).toISOString()),
+          savedByName: localRow.saved_by_name || authUserName,
+        };
+        needsCloudSyncFromLocal = true;
+      } else if (cloudRow && cloudRow.draft_data) {
+        chosenDraftPayload = cloudRow.draft_data;
+        chosenDraftRemarks = cloudRow.remarks || '';
+        chosenMeta = {
+          source: 'cloud',
+          savedAtText: cloudRow.updated_at_gmt6 || formatDhakaTime(cloudRow.updated_at),
+          savedByName: cloudRow.updated_by_name || 'Officer',
+        };
+      } else if (localRow) {
+        chosenDraftPayload = localRow.draft_data;
+        chosenDraftRemarks = localRow.remarks || '';
+        chosenMeta = {
+          source: 'local',
+          savedAtText: formatDhakaTime(new Date(localTimeMs).toISOString()),
+          savedByName: localRow.saved_by_name || authUserName,
+        };
+        needsCloudSyncFromLocal = true;
+      }
+    }
+
+    const draftOverlayMap = chosenDraftPayload?.manifests || {};
+    const draftManifestIds = new Set(Object.keys(draftOverlayMap));
+
     const eligibleManifests = manifests.filter((m) => {
+      if (draftManifestIds.has(m.id)) return true;
       if (m.distribution_point_id !== selectedDpId) return false;
-      const stream = detectManifestStream(m);
-      if (streamFilter !== 'ALL' && stream !== streamFilter) return false;
       if (!computeManifestActiveOnDate(m, reportDate)) return false;
       return true;
     });
@@ -598,12 +855,84 @@ export default function UserDailyDistributionReportPage() {
       return sA - sB;
     });
 
+    const hasDraft = Boolean(chosenDraftPayload);
+
     const blocks: DraftManifestBlock[] = eligibleManifests.map((m) => {
       const stream = detectManifestStream(m);
+      const hhMode = resolveManifestHhMode(m);
       const rules = manifestItems
         .filter((it) => it.manifest_id === m.id)
         .sort((a, b) => (Number(a.sort_order) || 999) - (Number(b.sort_order) || 999));
 
+      // অগ্রাধিকার ১: ড্রাফট থাকলে ড্রাফটের ডেটাই লোড হবে (GDT ওভাররাইট করবে না)
+      if (hasDraft) {
+        const savedM = draftOverlayMap[m.id];
+        const savedProds = savedM?.products || [];
+        const savedByProdId = new Map<string, SavedManifestDraftOverlay['products'][number]>();
+        for (const sp of savedProds) {
+          if (sp.product_id) savedByProdId.set(sp.product_id, sp);
+        }
+
+        const usedProdIds = new Set<string>();
+        const prodLines: DraftProductLine[] = rules.map((r, idx) => {
+          usedProdIds.add(r.product_id);
+          const sp = savedByProdId.get(r.product_id);
+          return {
+            key: `${m.id}_${r.product_id}_${idx}`,
+            product_id: r.product_id,
+            qty_per_hh: Number(r.qty_per_hh) || 1,
+            report_column_header: r.report_column_header || '',
+            quantity: sp ? Number(sp.quantity) || 0 : 0,
+            item_hh: sp ? Number(sp.item_hh) || 0 : 0,
+            hh_manually_edited: sp ? Boolean(sp.hh_manually_edited) : false,
+          };
+        });
+
+        savedProds.forEach((sp, idx) => {
+          if (sp.product_id && !usedProdIds.has(sp.product_id)) {
+            prodLines.push({
+              key: `${m.id}_draft_${sp.product_id}_${idx}`,
+              product_id: sp.product_id,
+              qty_per_hh: 1,
+              report_column_header: '',
+              quantity: Number(sp.quantity) || 0,
+              item_hh: Number(sp.item_hh) || 0,
+              hh_manually_edited: Boolean(sp.hh_manually_edited),
+            });
+          }
+        });
+
+        const savedManuallyEdited = Boolean(savedM?.total_hh_manually_edited);
+        const restoredTotalHh = savedM
+          ? savedManuallyEdited || hhMode === 'manual_required'
+            ? String(savedM.total_hh || '')
+            : savedM.total_hh || computeAutoManifestHh(hhMode, prodLines)
+          : '';
+
+        return {
+          manifest_id: m.id,
+          distribution_point_id: selectedDpId,
+          stream_type: stream,
+          title: m.title,
+          portal_site_id: m.portal_site_id,
+          portal_manifest_name: m.portal_manifest_name,
+          manifest_type: m.manifest_type,
+          report_category: m.report_category,
+          source_daily_report_name: m.source_daily_report_name,
+          hh_calc_mode: hhMode,
+          valid_from: m.valid_from,
+          valid_to: m.valid_to,
+          effective_active: true,
+          total_hh: restoredTotalHh,
+          total_hh_manually_edited: savedManuallyEdited,
+          prefilled_from_portal: false,
+          restored_from_draft: Boolean(savedM),
+          last_synced_at: null,
+          products: prodLines,
+        };
+      }
+
+      // অগ্রাধিকার ২: কোনো ড্রাফট না থাকলে আগের মতোই GDT লাইভ ডেটা প্রি-ফিল (অটো-ড্রাফট সেভ হবে না)
       const matchedLive = findLatestLiveResult(
         liveResults,
         reportDate,
@@ -626,6 +955,14 @@ export default function UserDailyDistributionReportPage() {
           };
         });
 
+        const autoHh = parsed.hasData
+          ? hhMode === 'manual_required'
+            ? parsed.extractedTotalCount > 0
+              ? String(parsed.extractedTotalCount)
+              : ''
+            : computeAutoManifestHh(hhMode, prodLines)
+          : '';
+
         return {
           manifest_id: m.id,
           distribution_point_id: selectedDpId,
@@ -636,16 +973,20 @@ export default function UserDailyDistributionReportPage() {
           manifest_type: m.manifest_type,
           report_category: m.report_category,
           source_daily_report_name: m.source_daily_report_name,
+          hh_calc_mode: hhMode,
           valid_from: m.valid_from,
           valid_to: m.valid_to,
           effective_active: true,
-          total_hh: '',
+          total_hh: autoHh,
+          total_hh_manually_edited: false,
           prefilled_from_portal: parsed.hasData,
+          restored_from_draft: false,
           last_synced_at: matchedLive.updated_at || matchedLive.created_at,
           products: prodLines,
         };
       }
 
+      // অগ্রাধিকার ৩: খালি ড্রাফট
       const prodLines: DraftProductLine[] = rules.map((r, idx) => ({
         key: `${m.id}_${r.product_id}_${idx}`,
         product_id: r.product_id,
@@ -666,23 +1007,170 @@ export default function UserDailyDistributionReportPage() {
         manifest_type: m.manifest_type,
         report_category: m.report_category,
         source_daily_report_name: m.source_daily_report_name,
+        hh_calc_mode: hhMode,
         valid_from: m.valid_from,
         valid_to: m.valid_to,
         effective_active: true,
         total_hh: '',
+        total_hh_manually_edited: false,
         prefilled_from_portal: false,
+        restored_from_draft: false,
         last_synced_at: null,
         products: prodLines,
       };
     });
 
     setDraftBlocks(blocks);
+    setRemarks(hasDraft ? chosenDraftRemarks : '');
+    setActiveDraftMeta(chosenMeta);
+    setDraftSaveState(chosenMeta ? 'saved' : 'idle');
+    setIsUserDirty(needsCloudSyncFromLocal);
+  };
+
+  // Save Draft to Cloud DB + LocalStorage
+  const persistDraftNow = useCallback(
+    async (manualTrigger = false) => {
+      if (loadedDist || !selectedDpId || !reportDate) return;
+      const versionAtStart = contextVersionRef.current;
+      const payloadData = serializeBlocksToDraftPayload(latestDraftBlocksRef.current);
+      const currentRemarks = latestRemarksRef.current;
+
+      writeLocalDraft({
+        distribution_point_id: selectedDpId,
+        report_date: reportDate,
+        remarks: currentRemarks,
+        draft_data: payloadData,
+        saved_at_ms: payloadData.saved_at_ms,
+        saved_by_name: authUserName,
+      });
+
+      setDraftSaveState('saving');
+      try {
+        const res = await callApi('save_draft', {
+          report_date: reportDate,
+          distribution_point_id: selectedDpId,
+          remarks: currentRemarks,
+          draft_data: payloadData,
+        });
+
+        if (versionAtStart !== contextVersionRef.current) return;
+
+        const savedAtText = res.saved_at_gmt6 || formatDhakaTime(new Date().toISOString());
+        const savedByName = res.saved_by_name || authUserName;
+
+        setActiveDraftMeta({
+          source: 'cloud',
+          savedAtText,
+          savedByName,
+        });
+        setDraftSaveState('saved');
+        setIsUserDirty(false);
+
+        if (Array.isArray(res.saved_drafts) && res.saved_drafts.length > 0) {
+          const updatedRow = res.saved_drafts[0] as SavedDraftRow;
+          setSavedDrafts((prev) => {
+            const others = prev.filter(
+              (d) =>
+                !(
+                  d.distribution_point_id === updatedRow.distribution_point_id &&
+                  String(d.report_date).split('T')[0] ===
+                    String(updatedRow.report_date).split('T')[0]
+                )
+            );
+            return [...others, updatedRow];
+          });
+        }
+
+        if (manualTrigger) {
+          showNotice('ok', `Draft saved to cloud (${savedAtText}).`);
+        }
+      } catch (err: any) {
+        if (versionAtStart !== contextVersionRef.current) return;
+        setDraftSaveState('error');
+        setActiveDraftMeta({
+          source: 'local',
+          savedAtText: formatDhakaTime(new Date().toISOString()),
+          savedByName: authUserName,
+        });
+        if (manualTrigger) {
+          showNotice(
+            'err',
+            `Cloud draft save failed (saved locally in browser): ${err?.message || 'Network error'}`
+          );
+        }
+      }
+    },
+    [loadedDist, selectedDpId, reportDate, authUserName, callApi, showNotice]
+  );
+
+  // Debounced Auto-Save (শুধুমাত্র ইউজার টাইপ/পরিবর্তন করলে — GDT প্রি-ফিল থেকে নয়)
+  useEffect(() => {
+    if (!isUserDirty || loadedDist || !selectedDpId || !reportDate) return;
+
+    // ব্রাউজার ক্র্যাশ/অফলাইন সুরক্ষার জন্য তাৎক্ষণিক লোকাল ব্যাকআপ
+    const payloadData = serializeBlocksToDraftPayload(draftBlocks);
+    writeLocalDraft({
+      distribution_point_id: selectedDpId,
+      report_date: reportDate,
+      remarks,
+      draft_data: payloadData,
+      saved_at_ms: payloadData.saved_at_ms,
+      saved_by_name: authUserName,
+    });
+
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    autosaveTimerRef.current = setTimeout(() => {
+      persistDraftNow(false);
+    }, 2500);
+
+    return () => {
+      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    };
+  }, [draftBlocks, remarks, isUserDirty, loadedDist, selectedDpId, reportDate, authUserName, persistDraftNow]);
+
+  // Discard Saved Draft (Cloud + Local) & Restore Fresh / GDT State
+  const handleDiscardDraft = async () => {
+    if (!selectedDpId || !reportDate) return;
+    setDiscardingDraft(true);
+    try {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      removeLocalDraft(selectedDpId, reportDate);
+      await callApi('delete_draft', {
+        report_date: reportDate,
+        distribution_point_id: selectedDpId,
+      });
+
+      setSavedDrafts((prev) =>
+        prev.filter(
+          (d) =>
+            !(
+              d.distribution_point_id === selectedDpId &&
+              String(d.report_date).split('T')[0] === reportDate
+            )
+        )
+      );
+      buildDraftBlocksForContext(true);
+      showNotice('ok', 'Saved draft discarded. Restored fresh / synced portal inputs.');
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to discard draft.');
+    } finally {
+      setDiscardingDraft(false);
+    }
   };
 
   // Load a saved previous report for Full Manifest Edit
   const handleLoadPreviousReport = (dist: HistoryDistributionRecord) => {
     const dpId = dist.distribution_points?.id || dist.distribution_point_id;
     const distDateStr = String(dist.distribution_date || '').split('T')[0];
+
+    contextVersionRef.current += 1;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
 
     const savedItemsByManifest = new Map<string, typeof dist.distribution_items>();
     for (const it of dist.distribution_items || []) {
@@ -717,6 +1205,7 @@ export default function UserDailyDistributionReportPage() {
     for (const masterM of dpManifests) {
       handledManifestIds.add(masterM.id);
       const stream = detectManifestStream(masterM);
+      const hhMode = resolveManifestHhMode(masterM);
       const rules = manifestItems
         .filter((r) => r.manifest_id === masterM.id)
         .sort((a, b) => (Number(a.sort_order) || 999) - (Number(b.sort_order) || 999));
@@ -764,6 +1253,11 @@ export default function UserDailyDistributionReportPage() {
         }
       });
 
+      const autoFromLoaded = computeAutoManifestHh(hhMode, prodLines);
+      const savedHhStr = savedManifestHhRow
+        ? String(savedManifestHhRow.manifest_total_hh)
+        : autoFromLoaded;
+
       loadedBlocks.push({
         manifest_id: masterM.id,
         distribution_point_id: dpId,
@@ -774,11 +1268,16 @@ export default function UserDailyDistributionReportPage() {
         manifest_type: masterM.manifest_type,
         report_category: masterM.report_category,
         source_daily_report_name: masterM.source_daily_report_name,
+        hh_calc_mode: hhMode,
         valid_from: masterM.valid_from,
         valid_to: masterM.valid_to,
         effective_active: computeManifestActiveOnDate(masterM, distDateStr),
-        total_hh: savedManifestHhRow ? String(savedManifestHhRow.manifest_total_hh) : '',
+        total_hh: savedHhStr,
+        total_hh_manually_edited: Boolean(
+          savedManifestHhRow && savedHhStr !== autoFromLoaded
+        ),
         prefilled_from_portal: false,
+        restored_from_draft: false,
         last_synced_at: null,
         products: prodLines,
       });
@@ -791,6 +1290,19 @@ export default function UserDailyDistributionReportPage() {
       );
       const firstProdType = String(items[0]?.products?.product_type || '').toLowerCase();
       const stream: 'LPG' | 'NFI' = firstProdType.includes('lpg') ? 'LPG' : 'NFI';
+      const prodLines: DraftProductLine[] = items.map((si, idx) => {
+        const qty = Number(si.quantity) || 0;
+        const itemHh = Number(si.total_hh) || 0;
+        return {
+          key: `${mId}_${si.product_id}_${idx}`,
+          product_id: si.product_id,
+          qty_per_hh: 1,
+          report_column_header: '',
+          quantity: qty,
+          item_hh: itemHh,
+          hh_manually_edited: itemHh !== qty,
+        };
+      });
 
       loadedBlocks.push({
         manifest_id: mId,
@@ -802,33 +1314,29 @@ export default function UserDailyDistributionReportPage() {
         manifest_type: null,
         report_category: 'manual_only',
         source_daily_report_name: null,
+        hh_calc_mode: 'sum_item_hh',
         valid_from: null,
         valid_to: null,
         effective_active: true,
-        total_hh: savedManifestHhRow ? String(savedManifestHhRow.manifest_total_hh) : '',
+        total_hh: savedManifestHhRow
+          ? String(savedManifestHhRow.manifest_total_hh)
+          : computeAutoManifestHh('sum_item_hh', prodLines),
+        total_hh_manually_edited: Boolean(savedManifestHhRow),
         prefilled_from_portal: false,
+        restored_from_draft: false,
         last_synced_at: null,
-        products: items.map((si, idx) => {
-          const qty = Number(si.quantity) || 0;
-          const itemHh = Number(si.total_hh) || 0;
-          return {
-            key: `${mId}_${si.product_id}_${idx}`,
-            product_id: si.product_id,
-            qty_per_hh: 1,
-            report_column_header: '',
-            quantity: qty,
-            item_hh: itemHh,
-            hh_manually_edited: itemHh !== qty,
-          };
-        }),
+        products: prodLines,
       });
     }
 
-    const nextKey = computeContextKey(dpId, distDateStr, 'ALL');
+    const nextKey = computeContextKey(dpId, distDateStr);
     activeRequestIdRef.current = null;
     setSubmitStatusText('');
     setSubmitErrorText('');
     setDuplicateWarningOpen(false);
+    setIsUserDirty(false);
+    setActiveDraftMeta(null);
+    setDraftSaveState('idle');
     setSelectedDpId(dpId);
     setReportDate(distDateStr);
     setStreamFilter('ALL');
@@ -852,27 +1360,52 @@ export default function UserDailyDistributionReportPage() {
     setSubmitErrorText('');
     setLoadedDist(null);
     setRemarks('');
+    setIsUserDirty(false);
     setDraftInitializedKey('');
     showNotice('ok', 'Switched back to New Report Draft mode.');
   };
 
-  const currentContextKey = computeContextKey(selectedDpId, reportDate, streamFilter);
+  const currentContextKey = computeContextKey(selectedDpId, reportDate);
 
   useEffect(() => {
-    if (!loading && selectedDpId && reportDate && currentContextKey !== draftInitializedKey) {
+    if (
+      !loading &&
+      selectedDpId &&
+      reportDate &&
+      fetchedForDate === reportDate &&
+      currentContextKey !== draftInitializedKey
+    ) {
       setLoadedDist(null);
-      setRemarks('');
-      buildFreshDraftBlocks();
+      buildDraftBlocksForContext(false);
       setDraftInitializedKey(currentContextKey);
     }
-  }, [loading, currentContextKey, manifests, liveResults]);
+  }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, savedDrafts]);
 
-  // Input Handlers
+  // Input Handlers (সব ইউজার এডিটে isUserDirty = true হবে এবং অটো-HH আপডেট হবে)
   const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
     const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
-      prev.map((b) => (b.manifest_id === manifestId ? { ...b, total_hh: cleaned } : b))
+      prev.map((b) =>
+        b.manifest_id === manifestId
+          ? { ...b, total_hh: cleaned, total_hh_manually_edited: true }
+          : b
+      )
     );
+    if (!loadedDist) setIsUserDirty(true);
+  };
+
+  const resetBlockTotalHhToAuto = (manifestId: string) => {
+    setDraftBlocks((prev) =>
+      prev.map((b) => {
+        if (b.manifest_id !== manifestId) return b;
+        return {
+          ...b,
+          total_hh: computeAutoManifestHh(b.hh_calc_mode, b.products),
+          total_hh_manually_edited: false,
+        };
+      })
+    );
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   const updateProductLine = (
@@ -883,12 +1416,31 @@ export default function UserDailyDistributionReportPage() {
     setDraftBlocks((prev) =>
       prev.map((b) => {
         if (b.manifest_id !== manifestId) return b;
+        const nextProducts = b.products.map((pl) =>
+          pl.key === lineKey ? { ...pl, ...patch } : pl
+        );
+        const hasAnyActive = nextProducts.some(
+          (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+        );
+        let nextTotalHh = b.total_hh;
+        let nextManualFlag = b.total_hh_manually_edited;
+
+        if (!hasAnyActive) {
+          nextTotalHh = '';
+          nextManualFlag = false;
+        } else if (!b.total_hh_manually_edited && b.hh_calc_mode !== 'manual_required') {
+          nextTotalHh = computeAutoManifestHh(b.hh_calc_mode, nextProducts);
+        }
+
         return {
           ...b,
-          products: b.products.map((pl) => (pl.key === lineKey ? { ...pl, ...patch } : pl)),
+          total_hh: nextTotalHh,
+          total_hh_manually_edited: nextManualFlag,
+          products: nextProducts,
         };
       })
     );
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   const handleProductQtyChange = (manifestId: string, pl: DraftProductLine, rawVal: string) => {
@@ -931,6 +1483,7 @@ export default function UserDailyDistributionReportPage() {
         };
       })
     );
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   const handleAddManualManifestBlock = () => {
@@ -957,11 +1510,14 @@ export default function UserDailyDistributionReportPage() {
         manifest_type: m.manifest_type,
         report_category: m.report_category,
         source_daily_report_name: m.source_daily_report_name,
+        hh_calc_mode: resolveManifestHhMode(m),
         valid_from: m.valid_from,
         valid_to: m.valid_to,
         effective_active: computeManifestActiveOnDate(m, reportDate),
         total_hh: '',
+        total_hh_manually_edited: false,
         prefilled_from_portal: false,
+        restored_from_draft: false,
         last_synced_at: null,
         products: rules.map((r, idx) => ({
           key: `${m.id}_${r.product_id}_${idx}`,
@@ -975,6 +1531,7 @@ export default function UserDailyDistributionReportPage() {
       },
     ]);
     setManualAddManifestId('');
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   // --- LIVE WAREHOUSE STOCK LOOKUP ---
@@ -1011,6 +1568,23 @@ export default function UserDailyDistributionReportPage() {
         : 0;
     return { whId, available: currentStock + prevAddedBack, isOpenStock: false };
   };
+
+  // Mandatory Manifest Total HH Validation
+  const missingHhBlocks = useMemo(() => {
+    return draftBlocks.filter((b) => {
+      const hasActiveLine = b.products.some(
+        (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+      );
+      if (!hasActiveLine) return false;
+      const parsed = parseInt(b.total_hh.trim(), 10);
+      return !Number.isFinite(parsed) || parsed <= 0;
+    });
+  }, [draftBlocks]);
+
+  const visibleDraftBlocks = useMemo(() => {
+    if (streamFilter === 'ALL') return draftBlocks;
+    return draftBlocks.filter((b) => b.stream_type === streamFilter);
+  }, [draftBlocks, streamFilter]);
 
   // Product Totals vs Warehouse Stock
   const productSummaryList = (() => {
@@ -1155,7 +1729,6 @@ export default function UserDailyDistributionReportPage() {
 
   const totalLinesToSave = saveGroups.reduce((acc, g) => acc + g.items.length, 0);
 
-  // Same-date reports for this assigned DP
   const reportsOnSelectedDate = historyDistributions.filter(
     (h) => String(h.distribution_date || '').split('T')[0] === reportDate
   );
@@ -1166,10 +1739,30 @@ export default function UserDailyDistributionReportPage() {
 
   const prefilledCount = draftBlocks.filter((b) => b.prefilled_from_portal).length;
 
-  // Step 1 on Submit: Duplicate Check -> Duplicate Warning OR Review Popup
+  // Step 1 on Submit: Mandatory Manifest Total HH Check -> Duplicate Check -> Review Popup
   const handleInitiateSubmit = async () => {
     if (saveGroups.length === 0 || !reportDate) {
       showNotice('err', 'Enter at least one product quantity or HH before submitting.');
+      return;
+    }
+
+    if (missingHhBlocks.length > 0) {
+      const firstMissing = missingHhBlocks[0];
+      if (streamFilter !== 'ALL' && firstMissing.stream_type !== streamFilter) {
+        setStreamFilter('ALL');
+      }
+      showNotice(
+        'err',
+        `Manifest Total HH is required for ${missingHhBlocks.length} manifest(s): ${missingHhBlocks
+          .map((m) => m.title)
+          .slice(0, 2)
+          .join(', ')}${missingHhBlocks.length > 2 ? '...' : ''}`
+      );
+      setTimeout(() => {
+        document
+          .getElementById(`manifest-block-${firstMissing.manifest_id}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 100);
       return;
     }
 
@@ -1208,7 +1801,7 @@ export default function UserDailyDistributionReportPage() {
     setReviewModalOpen(true);
   };
 
-  // Step 2: Confirm & Submit via Atomic RPC + Auto-Retry + Big Green Tick Popup
+  // Step 2: Confirm & Submit via Atomic RPC + Auto-Retry + Clear Draft
   const handleConfirmSubmitReport = async () => {
     if (saveGroups.length === 0 || !reportDate) return;
     setSavingReport(true);
@@ -1221,6 +1814,7 @@ export default function UserDailyDistributionReportPage() {
     const reqId = activeRequestIdRef.current;
     const wasUpdatingLoaded = saveGroups.some((g) => Boolean(g.distribution_id));
     const submittedDateCopy = reportDate;
+    const submittedDpCopy = selectedDpId;
 
     try {
       const res = await callApiWithRetry(
@@ -1246,6 +1840,13 @@ export default function UserDailyDistributionReportPage() {
         (statusMsg) => setSubmitStatusText(statusMsg)
       );
 
+      // সাবমিশন সফল -> লোকাল ড্রাফটও ক্লিয়ার করা
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      removeLocalDraft(submittedDpCopy, submittedDateCopy);
+
       activeRequestIdRef.current = null;
       setSubmitStatusText('');
       setSubmitErrorText('');
@@ -1254,6 +1855,9 @@ export default function UserDailyDistributionReportPage() {
       setDuplicateExistingReports([]);
       setIsAdditionalConfirmed(false);
       setLoadedDist(null);
+      setIsUserDirty(false);
+      setActiveDraftMeta(null);
+      setDraftSaveState('idle');
       setRemarks('');
 
       await fetchData(reportDate, historyLimit);
@@ -1372,7 +1976,7 @@ export default function UserDailyDistributionReportPage() {
       '',
     ];
 
-    for (const b of draftBlocks) {
+    for (const b of visibleDraftBlocks) {
       const nonZero = b.products.filter((p) => p.product_id && (p.quantity > 0 || p.item_hh > 0));
       if (nonZero.length === 0) continue;
       const optHh = b.total_hh.trim() ? ` | Manifest HH: ${b.total_hh.trim()}` : '';
@@ -1472,8 +2076,8 @@ export default function UserDailyDistributionReportPage() {
                 Daily Distribution Report
               </h1>
               <p className="text-[11px] text-indigo-200/85 font-semibold truncate">
-                Submit combined LPG &amp; NFI daily distribution quantities for your assigned DP
-                (GMT+6)
+                Submit combined LPG &amp; NFI daily distribution with dynamic Manifest HH &amp;
+                shared cloud draft (GMT+6)
               </p>
             </div>
           </div>
@@ -1494,9 +2098,8 @@ export default function UserDailyDistributionReportPage() {
       </header>
 
       <div className="w-full max-w-[1680px] mx-auto p-3.5 sm:p-5 space-y-5">
-        {/* Spacious 2-Row Top Control Bar (Zero Date Picker Congestion) */}
+        {/* Spacious 2-Row Top Control Bar */}
         <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
-          {/* Row 1: Assigned DP (7 cols) + Spacious SportyDatePicker (5 cols) */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
             <div className="lg:col-span-7">
               <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
@@ -1531,7 +2134,6 @@ export default function UserDailyDistributionReportPage() {
             </div>
           </div>
 
-          {/* Row 2: Stream View Filter + Counts + Refresh */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-3">
               <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">
@@ -1575,7 +2177,28 @@ export default function UserDailyDistributionReportPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              {prefilledCount > 0 && !loadedDist && (
+              {!loadedDist && draftSaveState === 'saving' && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold">
+                  <Loader2 size={12} className="animate-spin" />
+                  <span>Saving Draft...</span>
+                </span>
+              )}
+              {!loadedDist && activeDraftMeta && draftSaveState !== 'saving' && (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border font-bold ${
+                    activeDraftMeta.source === 'cloud'
+                      ? 'bg-sky-50 text-sky-900 border-sky-200'
+                      : 'bg-amber-50 text-amber-900 border-amber-300'
+                  }`}
+                >
+                  <Save size={12} />
+                  <span>
+                    {activeDraftMeta.source === 'cloud' ? 'Shared Draft Saved' : 'Local Backup'}:{' '}
+                    {activeDraftMeta.savedAtText} ({activeDraftMeta.savedByName})
+                  </span>
+                </span>
+              )}
+              {prefilledCount > 0 && !loadedDist && !activeDraftMeta && (
                 <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
                   <CheckCircle2 size={13} className="text-emerald-600" />
                   <span>
@@ -1610,6 +2233,47 @@ export default function UserDailyDistributionReportPage() {
           </div>
         ) : (
           <>
+            {/* Saved Shared Draft Recovery Banner */}
+            {!loadedDist && activeDraftMeta && (
+              <div className="bg-sky-50 border-2 border-sky-300 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs shadow-xs">
+                <div className="flex items-start sm:items-center gap-2.5 text-sky-950">
+                  <span className="w-8 h-8 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0">
+                    <Save size={15} />
+                  </span>
+                  <div>
+                    <p className="font-black text-sky-950">
+                      Shared Draft Active for {selectedDp?.name} ({formatDisplayDate(reportDate)})
+                    </p>
+                    <p className="text-sky-800 font-semibold mt-0.5">
+                      Last saved by <strong>{activeDraftMeta.savedByName}</strong> at{' '}
+                      <strong>{activeDraftMeta.savedAtText}</strong>. Draft takes priority over GDT
+                      auto-fill until submitted or discarded.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => persistDraftNow(true)}
+                    disabled={draftSaveState === 'saving'}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-extrabold text-xs disabled:opacity-50 cursor-pointer"
+                  >
+                    <Save size={12} />
+                    <span>{draftSaveState === 'saving' ? 'Saving...' : 'Save Now'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDiscardDraft}
+                    disabled={discardingDraft}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-700 hover:bg-rose-50 font-extrabold text-xs disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 size={12} />
+                    <span>{discardingDraft ? 'Discarding...' : 'Discard Draft'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Editing Loaded Report Banner OR High-Visibility Duplicate Report Alert Banner */}
             {loadedDist ? (
               <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white rounded-2xl px-5 py-4 shadow-lg border-2 border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1715,7 +2379,8 @@ export default function UserDailyDistributionReportPage() {
                   <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <span className="text-xs sm:text-sm font-black text-slate-900">
-                        Active Manifests ({draftBlocks.length}) — {selectedDp?.name || 'Select DP'}{' '}
+                        Active Manifests ({visibleDraftBlocks.length}) —{' '}
+                        {selectedDp?.name || 'Select DP'}{' '}
                         <span className="text-slate-500 font-bold">
                           ({streamFilter === 'ALL' ? 'LPG + NFI Combined' : streamFilter})
                         </span>
@@ -1765,14 +2430,15 @@ export default function UserDailyDistributionReportPage() {
                     </div>
                   </div>
 
-                  {draftBlocks.length === 0 ? (
+                  {visibleDraftBlocks.length === 0 ? (
                     <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-3 shadow-sm">
                       <p className="text-sm font-bold text-slate-700">
                         No active manifests found for {selectedDp?.name || 'this DP'} on{' '}
                         {formatDisplayDate(reportDate)}
                       </p>
                       <p className="text-xs text-slate-500">
-                        Check the selected date above or create a new manifest for this DP.
+                        Check the selected date/stream filter above or create a new manifest for
+                        this DP.
                       </p>
                       <div>
                         <Link
@@ -1785,22 +2451,39 @@ export default function UserDailyDistributionReportPage() {
                       </div>
                     </div>
                   ) : (
-                    draftBlocks.map((block, idx) => {
+                    visibleDraftBlocks.map((block, idx) => {
                       const isLpg = block.stream_type === 'LPG';
+                      const hhBadge = getHhModeBadgeMeta(block.hh_calc_mode);
+                      const hasActiveLine = block.products.some(
+                        (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+                      );
+                      const parsedHh = parseInt(block.total_hh.trim(), 10);
+                      const isMissingRequiredHh =
+                        hasActiveLine && (!Number.isFinite(parsedHh) || parsedHh <= 0);
+
                       return (
                         <div
+                          id={`manifest-block-${block.manifest_id}`}
                           key={block.manifest_id}
                           className={`bg-white rounded-2xl border overflow-hidden shadow-sm border-l-4 ${
                             isLpg ? 'border-l-indigo-600' : 'border-l-emerald-600'
                           } ${
-                            block.prefilled_from_portal
+                            isMissingRequiredHh
+                              ? 'border-rose-400 ring-2 ring-rose-100'
+                              : block.restored_from_draft
+                              ? 'border-sky-300'
+                              : block.prefilled_from_portal
                               ? 'border-emerald-300'
                               : 'border-slate-200'
                           }`}
                         >
                           <div
                             className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
-                              block.prefilled_from_portal
+                              isMissingRequiredHh
+                                ? 'bg-rose-50/50 border-rose-200'
+                                : block.restored_from_draft
+                                ? 'bg-sky-50/40 border-sky-200'
+                                : block.prefilled_from_portal
                                 ? 'bg-emerald-50/40 border-emerald-200'
                                 : 'bg-slate-50 border-slate-200'
                             }`}
@@ -1822,7 +2505,17 @@ export default function UserDailyDistributionReportPage() {
                                     {block.manifest_type}
                                   </span>
                                 )}
-                                {block.prefilled_from_portal && (
+                                <span
+                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${hhBadge.cls}`}
+                                >
+                                  {hhBadge.label}
+                                </span>
+                                {block.restored_from_draft && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800">
+                                    💾 From Draft
+                                  </span>
+                                )}
+                                {block.prefilled_from_portal && !block.restored_from_draft && (
                                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
                                     ✓ Data Synced ({formatDhakaTime(block.last_synced_at)})
                                   </span>
@@ -1833,26 +2526,74 @@ export default function UserDailyDistributionReportPage() {
                               </h3>
                             </div>
 
-                            <div
-                              className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-xl px-3 py-1.5"
-                              title="Optional manifest-level Total HH. Does not change product quantities."
-                            >
-                              <label className="text-xs font-bold text-slate-600">
-                                Total HH:
-                              </label>
-                              <input
-                                type="number"
-                                inputMode="numeric"
-                                min={0}
-                                value={block.total_hh}
-                                placeholder="Optional"
-                                onWheel={(e) => e.currentTarget.blur()}
-                                onKeyDown={preventArrowKeyStep}
-                                onChange={(e) =>
-                                  updateBlockTotalHh(block.manifest_id, e.target.value)
-                                }
-                                className={`w-20 text-right font-extrabold text-sm text-indigo-700 placeholder:text-slate-300 placeholder:font-normal focus:outline-none ${NO_SPINNER_CLS}`}
-                              />
+                            {/* Dynamic & Mandatory Manifest Total HH Input */}
+                            <div className="flex flex-col items-end gap-1 shrink-0">
+                              <div
+                                className={`flex items-center gap-2 rounded-xl px-3 py-1.5 border-2 transition ${
+                                  isMissingRequiredHh
+                                    ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-200'
+                                    : block.hh_calc_mode === 'manual_required' && !block.total_hh
+                                    ? 'bg-amber-50 border-amber-400'
+                                    : block.total_hh_manually_edited
+                                    ? 'bg-indigo-50 border-indigo-400'
+                                    : 'bg-white border-slate-300'
+                                }`}
+                                title="Manifest-level Total HH (required whenever distributed quantity > 0)"
+                              >
+                                <label
+                                  className={`text-xs font-black ${
+                                    isMissingRequiredHh ? 'text-rose-700' : 'text-slate-700'
+                                  }`}
+                                >
+                                  Total HH{hasActiveLine ? ' *' : ''}:
+                                </label>
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={0}
+                                  value={block.total_hh}
+                                  placeholder={
+                                    hasActiveLine
+                                      ? 'Required'
+                                      : block.hh_calc_mode === 'manual_required'
+                                      ? 'Manual'
+                                      : 'Auto'
+                                  }
+                                  onWheel={(e) => e.currentTarget.blur()}
+                                  onKeyDown={preventArrowKeyStep}
+                                  onChange={(e) =>
+                                    updateBlockTotalHh(block.manifest_id, e.target.value)
+                                  }
+                                  className={`w-20 text-right font-black text-sm focus:outline-none bg-transparent ${NO_SPINNER_CLS} ${
+                                    isMissingRequiredHh
+                                      ? 'text-rose-700 placeholder:text-rose-400'
+                                      : 'text-indigo-700 placeholder:text-slate-300 placeholder:font-semibold'
+                                  }`}
+                                />
+                                {block.hh_calc_mode !== 'manual_required' &&
+                                  block.total_hh_manually_edited && (
+                                    <button
+                                      type="button"
+                                      onClick={() => resetBlockTotalHhToAuto(block.manifest_id)}
+                                      className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-0.5 cursor-pointer"
+                                      title="Restore automatic HH calculation"
+                                    >
+                                      <RotateCcw size={10} />
+                                      <span>Auto</span>
+                                    </button>
+                                  )}
+                              </div>
+
+                              {isMissingRequiredHh && (
+                                <span className="text-[10px] font-black text-rose-600">
+                                  ⚠ Enter Manifest Total HH before submit
+                                </span>
+                              )}
+                              {!isMissingRequiredHh && block.total_hh_manually_edited && (
+                                <span className="text-[10px] font-bold text-indigo-700">
+                                  Manual override active
+                                </span>
+                              )}
                             </div>
                           </div>
 
@@ -2011,14 +2752,17 @@ export default function UserDailyDistributionReportPage() {
                     <textarea
                       rows={2}
                       value={remarks}
-                      onChange={(e) => setRemarks(e.target.value)}
+                      onChange={(e) => {
+                        setRemarks(e.target.value);
+                        if (!loadedDist) setIsUserDirty(true);
+                      }}
                       placeholder="Add any field remarks or notes..."
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs outline-none focus:border-indigo-500"
                     />
                   </div>
                 </div>
 
-                {/* RIGHT (4 cols): Stock Check Summary + Load Previous Report */}
+                {/* RIGHT (4 cols): Stock Check Summary + Save Draft + Load Previous Report */}
                 <div className="xl:col-span-4 space-y-4">
                   <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                     <div className="p-4 bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 text-white space-y-1">
@@ -2033,6 +2777,18 @@ export default function UserDailyDistributionReportPage() {
                     </div>
 
                     <div className="p-4 space-y-4">
+                      {missingHhBlocks.length > 0 && (
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
+                          <p className="font-extrabold">
+                            ⚠ Manifest Total HH Missing ({missingHhBlocks.length})
+                          </p>
+                          <p className="text-[11px]">
+                            Enter <strong>Total HH</strong> for:{' '}
+                            {missingHhBlocks.map((m) => m.title).join(', ')}
+                          </p>
+                        </div>
+                      )}
+
                       {stockShortages.length > 0 && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
                           <p className="font-extrabold">
@@ -2130,15 +2886,50 @@ export default function UserDailyDistributionReportPage() {
                           </span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={handleCopyWhatsAppSummary}
-                          disabled={saveGroups.length === 0}
-                          className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <Copy size={13} />
-                          <span>Copy WhatsApp EOD Summary</span>
-                        </button>
+                        {!loadedDist && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => persistDraftNow(true)}
+                              disabled={
+                                draftSaveState === 'saving' ||
+                                (saveGroups.length === 0 && !remarks.trim())
+                              }
+                              className="py-2 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-900 text-xs font-extrabold disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              {draftSaveState === 'saving' ? (
+                                <Loader2 size={13} className="animate-spin" />
+                              ) : (
+                                <Save size={13} />
+                              )}
+                              <span>
+                                {draftSaveState === 'saving' ? 'Saving...' : 'Save Draft'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={handleCopyWhatsAppSummary}
+                              disabled={saveGroups.length === 0}
+                              className="py-2 px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <Copy size={13} />
+                              <span>WhatsApp EOD</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {loadedDist && (
+                          <button
+                            type="button"
+                            onClick={handleCopyWhatsAppSummary}
+                            disabled={saveGroups.length === 0}
+                            className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Copy size={13} />
+                            <span>Copy WhatsApp EOD Summary</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>

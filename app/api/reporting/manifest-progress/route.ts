@@ -7,6 +7,12 @@ export const maxDuration = 60;
 
 const GLOBAL_SETTINGS_ID = 'manifest_progress_report';
 
+type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
+
+function isValidHhCalcMode(val: any): val is HhCalcMode {
+  return val === 'max_item_hh' || val === 'sum_item_hh' || val === 'manual_required';
+}
+
 const MONTH_NAME_TO_NUM: Record<string, string> = {
   jan: '01',
   january: '01',
@@ -63,33 +69,213 @@ function normalizeMonthKey(raw: any): string {
   const s = String(raw || '').trim();
   if (!s) return '';
 
-  // Format: YYYY-MM or YYYY-MM-DD
   const isoMatch = s.match(/^(\d{4})-(\d{1,2})/);
-  if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}`;
-  }
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}`;
 
-  // Format: "Dec 2026", "December 2026", "Dec-2026"
   const wordMatch = s.match(/^([A-Za-z]+)[\s-]+(\d{4})$/);
   if (wordMatch) {
     const mNum = MONTH_NAME_TO_NUM[wordMatch[1].toLowerCase()];
     if (mNum) return `${wordMatch[2]}-${mNum}`;
   }
 
-  // Format: "2026 Dec"
   const revWordMatch = s.match(/^(\d{4})[\s-]+([A-Za-z]+)$/);
   if (revWordMatch) {
     const mNum = MONTH_NAME_TO_NUM[revWordMatch[2].toLowerCase()];
     if (mNum) return `${revWordMatch[1]}-${mNum}`;
   }
 
-  // Format: "12/2026" or "12-2026"
   const slashMatch = s.match(/^(\d{1,2})[/-](\d{4})$/);
-  if (slashMatch) {
-    return `${slashMatch[2]}-${slashMatch[1].padStart(2, '0')}`;
-  }
+  if (slashMatch) return `${slashMatch[2]}-${slashMatch[1].padStart(2, '0')}`;
 
   return '';
+}
+
+function formatAchievementPct(achieved: number, target: number): string {
+  if (target > 0) return `${((achieved / target) * 100).toFixed(2)}%`;
+  if (achieved > 0) return '100.00%';
+  return '0.00%';
+}
+
+function isRefillSectionType(val?: string | null): boolean {
+  return String(val || '').toLowerCase().includes('refill');
+}
+
+// নির্বাচিত ডেট রেঞ্জ [fromDate, toDate]-এর মধ্যে ম্যানিফেস্টটি অ্যাক্টিভ কি না যাচাই
+function isManifestActiveInRange(m: any, fromDate: string, toDate: string): boolean {
+  if (m.status_override === 'force_active') return true;
+  if (m.status_override === 'force_inactive') return false;
+
+  const statusLow = String(m.status || '').trim().toLowerCase();
+  if (statusLow === 'hold') return false;
+
+  const vf = m.valid_from ? String(m.valid_from).split('T')[0].trim() : '';
+  const vt = m.valid_to ? String(m.valid_to).split('T')[0].trim() : '';
+
+  if (vf && vt) return vf <= toDate && vt >= fromDate;
+  if (vt) return vt >= fromDate;
+  if (vf) return vf <= toDate;
+
+  if (statusLow === 'inactive') return false;
+  return Boolean(m.is_active ?? statusLow === 'active');
+}
+
+function resolveManifestHhMode(m: any, typeHhModeMap: Map<string, HhCalcMode>): HhCalcMode {
+  if (isValidHhCalcMode(m?.hh_calc_mode)) return m.hh_calc_mode;
+  const tKey = String(m?.manifest_type || '').trim().toLowerCase();
+  return typeHhModeMap.get(tKey) || 'sum_item_hh';
+}
+
+// মাস্টার ম্যানিফেস্ট টার্গেট (GDT বা ম্যানুয়াল target_total অগ্রাধিকার, না থাকলে লেগ্যাসি ফলব্যাক)
+function getManifestTargetHh(m: any, hhMode: HhCalcMode): number {
+  const masterTarget = Math.max(0, Number(m?.target_total) || 0);
+  if (masterTarget > 0) return masterTarget;
+
+  const directLegacy = Math.max(
+    0,
+    Number(m?.target_hh ?? m?.total_hh ?? m?.beneficiary_count ?? m?.total_beneficiaries ?? 0) || 0
+  );
+  if (directLegacy > 0) return directLegacy;
+
+  const items = Array.isArray(m?.manifest_items) ? m.manifest_items : [];
+  if (items.length === 0) return 0;
+
+  if (hhMode === 'sum_item_hh') {
+    return items.reduce((sum: number, mi: any) => sum + Math.max(0, Number(mi.target_qty) || 0), 0);
+  }
+  return items.reduce(
+    (mx: number, mi: any) => Math.max(mx, Math.max(0, Number(mi.target_qty) || 0)),
+    0
+  );
+}
+
+// প্রতি (distribution_id, manifest_id) সাবমিশনে manifest_total_hh একবার করে যোগ (ডিডুপ্লিকেটেড + লেগ্যাসি ফলব্যাক)
+function computeDedupManifestHh(
+  distributions: any[],
+  activeManifestIds: Set<string>,
+  manifestHhModeMap: Map<string, HhCalcMode>,
+  typeHhModeMap: Map<string, HhCalcMode>
+): number {
+  if (activeManifestIds.size === 0 || distributions.length === 0) return 0;
+
+  const grouped = new Map<
+    string,
+    {
+      manifestId: string;
+      manifestType: string;
+      manifestHhModeOverride: any;
+      explicitManifestHh: number | null;
+      itemHhs: number[];
+    }
+  >();
+
+  for (const d of distributions) {
+    for (const di of d.distribution_items || []) {
+      const mId = String(di.manifest_id || di.manifests?.id || '').trim();
+      if (!mId || !activeManifestIds.has(mId)) continue;
+
+      const groupKey = `${d.id}__${mId}`;
+      let grp = grouped.get(groupKey);
+      if (!grp) {
+        grp = {
+          manifestId: mId,
+          manifestType: String(di.manifests?.manifest_type || '').trim(),
+          manifestHhModeOverride: di.manifests?.hh_calc_mode,
+          explicitManifestHh: null,
+          itemHhs: [],
+        };
+        grouped.set(groupKey, grp);
+      }
+
+      if (di.manifest_total_hh !== null && di.manifest_total_hh !== undefined) {
+        const parsedExplicit = Number(di.manifest_total_hh);
+        if (Number.isFinite(parsedExplicit) && parsedExplicit > 0) {
+          grp.explicitManifestHh =
+            grp.explicitManifestHh === null
+              ? parsedExplicit
+              : Math.max(grp.explicitManifestHh, parsedExplicit);
+        }
+      }
+
+      const hhVal = Number(di.total_hh) || 0;
+      const qtyVal = Number(di.quantity) || 0;
+      const candidate = hhVal > 0 ? hhVal : qtyVal;
+      if (candidate > 0) {
+        grp.itemHhs.push(candidate);
+      }
+    }
+  }
+
+  let totalHh = 0;
+  for (const grp of grouped.values()) {
+    if (grp.explicitManifestHh !== null && grp.explicitManifestHh > 0) {
+      totalHh += grp.explicitManifestHh;
+      continue;
+    }
+
+    if (grp.itemHhs.length === 0) continue;
+    const hhMode: HhCalcMode =
+      manifestHhModeMap.get(grp.manifestId) ||
+      (isValidHhCalcMode(grp.manifestHhModeOverride)
+        ? grp.manifestHhModeOverride
+        : typeHhModeMap.get(grp.manifestType.toLowerCase()) || 'sum_item_hh');
+
+    if (hhMode === 'sum_item_hh') {
+      totalHh += grp.itemHhs.reduce((s, v) => s + v, 0);
+    } else {
+      totalHh += grp.itemHhs.reduce((mx, v) => Math.max(mx, v), 0);
+    }
+  }
+
+  return totalHh;
+}
+
+// ৭-কলামের পূর্ণাঙ্গ মেট্রিক্স হিসাব (#1 থেকে #7)
+function computeSevenColMetrics(
+  activeManifests: any[],
+  dpPastDist: any[],
+  dpRangeDist: any[],
+  typeHhModeMap: Map<string, HhCalcMode>
+) {
+  const activeManifestIds = new Set<string>();
+  const manifestHhModeMap = new Map<string, HhCalcMode>();
+  let totalManifestTarget = 0;
+
+  for (const m of activeManifests) {
+    const mId = String(m.id);
+    if (activeManifestIds.has(mId)) continue;
+    activeManifestIds.add(mId);
+
+    const hhMode = resolveManifestHhMode(m, typeHhModeMap);
+    manifestHhModeMap.set(mId, hhMode);
+    totalManifestTarget += getManifestTargetHh(m, hhMode);
+  }
+
+  const prevDistributed = computeDedupManifestHh(
+    dpPastDist,
+    activeManifestIds,
+    manifestHhModeMap,
+    typeHhModeMap
+  );
+  const rangeAchieved = computeDedupManifestHh(
+    dpRangeDist,
+    activeManifestIds,
+    manifestHhModeMap,
+    typeHhModeMap
+  );
+  const totalDistributed = prevDistributed + rangeAchieved;
+  const totalPct = formatAchievementPct(totalDistributed, totalManifestTarget);
+  const rangeTarget = Math.max(0, totalManifestTarget - prevDistributed);
+  const rangePct = formatAchievementPct(rangeAchieved, rangeTarget);
+
+  return {
+    totalManifestTarget,
+    totalDistributed,
+    totalPct,
+    prevDistributed,
+    rangeTarget,
+    rangeAchieved,
+    rangePct,
+  };
 }
 
 async function fetchAllDistributions(
@@ -108,7 +294,7 @@ async function fetchAllDistributions(
     let q = supabase
       .from('distributions')
       .select(
-        'id, distribution_point_id, distribution_date, distribution_items(quantity, total_hh, manifest_id, products(name), manifests(id, title, manifest_type))'
+        'id, distribution_point_id, distribution_date, distribution_items(quantity, total_hh, manifest_total_hh, manifest_id, products(name), manifests(id, title, manifest_type, hh_calc_mode))'
       )
       .in('distribution_point_id', selectedDpIds)
       .order('id', { ascending: true })
@@ -189,86 +375,6 @@ async function fetchAllLpgRefillTargets(
   return rows;
 }
 
-// একটি নির্দিষ্ট ডিস্ট্রিবিউশন লিস্ট থেকে CRI-এর জন্য সঠিক HH সংখ্যা গণনা
-// (বেস প্রোডাক্ট দেওয়া থাকলে ওই প্রোডাক্ট অনুযায়ী, না থাকলে প্রতি ডিস্ট্রিবিউশন+ম্যানিফেস্টে Max HH যোগফল)
-function computeCriHhFromDistributions(
-  distributions: any[],
-  manifestTypes: string[],
-  baseTargetProduct?: string
-): number {
-  const allowedTypes = manifestTypes.length > 0 ? new Set(manifestTypes) : null;
-  const cleanBase = String(baseTargetProduct || '').trim();
-
-  if (cleanBase) {
-    let total = 0;
-    for (const d of distributions) {
-      for (const di of d.distribution_items || []) {
-        const mType = di.manifests?.manifest_type;
-        if (allowedTypes && (!mType || !allowedTypes.has(mType))) continue;
-        if (di.products?.name === cleanBase) {
-          const hhVal = Number(di.total_hh) || 0;
-          const qtyVal = Number(di.quantity) || 0;
-          total += hhVal > 0 ? hhVal : qtyVal;
-        }
-      }
-    }
-    return total;
-  }
-
-  // Auto Max-HH Mode (নতুন ম্যানিফেস্ট অটোমেশন সিস্টেমের মতো প্রতিটি ডিস্ট্রিবিউশন + ম্যানিফেস্টের সর্বোচ্চ HH)
-  const hhByDistManifest = new Map<string, number>();
-  for (const d of distributions) {
-    for (const di of d.distribution_items || []) {
-      const mType = di.manifests?.manifest_type;
-      if (allowedTypes && (!mType || !allowedTypes.has(mType))) continue;
-      const mKey = String(di.manifest_id || di.manifests?.id || di.manifests?.title || 'default');
-      const groupKey = `${d.id}__${mKey}`;
-      const hhVal = Number(di.total_hh) || 0;
-      const qtyVal = Number(di.quantity) || 0;
-      const candidate = hhVal > 0 ? hhVal : qtyVal;
-      const prev = hhByDistManifest.get(groupKey) || 0;
-      if (candidate > prev) hhByDistManifest.set(groupKey, candidate);
-    }
-  }
-
-  let sum = 0;
-  for (const v of hhByDistManifest.values()) sum += v;
-  return sum;
-}
-
-// একটি DP-র CRI ম্যানিফেস্টগুলো থেকে মোট ম্যানিফেস্ট HH টার্গেট গণনা
-function computeCriTotalManifestTarget(
-  dpManifests: any[],
-  baseTargetProduct?: string
-): number {
-  const cleanBase = String(baseTargetProduct || '').trim();
-
-  if (cleanBase) {
-    return dpManifests
-      .flatMap((m) => m.manifest_items || [])
-      .filter((mi: any) => mi.products?.name === cleanBase)
-      .reduce((sum, mi: any) => sum + (Number(mi.target_qty) || 0), 0);
-  }
-
-  // Auto Max-HH Mode: প্রতিটি ম্যানিফেস্টের ডাইরেক্ট টার্গেট HH (যদি থাকে) অথবা তার আইটেমগুলোর max(target_qty) যোগফল
-  let totalTarget = 0;
-  for (const m of dpManifests) {
-    const directHh = Number(
-      m.target_hh ?? m.total_hh ?? m.beneficiary_count ?? m.total_beneficiaries ?? 0
-    );
-    if (directHh > 0) {
-      totalTarget += directHh;
-    } else {
-      const maxItemTarget = (m.manifest_items || []).reduce(
-        (mx: number, mi: any) => Math.max(mx, Number(mi.target_qty) || 0),
-        0
-      );
-      totalTarget += maxItemTarget;
-    }
-  }
-  return totalTarget;
-}
-
 export async function GET(req: NextRequest) {
   try {
     const auth = await resolveWarehouseAuth(req);
@@ -287,7 +393,10 @@ export async function GET(req: NextRequest) {
         .select('id, name, code, sort_order')
         .order('sort_order', { ascending: true })
         .order('name', { ascending: true }),
-      supabase.from('manifest_types').select('name').order('sort_order', { ascending: true }),
+      supabase
+        .from('manifest_types')
+        .select('name, hh_calc_mode')
+        .order('sort_order', { ascending: true }),
       supabase
         .from('products')
         .select('id, name, code, unit_type, sort_order')
@@ -327,7 +436,6 @@ export async function GET(req: NextRequest) {
           manifestTypes: Array.isArray(t.manifestTypes) ? t.manifestTypes : [],
           sections: Array.isArray(t.sections) ? t.sections : [],
           items: Array.isArray(t.items) ? t.items : [],
-          baseTargetProduct: t.baseTargetProduct || '',
         }));
     } else {
       const { data: legacyData } = await supabase
@@ -349,7 +457,6 @@ export async function GET(req: NextRequest) {
             manifestTypes: cfg.manifest_types || [],
             sections: cfg.sections || [],
             items: cfg.items || [],
-            baseTargetProduct: cfg.base_target_product || '',
           }));
       }
     }
@@ -364,7 +471,6 @@ export async function GET(req: NextRequest) {
           manifestTypes: [],
           sections: [],
           items: [],
-          baseTargetProduct: '',
         },
       ];
     }
@@ -465,7 +571,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Report tab deleted globally.' });
     }
 
-    // ৩. রিপোর্ট জেনারেট (সার্ভার-সাইড সম্পূর্ণ হিসাব)
+    // ৩. রিপোর্ট জেনারেট (সার্ভার-সাইড ৭-কলাম + LPG Refill ৩-কলাম হিসাব)
     if (action === 'generate') {
       const fromDate = String(payload?.from_date || '').split('T')[0].trim();
       const toDate = String(payload?.to_date || '').split('T')[0].trim();
@@ -487,7 +593,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const [dpRowsRes, distData, pastDistData, mnfData, refillTargets, backlogRes] =
+      const [dpRowsRes, typeRowsRes, distData, pastDistData, mnfData, refillTargets, backlogRes] =
         await Promise.all([
           supabase
             .from('distribution_points')
@@ -495,6 +601,7 @@ export async function POST(req: NextRequest) {
             .in('id', selectedDpIds)
             .order('sort_order', { ascending: true })
             .order('name', { ascending: true }),
+          supabase.from('manifest_types').select('name, hh_calc_mode'),
           fetchAllDistributions(supabase, selectedDpIds, 'range', fromDate, toDate),
           fetchAllDistributions(supabase, selectedDpIds, 'past', fromDate, toDate),
           fetchAllManifests(supabase, selectedDpIds),
@@ -505,7 +612,13 @@ export async function POST(req: NextRequest) {
       if (dpRowsRes.error) throw dpRowsRes.error;
       const tabDps = dpRowsRes.data || [];
 
-      // ডেট রেঞ্জের মধ্যে পড়া মাসগুলোর Monthly Backlog (dp_id অনুযায়ী যোগফল)
+      const typeHhModeMap = new Map<string, HhCalcMode>();
+      for (const t of typeRowsRes.data || []) {
+        if (t.name && isValidHhCalcMode(t.hh_calc_mode)) {
+          typeHhModeMap.set(String(t.name).trim().toLowerCase(), t.hh_calc_mode);
+        }
+      }
+
       const coveredMonths = getMonthsInRange(fromDate, toDate);
       const backlogByDpId = new Map<string, number>();
 
@@ -522,6 +635,7 @@ export async function POST(req: NextRequest) {
 
       for (const tab of tabs) {
         const mTypes: string[] = Array.isArray(tab.manifestTypes) ? tab.manifestTypes : [];
+        const allowedTypeSet = new Set(mTypes.map((t) => String(t).trim().toLowerCase()));
 
         const tabRows = tabDps.map((dp: any, index: number) => {
           const rowData: Record<string, any> = {
@@ -531,129 +645,135 @@ export async function POST(req: NextRequest) {
             dp_code: dp.code || '',
           };
 
-          const dpDist = distData.filter((d) => d.distribution_point_id === dp.id);
+          const dpRangeDist = distData.filter((d) => d.distribution_point_id === dp.id);
           const dpPastDist = pastDistData.filter((d) => d.distribution_point_id === dp.id);
-          const dpMnf = mnfData.filter(
-            (m) =>
-              m.distribution_point_id === dp.id &&
-              (mTypes.length === 0 || mTypes.includes(m.manifest_type))
-          );
+
+          // রেঞ্জের ভেতর যেসব ম্যানিফেস্টে ডিস্ট্রিবিউশন হয়েছে তাদের ID সংগ্রহ
+          const rangeDistManifestIds = new Set<string>();
+          for (const d of dpRangeDist) {
+            for (const di of d.distribution_items || []) {
+              const mId = String(di.manifest_id || di.manifests?.id || '').trim();
+              if (mId) rangeDistManifestIds.add(mId);
+            }
+          }
+
+          // এই DP ও ট্যাবের টাইপ অনুযায়ী অ্যাক্টিভ (বা রেঞ্জে ডিস্ট্রিবিউটেড) ম্যানিফেস্টসমূহ
+          const dpTabManifests = mnfData.filter((m) => {
+            if (m.distribution_point_id !== dp.id) return false;
+            const mTypeLower = String(m.manifest_type || '').trim().toLowerCase();
+            if (allowedTypeSet.size > 0 && !allowedTypeSet.has(mTypeLower)) return false;
+            return (
+              isManifestActiveInRange(m, fromDate, toDate) ||
+              rangeDistManifestIds.has(String(m.id))
+            );
+          });
+
+          const collectManifestNames = (manifestList: any[], extraDistItems: any[] = []): string => {
+            const names = new Set<string>();
+            for (const m of manifestList) {
+              if (m?.title) names.add(String(m.title).trim());
+            }
+            for (const di of extraDistItems) {
+              if (di?.manifests?.title) names.add(String(di.manifests.title).trim());
+            }
+            return Array.from(names).join(', ');
+          };
 
           // ================= STANDARD LAYOUT =================
           if (tab.layout === 'STANDARD') {
+            const usedManifestsForNames: any[] = [];
+
             for (const sec of tab.sections || []) {
-              let secTarget = 0;
-              let secDailyTarget = 0;
-              let secMonthlyBacklog = 0;
-              let isRefillSec = false;
+              const secTypeLower = String(sec.type || '').trim().toLowerCase();
+              const isRefill = isRefillSectionType(sec.type || sec.title);
 
-              const secDistItems = dpDist
-                .flatMap((d) => d.distribution_items || [])
-                .filter((di: any) => di.manifests && di.manifests.manifest_type === sec.type);
-              const secAchieved = secDistItems.reduce(
-                (sum, item: any) => sum + (Number(item.quantity) || 0),
-                0
-              );
-
-              if (String(sec.type || '').toLowerCase().includes('refill')) {
-                isRefillSec = true;
-                secDailyTarget = refillTargets
+              if (isRefill) {
+                const secDistItems = dpRangeDist
+                  .flatMap((d) => d.distribution_items || [])
+                  .filter(
+                    (di: any) =>
+                      String(di.manifests?.manifest_type || '').trim().toLowerCase() ===
+                      secTypeLower
+                  );
+                const secAchieved = secDistItems.reduce(
+                  (sum, item: any) => sum + (Number(item.quantity) || 0),
+                  0
+                );
+                const secDailyTarget = refillTargets
                   .filter((r: any) => String(r.dp_id) === String(dp.id))
                   .reduce(
                     (sum, r: any) =>
                       sum + Math.max(0, Number(r.final_target ?? r.target_quantity ?? 0) || 0),
                     0
                   );
-                secMonthlyBacklog = backlogByDpId.get(String(dp.id)) || 0;
-                // আপনার নির্দেশনা অনুযায়ী: মোট মাসের Backlog সরাসরি LPG Refill Target-এ যোগ
-                secTarget = secDailyTarget + secMonthlyBacklog;
-              } else {
-                const secMnfs = dpMnf.filter((m) => m.manifest_type === sec.type);
-                const grossTarget = secMnfs
-                  .flatMap((m) => m.manifest_items || [])
-                  .reduce((sum, item: any) => sum + (Number(item.target_qty) || 0), 0);
+                const secMonthlyBacklog = backlogByDpId.get(String(dp.id)) || 0;
+                const secTarget = secDailyTarget + secMonthlyBacklog;
 
-                const pastDistItems = dpPastDist
-                  .flatMap((d) => d.distribution_items || [])
-                  .filter((di: any) => di.manifests && di.manifests.manifest_type === sec.type);
-                const pastAchieved = pastDistItems.reduce(
-                  (sum, item: any) => sum + (Number(item.quantity) || 0),
-                  0
-                );
-
-                secTarget = Math.max(0, grossTarget - pastAchieved);
-              }
-
-              if (isRefillSec) {
+                rowData[`${sec.id}__is_refill`] = true;
+                rowData[`${sec.id}__is_seven_col`] = false;
                 rowData[`${sec.id}__daily_target`] = secDailyTarget;
                 rowData[`${sec.id}__backlog`] = secMonthlyBacklog;
-                rowData[`${sec.id}__is_refill`] = true;
-              }
+                rowData[`${sec.id}_Target`] = secTarget;
+                rowData[`${sec.id}_Achieved`] = secAchieved;
+                rowData[`${sec.id}_Achievement %`] = formatAchievementPct(secAchieved, secTarget);
+              } else {
+                const secActiveMnfs = dpTabManifests.filter(
+                  (m) => String(m.manifest_type || '').trim().toLowerCase() === secTypeLower
+                );
+                usedManifestsForNames.push(...secActiveMnfs);
 
-              for (const col of sec.columns || []) {
-                const lc = String(col).toLowerCase();
-                if (lc === 'target') rowData[`${sec.id}_${col}`] = secTarget;
-                else if (lc === 'achieved') rowData[`${sec.id}_${col}`] = secAchieved;
-                else if (lc.includes('%') || lc.includes('achievement')) {
-                  rowData[`${sec.id}_${col}`] =
-                    secTarget > 0
-                      ? `${((secAchieved / secTarget) * 100).toFixed(2)}%`
-                      : secAchieved > 0
-                      ? '100.00%'
-                      : '0.00%';
-                }
+                const metrics = computeSevenColMetrics(
+                  secActiveMnfs,
+                  dpPastDist,
+                  dpRangeDist,
+                  typeHhModeMap
+                );
+
+                rowData[`${sec.id}__is_refill`] = false;
+                rowData[`${sec.id}__is_seven_col`] = true;
+                rowData[`${sec.id}__total_target`] = metrics.totalManifestTarget;
+                rowData[`${sec.id}__total_distributed`] = metrics.totalDistributed;
+                rowData[`${sec.id}__total_pct`] = metrics.totalPct;
+                rowData[`${sec.id}__prev_distributed`] = metrics.prevDistributed;
+                rowData[`${sec.id}__range_target`] = metrics.rangeTarget;
+                rowData[`${sec.id}__range_achieved`] = metrics.rangeAchieved;
+                rowData[`${sec.id}__range_pct`] = metrics.rangePct;
               }
             }
 
-            const stdDistItems = dpDist
+            const stdDistItems = dpRangeDist
               .flatMap((d) => d.distribution_items || [])
-              .filter(
-                (di: any) =>
-                  di.manifests &&
-                  (mTypes.length === 0 || mTypes.includes(di.manifests.manifest_type))
-              );
-            const uniqueManifests = Array.from(
-              new Set(stdDistItems.map((di: any) => di.manifests?.title).filter(Boolean))
-            );
-            rowData['Manifest Name'] = uniqueManifests.join(', ');
+              .filter((di: any) => {
+                const tLow = String(di.manifests?.manifest_type || '').trim().toLowerCase();
+                return di.manifests && (allowedTypeSet.size === 0 || allowedTypeSet.has(tLow));
+              });
+
+            rowData['Manifest Name'] = collectManifestNames(usedManifestsForNames, stdDistItems);
           }
 
-          // ================= CRI LAYOUT (5-COLUMN HH BREAKDOWN) =================
+          // ================= CRI LAYOUT (7-COLUMN HH BLOCK + ITEMS) =================
           else if (tab.layout === 'CRI') {
-            const criDistItems = dpDist
+            const criDistItems = dpRangeDist
               .flatMap((d) => d.distribution_items || [])
-              .filter(
-                (di: any) =>
-                  di.manifests &&
-                  (mTypes.length === 0 || mTypes.includes(di.manifests.manifest_type))
-              );
+              .filter((di: any) => {
+                const tLow = String(di.manifests?.manifest_type || '').trim().toLowerCase();
+                return di.manifests && (allowedTypeSet.size === 0 || allowedTypeSet.has(tLow));
+              });
 
-            const totalManifestTarget = computeCriTotalManifestTarget(
-              dpMnf,
-              tab.baseTargetProduct
-            );
-            const prevDistributedHh = computeCriHhFromDistributions(
+            const metrics = computeSevenColMetrics(
+              dpTabManifests,
               dpPastDist,
-              mTypes,
-              tab.baseTargetProduct
-            );
-            const targetHhInRange = Math.max(0, totalManifestTarget - prevDistributedHh);
-            const hhCoveredInRange = computeCriHhFromDistributions(
-              dpDist,
-              mTypes,
-              tab.baseTargetProduct
+              dpRangeDist,
+              typeHhModeMap
             );
 
-            rowData['Total Manifest Target'] = totalManifestTarget;
-            rowData['Prev Distributed HH'] = prevDistributedHh;
-            rowData['HH Target'] = targetHhInRange;
-            rowData['HH Covered'] = hhCoveredInRange;
-            rowData['HH Achievement %'] =
-              targetHhInRange > 0
-                ? `${((hhCoveredInRange / targetHhInRange) * 100).toFixed(2)}%`
-                : hhCoveredInRange > 0
-                ? '100.00%'
-                : '0.00%';
+            rowData['cri__total_target'] = metrics.totalManifestTarget;
+            rowData['cri__total_distributed'] = metrics.totalDistributed;
+            rowData['cri__total_pct'] = metrics.totalPct;
+            rowData['cri__prev_distributed'] = metrics.prevDistributed;
+            rowData['cri__range_target'] = metrics.rangeTarget;
+            rowData['cri__range_achieved'] = metrics.rangeAchieved;
+            rowData['cri__range_pct'] = metrics.rangePct;
 
             for (const itemName of tab.items || []) {
               rowData[itemName] = criDistItems
@@ -661,63 +781,56 @@ export async function POST(req: NextRequest) {
                 .reduce((sum, di: any) => sum + (Number(di.quantity) || 0), 0);
             }
 
-            const uniqueManifests = Array.from(
-              new Set(criDistItems.map((di: any) => di.manifests?.title).filter(Boolean))
-            );
-            rowData['Manifest Name'] = uniqueManifests.join(', ');
+            rowData['Manifest Name'] = collectManifestNames(dpTabManifests, criDistItems);
           }
 
-          // ================= PRODUCT TARGETS LAYOUT =================
+          // ================= PRODUCT TARGETS LAYOUT (REGULAR NFI — 7-COLUMN PER SECTION) =================
           else if (tab.layout === 'PRODUCT_TARGETS') {
-            const distItems = dpDist
+            const tabDistItems = dpRangeDist
               .flatMap((d) => d.distribution_items || [])
-              .filter(
-                (di: any) =>
-                  di.manifests &&
-                  (mTypes.length === 0 || mTypes.includes(di.manifests.manifest_type))
-              );
-            const pastDistItems = dpPastDist
-              .flatMap((d) => d.distribution_items || [])
-              .filter(
-                (di: any) =>
-                  di.manifests &&
-                  (mTypes.length === 0 || mTypes.includes(di.manifests.manifest_type))
-              );
+              .filter((di: any) => {
+                const tLow = String(di.manifests?.manifest_type || '').trim().toLowerCase();
+                return di.manifests && (allowedTypeSet.size === 0 || allowedTypeSet.has(tLow));
+              });
+
+            const usedManifestsForNames: any[] = [];
 
             for (const sec of tab.sections || []) {
-              const prodName = sec.title;
-              const grossTarget = dpMnf
-                .flatMap((m) => m.manifest_items || [])
-                .filter((mi: any) => mi.products?.name === prodName)
-                .reduce((sum, item: any) => sum + (Number(item.target_qty) || 0), 0);
-              const pastAchieved = pastDistItems
-                .filter((di: any) => di.products?.name === prodName)
-                .reduce((sum, di: any) => sum + (Number(di.quantity) || 0), 0);
+              const prodName = String(sec.title || '').trim();
+              const prodDistManifestIds = new Set<string>(
+                tabDistItems
+                  .filter((di: any) => di.products?.name === prodName)
+                  .map((di: any) => String(di.manifest_id || di.manifests?.id || '').trim())
+                  .filter(Boolean)
+              );
 
-              const prodTarget = Math.max(0, grossTarget - pastAchieved);
-              const prodAchieved = distItems
-                .filter((di: any) => di.products?.name === prodName)
-                .reduce((sum, di: any) => sum + (Number(di.quantity) || 0), 0);
+              const secActiveMnfs = dpTabManifests.filter((m) => {
+                const hasProductInItems = (m.manifest_items || []).some(
+                  (mi: any) => mi.products?.name === prodName
+                );
+                return hasProductInItems || prodDistManifestIds.has(String(m.id));
+              });
 
-              for (const col of sec.columns || []) {
-                const lc = String(col).toLowerCase();
-                if (lc === 'target') rowData[`${sec.id}_${col}`] = prodTarget;
-                else if (lc === 'achieved') rowData[`${sec.id}_${col}`] = prodAchieved;
-                else if (lc.includes('%') || lc.includes('achievement')) {
-                  rowData[`${sec.id}_${col}`] =
-                    prodTarget > 0
-                      ? `${((prodAchieved / prodTarget) * 100).toFixed(2)}%`
-                      : prodAchieved > 0
-                      ? '100.00%'
-                      : '0.00%';
-                }
-              }
+              usedManifestsForNames.push(...secActiveMnfs);
+
+              const metrics = computeSevenColMetrics(
+                secActiveMnfs,
+                dpPastDist,
+                dpRangeDist,
+                typeHhModeMap
+              );
+
+              rowData[`${sec.id}__is_seven_col`] = true;
+              rowData[`${sec.id}__total_target`] = metrics.totalManifestTarget;
+              rowData[`${sec.id}__total_distributed`] = metrics.totalDistributed;
+              rowData[`${sec.id}__total_pct`] = metrics.totalPct;
+              rowData[`${sec.id}__prev_distributed`] = metrics.prevDistributed;
+              rowData[`${sec.id}__range_target`] = metrics.rangeTarget;
+              rowData[`${sec.id}__range_achieved`] = metrics.rangeAchieved;
+              rowData[`${sec.id}__range_pct`] = metrics.rangePct;
             }
 
-            const uniqueManifests = Array.from(
-              new Set(distItems.map((di: any) => di.manifests?.title).filter(Boolean))
-            );
-            rowData['Manifest Name'] = uniqueManifests.join(', ');
+            rowData['Manifest Name'] = collectManifestNames(usedManifestsForNames, tabDistItems);
           }
 
           return rowData;

@@ -9,6 +9,17 @@ import {
 
 export const maxDuration = 60;
 
+type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
+
+function sanitizeHhCalcModeOverride(raw: any): HhCalcMode | null {
+  const clean = String(raw ?? '').trim();
+  if (!clean || clean === 'inherit') return null;
+  if (clean === 'max_item_hh' || clean === 'sum_item_hh' || clean === 'manual_required') {
+    return clean;
+  }
+  return null;
+}
+
 function sortBagItems(list: any[]) {
   return [...list].sort((a, b) => {
     const seqA = Number(a.sort_order) || 0;
@@ -194,12 +205,15 @@ export async function GET(req: NextRequest) {
       mnfQuery = mnfQuery.in('distribution_point_id', auth.assignedDpIds);
     }
 
-    const [{ data: dps, error: dpErr }, { data: types, error: typeErr }, { data: mnfData, error: mnfErr }] =
-      await Promise.all([
-        dpQuery,
-        supabase.from('manifest_types').select('*').order('sort_order', { ascending: true }),
-        mnfQuery,
-      ]);
+    const [
+      { data: dps, error: dpErr },
+      { data: types, error: typeErr },
+      { data: mnfData, error: mnfErr },
+    ] = await Promise.all([
+      dpQuery,
+      supabase.from('manifest_types').select('*').order('sort_order', { ascending: true }),
+      mnfQuery,
+    ]);
 
     if (dpErr) throw dpErr;
     if (typeErr) throw typeErr;
@@ -254,6 +268,7 @@ export async function POST(req: NextRequest) {
       const validTo = String(payload?.valid_to || '').split('T')[0].trim();
       const manifestType = String(payload?.manifest_type || '').trim();
       const parsedTarget = Math.max(0, parseInt(String(payload?.target_total ?? '0'), 10) || 0);
+      const hhOverride = sanitizeHhCalcModeOverride(payload?.hh_calc_mode);
 
       if (!dpId || !isDpPermitted(auth, dpId)) {
         return NextResponse.json(
@@ -309,6 +324,7 @@ export async function POST(req: NextRequest) {
             distribution_point_id: dpId,
             manifest_type: manifestType,
             target_total: parsedTarget,
+            hh_calc_mode: hhOverride,
             portal_site_id: null,
             portal_manifest_name: null,
             status: 'Active',
@@ -416,19 +432,25 @@ export async function POST(req: NextRequest) {
       }
 
       const nextStatusOverride = editStatus === 'Active' ? 'auto' : 'force_inactive';
+      const updatePatch: Record<string, any> = {
+        title: rawTitle,
+        valid_from: validFrom,
+        valid_to: validTo,
+        distribution_point_id: newDpId,
+        manifest_type: manifestType || null,
+        target_total: parsedTarget,
+        status: editStatus,
+        is_active: editStatus === 'Active',
+        status_override: nextStatusOverride,
+      };
+
+      if (payload?.hh_calc_mode !== undefined) {
+        updatePatch.hh_calc_mode = sanitizeHhCalcModeOverride(payload.hh_calc_mode);
+      }
+
       const { error: updErr } = await supabase
         .from('manifests')
-        .update({
-          title: rawTitle,
-          valid_from: validFrom,
-          valid_to: validTo,
-          distribution_point_id: newDpId,
-          manifest_type: manifestType || null,
-          target_total: parsedTarget,
-          status: editStatus,
-          is_active: editStatus === 'Active',
-          status_override: nextStatusOverride,
-        })
+        .update(updatePatch)
         .eq('id', id);
 
       if (updErr) throw updErr;
@@ -475,7 +497,9 @@ export async function POST(req: NextRequest) {
           .from('manifests')
           .select('id, distribution_point_id')
           .in('id', orderedIds);
-        const unauthorized = (rows || []).some((r: any) => !isDpPermitted(auth, r.distribution_point_id));
+        const unauthorized = (rows || []).some(
+          (r: any) => !isDpPermitted(auth, r.distribution_point_id)
+        );
         if (unauthorized) {
           return NextResponse.json(
             { error: 'Not authorized to reorder one or more manifests.' },
@@ -519,7 +543,9 @@ export async function POST(req: NextRequest) {
 
     if (action === 'add_bag_item') {
       const productId = String(payload?.product_id || '').trim();
-      if (!productId) return NextResponse.json({ error: 'Product ID is required.' }, { status: 400 });
+      if (!productId) {
+        return NextResponse.json({ error: 'Product ID is required.' }, { status: 400 });
+      }
 
       const currentItems = await fetchBagItemsForManifest(supabase, targetManifestId);
       if (currentItems.some((i) => i.product_id === productId)) {
@@ -550,10 +576,7 @@ export async function POST(req: NextRequest) {
 
       const [currentItems, { data: grpItems, error: grpErr }] = await Promise.all([
         fetchBagItemsForManifest(supabase, targetManifestId),
-        supabase
-          .from('product_group_items')
-          .select('product_id')
-          .eq('group_id', groupId),
+        supabase.from('product_group_items').select('product_id').eq('group_id', groupId),
       ]);
       if (grpErr) throw grpErr;
 

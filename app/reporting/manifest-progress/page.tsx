@@ -40,11 +40,19 @@ type ReportTab = {
   sections: ReportSection[];
   items: string[];
   manifestTypes: string[];
-  baseTargetProduct?: string;
 };
 
 interface ReportDataDict {
   [tabId: string]: any[];
+}
+
+interface ColumnDef {
+  key: string;
+  label: string;
+  kind: 'num' | 'pct';
+  tone?: 'slate' | 'emerald' | 'amber' | 'indigo' | 'sky';
+  isRefillTarget?: boolean;
+  secId?: string;
 }
 
 function getGmt6NowDisplay(): string {
@@ -61,6 +69,112 @@ function getGmt6NowDisplay(): string {
   );
 }
 
+function formatDateDMY(iso?: string): string {
+  if (!iso) return '';
+  const clean = String(iso).split('T')[0].trim();
+  const [y, m, d] = clean.split('-');
+  return y && m && d ? `${d}/${m}/${y}` : clean;
+}
+
+function formatRangeLabel(fromDate: string, toDate: string): string {
+  const f = formatDateDMY(fromDate);
+  const t = formatDateDMY(toDate);
+  if (!f && !t) return 'Selected Period';
+  if (f === t) return f;
+  return `${f} to ${t}`;
+}
+
+function isRefillSection(sec: ReportSection): boolean {
+  return String(sec.type || sec.title || '').toLowerCase().includes('refill');
+}
+
+function formatPct(achieved: number, target: number): string {
+  if (target > 0) return `${((achieved / target) * 100).toFixed(2)}%`;
+  if (achieved > 0) return '100.00%';
+  return '0.00%';
+}
+
+function buildSevenColDefs(prefix: string, rangeLabel: string): ColumnDef[] {
+  return [
+    {
+      key: `${prefix}__total_target`,
+      label: 'Total Manifest Target',
+      kind: 'num',
+      tone: 'slate',
+    },
+    {
+      key: `${prefix}__total_distributed`,
+      label: 'Total Manifest Distributed',
+      kind: 'num',
+      tone: 'emerald',
+    },
+    {
+      key: `${prefix}__total_pct`,
+      label: 'Total Achievement (%)',
+      kind: 'pct',
+      tone: 'slate',
+    },
+    {
+      key: `${prefix}__prev_distributed`,
+      label: 'Previous Distribution',
+      kind: 'num',
+      tone: 'amber',
+    },
+    {
+      key: `${prefix}__range_target`,
+      label: `Target within (${rangeLabel})`,
+      kind: 'num',
+      tone: 'indigo',
+    },
+    {
+      key: `${prefix}__range_achieved`,
+      label: `Achievement within (${rangeLabel})`,
+      kind: 'num',
+      tone: 'sky',
+    },
+    {
+      key: `${prefix}__range_pct`,
+      label: `Achievement (%) within (${rangeLabel})`,
+      kind: 'pct',
+      tone: 'indigo',
+    },
+  ];
+}
+
+function buildSectionColumns(
+  tabLayout: TabLayout,
+  sec: ReportSection,
+  rangeLabel: string
+): ColumnDef[] {
+  if (tabLayout === 'STANDARD' && isRefillSection(sec)) {
+    return [
+      {
+        key: `${sec.id}_Target`,
+        label: 'Target',
+        kind: 'num',
+        tone: 'indigo',
+        isRefillTarget: true,
+        secId: sec.id,
+      },
+      {
+        key: `${sec.id}_Achieved`,
+        label: 'Achieved',
+        kind: 'num',
+        tone: 'emerald',
+        secId: sec.id,
+      },
+      {
+        key: `${sec.id}_Achievement %`,
+        label: 'Achievement %',
+        kind: 'pct',
+        tone: 'slate',
+        secId: sec.id,
+      },
+    ];
+  }
+  return buildSevenColDefs(sec.id, rangeLabel);
+}
+
 export default function ManifestProgressReportPage() {
   const [distributionPoints, setDistributionPoints] = useState<any[]>([]);
   const [manifestTypesList, setManifestTypesList] = useState<string[]>([]);
@@ -69,6 +183,10 @@ export default function ManifestProgressReportPage() {
   // Filters
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [generatedRange, setGeneratedRange] = useState<{ from: string; to: string }>({
+    from: '',
+    to: '',
+  });
   const [selectedDps, setSelectedDps] = useState<string[]>([]);
   const [dpSearch, setDpSearch] = useState('');
 
@@ -158,6 +276,11 @@ export default function ManifestProgressReportPage() {
     fetchInitialData();
   }, [fetchInitialData]);
 
+  const activeRangeLabel = useMemo(
+    () => formatRangeLabel(generatedRange.from || fromDate, generatedRange.to || toDate),
+    [generatedRange, fromDate, toDate]
+  );
+
   const persistGlobalSettings = async (nextTabs: ReportTab[], nextSelectedDps: string[]) => {
     setIsSavingGlobal(true);
     try {
@@ -197,7 +320,6 @@ export default function ManifestProgressReportPage() {
       manifestTypes: [],
       sections: [],
       items: [],
-      baseTargetProduct: '',
     };
 
     const nextTabs = [...reportTabs, newTab];
@@ -323,6 +445,7 @@ export default function ManifestProgressReportPage() {
         selected_dp_ids: selectedDps,
         tabs: reportTabs,
       });
+      setGeneratedRange({ from: fromDate, to: toDate });
       setReportData(data.report_data || {});
       showNotice('Manifest progress report generated with live server totals!', 'success');
     } catch (err: any) {
@@ -334,77 +457,72 @@ export default function ManifestProgressReportPage() {
 
   const computeTabTotals = (tab: ReportTab, rows: any[]) => {
     const totals: Record<string, any> = {};
+
+    const sumSevenCol = (prefix: string) => {
+      const sumTotalTarget = rows.reduce((s, r) => s + (Number(r[`${prefix}__total_target`]) || 0), 0);
+      const sumTotalDist = rows.reduce(
+        (s, r) => s + (Number(r[`${prefix}__total_distributed`]) || 0),
+        0
+      );
+      const sumPrevDist = rows.reduce(
+        (s, r) => s + (Number(r[`${prefix}__prev_distributed`]) || 0),
+        0
+      );
+      const sumRangeTarget = rows.reduce((s, r) => s + (Number(r[`${prefix}__range_target`]) || 0), 0);
+      const sumRangeAchieved = rows.reduce(
+        (s, r) => s + (Number(r[`${prefix}__range_achieved`]) || 0),
+        0
+      );
+
+      totals[`${prefix}__total_target`] = sumTotalTarget;
+      totals[`${prefix}__total_distributed`] = sumTotalDist;
+      totals[`${prefix}__total_pct`] = formatPct(sumTotalDist, sumTotalTarget);
+      totals[`${prefix}__prev_distributed`] = sumPrevDist;
+      totals[`${prefix}__range_target`] = sumRangeTarget;
+      totals[`${prefix}__range_achieved`] = sumRangeAchieved;
+      totals[`${prefix}__range_pct`] = formatPct(sumRangeAchieved, sumRangeTarget);
+    };
+
     if (tab.layout === 'STANDARD' || tab.layout === 'PRODUCT_TARGETS') {
       tab.sections.forEach((sec) => {
-        let sumTarget = 0;
-        let sumAchieved = 0;
-        let sumDaily = 0;
-        let sumBacklog = 0;
-        let hasRefill = false;
+        if (tab.layout === 'STANDARD' && isRefillSection(sec)) {
+          const sumTarget = rows.reduce((s, r) => s + (Number(r[`${sec.id}_Target`]) || 0), 0);
+          const sumAchieved = rows.reduce((s, r) => s + (Number(r[`${sec.id}_Achieved`]) || 0), 0);
+          const sumDaily = rows.reduce(
+            (s, r) => s + (Number(r[`${sec.id}__daily_target`]) || 0),
+            0
+          );
+          const sumBacklog = rows.reduce((s, r) => s + (Number(r[`${sec.id}__backlog`]) || 0), 0);
 
-        rows.forEach((r) => {
-          if (r[`${sec.id}__is_refill`]) {
-            hasRefill = true;
-            sumDaily += Number(r[`${sec.id}__daily_target`]) || 0;
-            sumBacklog += Number(r[`${sec.id}__backlog`]) || 0;
-          }
-          sec.columns.forEach((col) => {
-            const lc = col.toLowerCase();
-            if (lc === 'target') sumTarget += Number(r[`${sec.id}_${col}`]) || 0;
-            if (lc === 'achieved') sumAchieved += Number(r[`${sec.id}_${col}`]) || 0;
-          });
-        });
-
-        if (hasRefill) {
           totals[`${sec.id}__is_refill`] = true;
           totals[`${sec.id}__daily_target`] = sumDaily;
           totals[`${sec.id}__backlog`] = sumBacklog;
+          totals[`${sec.id}_Target`] = sumTarget;
+          totals[`${sec.id}_Achieved`] = sumAchieved;
+          totals[`${sec.id}_Achievement %`] = formatPct(sumAchieved, sumTarget);
+        } else {
+          sumSevenCol(sec.id);
         }
-
-        sec.columns.forEach((col) => {
-          const lc = col.toLowerCase();
-          if (lc === 'target') totals[`${sec.id}_${col}`] = sumTarget;
-          else if (lc === 'achieved') totals[`${sec.id}_${col}`] = sumAchieved;
-          else if (lc.includes('%') || lc.includes('achievement')) {
-            totals[`${sec.id}_${col}`] =
-              sumTarget > 0
-                ? `${((sumAchieved / sumTarget) * 100).toFixed(2)}%`
-                : sumAchieved > 0
-                ? '100.00%'
-                : '0.00%';
-          }
-        });
       });
     } else if (tab.layout === 'CRI') {
-      const sumManifestTarget = rows.reduce(
-        (s, r) => s + (Number(r['Total Manifest Target']) || 0),
-        0
-      );
-      const sumPrevDist = rows.reduce((s, r) => s + (Number(r['Prev Distributed HH']) || 0), 0);
-      const sumRangeTarget = rows.reduce((s, r) => s + (Number(r['HH Target']) || 0), 0);
-      const sumCovered = rows.reduce((s, r) => s + (Number(r['HH Covered']) || 0), 0);
-
-      totals['Total Manifest Target'] = sumManifestTarget;
-      totals['Prev Distributed HH'] = sumPrevDist;
-      totals['HH Target'] = sumRangeTarget;
-      totals['HH Covered'] = sumCovered;
-      totals['HH Achievement %'] =
-        sumRangeTarget > 0
-          ? `${((sumCovered / sumRangeTarget) * 100).toFixed(2)}%`
-          : sumCovered > 0
-          ? '100.00%'
-          : '0.00%';
-
+      sumSevenCol('cri');
       tab.items.forEach((item) => {
         totals[item] = rows.reduce((s, r) => s + (Number(r[item]) || 0), 0);
       });
     }
+
     return totals;
   };
 
+  // =========================================================================
+  // STYLED EXCEL EXPORT (EXISTING DESIGN PRESERVED + 7-COLUMN GROUP HEADERS)
+  // =========================================================================
   const handleExportExcel = () => {
     if (Object.keys(reportData).length === 0) return;
     const wb = XLSX.utils.book_new();
+    const expFrom = generatedRange.from || fromDate;
+    const expTo = generatedRange.to || toDate;
+    const rangeLbl = formatRangeLabel(expFrom, expTo);
 
     const borderStyle = {
       top: { style: 'thin', color: { rgb: 'CBD5E1' } },
@@ -418,87 +536,103 @@ export default function ManifestProgressReportPage() {
       if (!tabData || tabData.length === 0) return;
       const totals = computeTabTotals(tab, tabData);
       const aoa: any[][] = [];
+      const merges: { s: { r: number; c: number }; e: { r: number; c: number } }[] = [];
 
       if (tab.layout === 'STANDARD' || tab.layout === 'PRODUCT_TARGETS') {
         const header1 = ['SL', 'Distribution Point'];
         const header2 = ['', ''];
+        const allCols: ColumnDef[] = [];
+
+        let currentC = 2;
+        merges.push({ s: { r: 2, c: 0 }, e: { r: 3, c: 0 } });
+        merges.push({ s: { r: 2, c: 1 }, e: { r: 3, c: 1 } });
+
         tab.sections.forEach((sec) => {
-          const isRefill = String(sec.type || '').toLowerCase().includes('refill');
+          const cols = buildSectionColumns(tab.layout, sec, rangeLbl);
+          const isRefill = tab.layout === 'STANDARD' && isRefillSection(sec);
           header1.push(isRefill ? `${sec.title} (Incl. Monthly Backlog)` : sec.title);
-          for (let i = 1; i < sec.columns.length; i++) header1.push('');
-          sec.columns.forEach((col) => header2.push(col));
+          for (let i = 1; i < cols.length; i++) header1.push('');
+          cols.forEach((c) => {
+            header2.push(c.label);
+            allCols.push(c);
+          });
+          merges.push({
+            s: { r: 2, c: currentC },
+            e: { r: 2, c: currentC + cols.length - 1 },
+          });
+          currentC += cols.length;
         });
+
         header1.push('Manifest Name');
         header2.push('');
+        merges.push({ s: { r: 2, c: currentC }, e: { r: 3, c: currentC } });
 
-        aoa.push([`${tab.title} — Manifest Progress Report (${fromDate} to ${toDate})`]);
+        aoa.push([`${tab.title} — Manifest Progress Report (${rangeLbl})`]);
         aoa.push([`Generated: ${getGmt6NowDisplay()}`]);
         aoa.push(header1);
         aoa.push(header2);
 
         tabData.forEach((row) => {
-          const rowData = [row.sl, row.dp_name];
-          tab.sections.forEach((sec) => {
-            sec.columns.forEach((col) => rowData.push(row[`${sec.id}_${col}`] ?? 0));
-          });
-          rowData.push(row['Manifest Name'] || '-');
-          aoa.push(rowData);
+          const rowVals = [row.sl, row.dp_name];
+          allCols.forEach((c) => rowVals.push(row[c.key] ?? (c.kind === 'pct' ? '0.00%' : 0)));
+          rowVals.push(row['Manifest Name'] || '-');
+          aoa.push(rowVals);
         });
 
         const totalRow = ['', 'GRAND TOTAL'];
-        tab.sections.forEach((sec) => {
-          sec.columns.forEach((col) => totalRow.push(totals[`${sec.id}_${col}`] ?? 0));
-        });
+        allCols.forEach((c) => totalRow.push(totals[c.key] ?? (c.kind === 'pct' ? '0.00%' : 0)));
         totalRow.push('');
         aoa.push(totalRow);
       } else {
-        const header = [
-          'SL',
-          'Distribution Point',
-          'Total Manifest Target',
-          'Prev. Days Distributed HH',
-          'Target HH (In Range)',
-          'HH Covered',
-          'HH Achievement %',
-          ...tab.items,
-          'Manifest Name',
-        ];
-        aoa.push([`${tab.title} — CRI HH Progress Report (${fromDate} to ${toDate})`]);
+        // CRI Layout: 2-Row Grouped Header (7-Col CRI HH Progress + Item Quantities)
+        const criCols = buildSevenColDefs('cri', rangeLbl);
+        const header1 = ['SL', 'Distribution Point', `${tab.title} — Manifest HH Progress`];
+        for (let i = 1; i < criCols.length; i++) header1.push('');
+
+        const header2 = ['', ''];
+        criCols.forEach((c) => header2.push(c.label));
+
+        merges.push({ s: { r: 2, c: 0 }, e: { r: 3, c: 0 } });
+        merges.push({ s: { r: 2, c: 1 }, e: { r: 3, c: 1 } });
+        merges.push({ s: { r: 2, c: 2 }, e: { r: 2, c: 2 + criCols.length - 1 } });
+
+        let currentC = 2 + criCols.length;
+        if (tab.items.length > 0) {
+          header1.push(`Distributed Items (${rangeLbl})`);
+          for (let i = 1; i < tab.items.length; i++) header1.push('');
+          tab.items.forEach((item) => header2.push(item));
+          merges.push({
+            s: { r: 2, c: currentC },
+            e: { r: 2, c: currentC + tab.items.length - 1 },
+          });
+          currentC += tab.items.length;
+        }
+
+        header1.push('Manifest Name');
+        header2.push('');
+        merges.push({ s: { r: 2, c: currentC }, e: { r: 3, c: currentC } });
+
+        aoa.push([`${tab.title} — CRI Manifest HH Progress Report (${rangeLbl})`]);
         aoa.push([`Generated: ${getGmt6NowDisplay()}`]);
-        aoa.push(header);
+        aoa.push(header1);
+        aoa.push(header2);
 
         tabData.forEach((row) => {
-          const rowData = [
-            row.sl,
-            row.dp_name,
-            row['Total Manifest Target'] ?? 0,
-            row['Prev Distributed HH'] ?? 0,
-            row['HH Target'] ?? 0,
-            row['HH Covered'] ?? 0,
-            row['HH Achievement %'] ?? '0.00%',
-          ];
-          tab.items.forEach((item) => rowData.push(row[item] ?? 0));
-          rowData.push(row['Manifest Name'] || '-');
-          aoa.push(rowData);
+          const rowVals = [row.sl, row.dp_name];
+          criCols.forEach((c) => rowVals.push(row[c.key] ?? (c.kind === 'pct' ? '0.00%' : 0)));
+          tab.items.forEach((item) => rowVals.push(row[item] ?? 0));
+          rowVals.push(row['Manifest Name'] || '-');
+          aoa.push(rowVals);
         });
 
-        const totalRow = [
-          '',
-          'GRAND TOTAL',
-          totals['Total Manifest Target'] ?? 0,
-          totals['Prev Distributed HH'] ?? 0,
-          totals['HH Target'] ?? 0,
-          totals['HH Covered'] ?? 0,
-          totals['HH Achievement %'] ?? '0.00%',
-        ];
+        const totalRow = ['', 'GRAND TOTAL'];
+        criCols.forEach((c) => totalRow.push(totals[c.key] ?? (c.kind === 'pct' ? '0.00%' : 0)));
         tab.items.forEach((item) => totalRow.push(totals[item] ?? 0));
         totalRow.push('');
         aoa.push(totalRow);
       }
 
       const ws = XLSX.utils.aoa_to_sheet(aoa) as any;
-      const headerRows =
-        tab.layout === 'STANDARD' || tab.layout === 'PRODUCT_TARGETS' ? [2, 3] : [2];
       const totalRowIndex = aoa.length - 1;
 
       for (const key in ws) {
@@ -514,7 +648,7 @@ export default function ManifestProgressReportPage() {
         } else if (rowNum === 1) {
           cell.s.font = { italic: true, sz: 9, color: { rgb: '64748B' } };
           cell.s.alignment = { horizontal: 'left', vertical: 'center' };
-        } else if (headerRows.includes(rowNum)) {
+        } else if (rowNum === 2 || rowNum === 3) {
           cell.s.border = borderStyle;
           cell.s.font = { bold: true, sz: 10, color: { rgb: 'FFFFFF' } };
           cell.s.fill = { fgColor: { rgb: rowNum === 2 ? '1E293B' : '334155' } };
@@ -528,44 +662,37 @@ export default function ManifestProgressReportPage() {
         }
       }
 
-      if (
-        (tab.layout === 'STANDARD' || tab.layout === 'PRODUCT_TARGETS') &&
-        tab.sections.length > 0
-      ) {
-        if (!ws['!merges']) ws['!merges'] = [];
-        ws['!merges'].push({ s: { r: 2, c: 0 }, e: { r: 3, c: 0 } });
-        ws['!merges'].push({ s: { r: 2, c: 1 }, e: { r: 3, c: 1 } });
-
-        let currentC = 2;
-        tab.sections.forEach((sec) => {
-          ws['!merges'].push({
-            s: { r: 2, c: currentC },
-            e: { r: 2, c: currentC + sec.columns.length - 1 },
-          });
-          currentC += sec.columns.length;
-        });
-        ws['!merges'].push({ s: { r: 2, c: currentC }, e: { r: 3, c: currentC } });
+      if (merges.length > 0) {
+        ws['!merges'] = merges;
       }
 
-      const refRow = aoa[2] || [];
-      ws['!cols'] = refRow.map((_, colIdx) => {
-        let maxLen = colIdx === 0 ? 6 : colIdx === 1 ? 26 : 13;
-        for (let r = 2; r < aoa.length; r++) {
+      const colCount = (aoa[3] || aoa[2] || []).length;
+      ws['!cols'] = Array.from({ length: colCount }, (_, colIdx) => {
+        let maxLen = colIdx === 0 ? 6 : colIdx === 1 ? 26 : 15;
+        for (let r = 3; r < aoa.length; r++) {
           const val = aoa[r][colIdx] !== undefined ? String(aoa[r][colIdx]) : '';
           if (val.length > maxLen) maxLen = val.length;
         }
-        return { wch: Math.min(maxLen + 3, 38) };
+        return { wch: Math.min(Math.max(maxLen + 3, 14), 38) };
       });
+
+      ws['!rows'] = [{ hpt: 24 }, { hpt: 16 }, { hpt: 24 }, { hpt: 32 }];
 
       XLSX.utils.book_append_sheet(wb, ws, tab.title.substring(0, 31));
     });
 
-    XLSX.writeFile(wb, `Manifest_Progress_Report_${fromDate}_to_${toDate}.xlsx`);
+    XLSX.writeFile(wb, `Manifest_Progress_Report_${expFrom}_to_${expTo}.xlsx`);
   };
 
+  // =========================================================================
+  // LANDSCAPE PDF EXPORT
+  // =========================================================================
   const handleExportPDF = () => {
     if (Object.keys(reportData).length === 0) return;
     const doc = new jsPDF('landscape');
+    const expFrom = generatedRange.from || fromDate;
+    const expTo = generatedRange.to || toDate;
+    const rangeLbl = formatRangeLabel(expFrom, expTo);
     let addedPages = 0;
 
     reportTabs.forEach((tab) => {
@@ -577,13 +704,13 @@ export default function ManifestProgressReportPage() {
       addedPages += 1;
 
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(14);
+      doc.setFontSize(13);
       doc.setTextColor(15, 23, 42);
-      doc.text(`${tab.title} — Manifest Progress Report`, 14, 15);
+      doc.text(`${tab.title} — Manifest Progress Report`, 14, 14);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8.5);
       doc.setTextColor(100, 116, 139);
-      doc.text(`Period: ${fromDate} to ${toDate} | Generated: ${getGmt6NowDisplay()}`, 14, 21);
+      doc.text(`Period: ${rangeLbl} | Generated: ${getGmt6NowDisplay()}`, 14, 20);
 
       if (tab.layout === 'STANDARD' || tab.layout === 'PRODUCT_TARGETS') {
         const head1: any[] = [
@@ -591,41 +718,42 @@ export default function ManifestProgressReportPage() {
           { content: 'Distribution Point', rowSpan: 2 },
         ];
         const head2: any[] = [];
+        const allCols: ColumnDef[] = [];
 
         tab.sections.forEach((sec) => {
-          const isRefill = String(sec.type || '').toLowerCase().includes('refill');
+          const cols = buildSectionColumns(tab.layout, sec, rangeLbl);
+          const isRefill = tab.layout === 'STANDARD' && isRefillSection(sec);
           head1.push({
             content: isRefill ? `${sec.title} (+Backlog)` : sec.title,
-            colSpan: sec.columns.length,
+            colSpan: cols.length,
             styles: { halign: 'center' },
           });
-          sec.columns.forEach((col) => head2.push(col));
+          cols.forEach((c) => {
+            head2.push(c.label);
+            allCols.push(c);
+          });
         });
         head1.push({ content: 'Manifest Name', rowSpan: 2, styles: { halign: 'center' } });
 
         const body = tabData.map((row) => {
           const r = [row.sl, row.dp_name];
-          tab.sections.forEach((sec) =>
-            sec.columns.forEach((col) => r.push(row[`${sec.id}_${col}`] ?? '0'))
-          );
+          allCols.forEach((c) => r.push(row[c.key] ?? (c.kind === 'pct' ? '0.00%' : '0')));
           r.push(row['Manifest Name'] || '-');
           return r;
         });
 
         const foot = ['', 'GRAND TOTAL'];
-        tab.sections.forEach((sec) =>
-          sec.columns.forEach((col) => foot.push(totals[`${sec.id}_${col}`] ?? '0'))
-        );
+        allCols.forEach((c) => foot.push(totals[c.key] ?? (c.kind === 'pct' ? '0.00%' : '0')));
         foot.push('');
 
         autoTable(doc, {
           head: [head1, head2],
           body,
           foot: [foot],
-          startY: 26,
+          startY: 24,
           styles: {
-            fontSize: 7,
-            cellPadding: 2,
+            fontSize: 6.3,
+            cellPadding: 1.6,
             textColor: [15, 23, 42],
             lineColor: [203, 213, 225],
             lineWidth: 0.1,
@@ -635,30 +763,31 @@ export default function ManifestProgressReportPage() {
           theme: 'grid',
         });
       } else {
-        const head = [
-          [
-            'SL',
-            'Distribution Point',
-            'Total Manifest Target',
-            'Prev. Days Dist. HH',
-            'Target HH (Range)',
-            'HH Covered',
-            'HH %',
-            ...tab.items,
-            'Manifest Name',
-          ],
+        const criCols = buildSevenColDefs('cri', rangeLbl);
+        const head1: any[] = [
+          { content: 'SL', rowSpan: 2 },
+          { content: 'Distribution Point', rowSpan: 2 },
+          {
+            content: `${tab.title} — HH Progress`,
+            colSpan: criCols.length,
+            styles: { halign: 'center' },
+          },
         ];
+        if (tab.items.length > 0) {
+          head1.push({
+            content: `Distributed Items (${rangeLbl})`,
+            colSpan: tab.items.length,
+            styles: { halign: 'center' },
+          });
+        }
+        head1.push({ content: 'Manifest Name', rowSpan: 2, styles: { halign: 'center' } });
+
+        const head2 = [...criCols.map((c) => c.label), ...tab.items];
+
         const body = tabData.map((row) => {
-          const r = [
-            row.sl,
-            row.dp_name,
-            row['Total Manifest Target'] ?? 0,
-            row['Prev Distributed HH'] ?? 0,
-            row['HH Target'] ?? 0,
-            row['HH Covered'] ?? 0,
-            row['HH Achievement %'] ?? '0.00%',
-          ];
-          tab.items.forEach((item) => r.push(row[item] ?? '0'));
+          const r = [row.sl, row.dp_name];
+          criCols.forEach((c) => r.push(row[c.key] ?? (c.kind === 'pct' ? '0.00%' : '0')));
+          tab.items.forEach((item) => r.push(row[item] ?? 0));
           r.push(row['Manifest Name'] || '-');
           return r;
         });
@@ -666,23 +795,19 @@ export default function ManifestProgressReportPage() {
         const foot = [
           '',
           'GRAND TOTAL',
-          totals['Total Manifest Target'] ?? 0,
-          totals['Prev Distributed HH'] ?? 0,
-          totals['HH Target'] ?? 0,
-          totals['HH Covered'] ?? 0,
-          totals['HH Achievement %'] ?? '0.00%',
+          ...criCols.map((c) => totals[c.key] ?? (c.kind === 'pct' ? '0.00%' : 0)),
           ...tab.items.map((item) => totals[item] ?? 0),
           '',
         ];
 
         autoTable(doc, {
-          head,
+          head: [head1, head2],
           body,
           foot: [foot],
-          startY: 26,
+          startY: 24,
           styles: {
-            fontSize: 6.8,
-            cellPadding: 2,
+            fontSize: 6.3,
+            cellPadding: 1.6,
             textColor: [15, 23, 42],
             lineColor: [203, 213, 225],
             lineWidth: 0.1,
@@ -694,7 +819,7 @@ export default function ManifestProgressReportPage() {
       }
     });
 
-    doc.save(`Manifest_Progress_Report_${fromDate}_to_${toDate}.pdf`);
+    doc.save(`Manifest_Progress_Report_${expFrom}_to_${expTo}.pdf`);
   };
 
   const activeTab = reportTabs.find((t) => t.id === activeTabId) || null;
@@ -703,6 +828,11 @@ export default function ManifestProgressReportPage() {
     () =>
       activeTab && activeTabRows.length > 0 ? computeTabTotals(activeTab, activeTabRows) : null,
     [activeTab, activeTabRows]
+  );
+
+  const criColDefs = useMemo(
+    () => buildSevenColDefs('cri', activeRangeLabel),
+    [activeRangeLabel]
   );
 
   const filteredDps = useMemo(() => {
@@ -724,6 +854,62 @@ export default function ManifestProgressReportPage() {
         String(p.code || '').toLowerCase().includes(q)
     );
   }, [allProducts, modalProdSearch]);
+
+  const renderMetricCell = (col: ColumnDef, row: any, keyStr: string) => {
+    const val = row[col.key];
+
+    if (col.kind === 'pct') {
+      const pctStr = String(val || '0.00%');
+      const pct = parseFloat(pctStr) || 0;
+      const barColor =
+        pct >= 100 ? 'bg-emerald-500' : pct >= 50 ? 'bg-amber-500' : 'bg-rose-500';
+      return (
+        <td key={keyStr} className="p-2 border border-slate-200 text-center align-middle">
+          <div className="flex flex-col items-center gap-1 px-1.5 min-w-[78px]">
+            <span className="font-black text-xs text-slate-900 tabular-nums">{pctStr}</span>
+            <div className="w-full bg-slate-200 rounded-full h-1.5 overflow-hidden">
+              <div
+                className={`h-1.5 rounded-full ${barColor}`}
+                style={{ width: `${Math.min(pct, 100)}%` }}
+              />
+            </div>
+          </div>
+        </td>
+      );
+    }
+
+    const numVal = Number(val) || 0;
+    const isRefillTarget = Boolean(col.isRefillTarget && col.secId && row[`${col.secId}__is_refill`]);
+    const dailyTgt = col.secId ? Number(row[`${col.secId}__daily_target`]) || 0 : 0;
+    const backlogTgt = col.secId ? Number(row[`${col.secId}__backlog`]) || 0 : 0;
+
+    const toneCls =
+      col.tone === 'amber'
+        ? 'text-amber-800 bg-amber-50/40'
+        : col.tone === 'indigo'
+        ? 'text-indigo-700 bg-indigo-50/30'
+        : col.tone === 'sky'
+        ? 'text-sky-800 bg-sky-50/30'
+        : col.tone === 'emerald'
+        ? numVal > 0
+          ? 'text-emerald-700'
+          : 'text-slate-400'
+        : 'text-slate-800 bg-slate-50/50';
+
+    return (
+      <td
+        key={keyStr}
+        className={`p-2 border border-slate-200 text-center align-middle tabular-nums ${toneCls}`}
+      >
+        <span className="font-black text-sm">{numVal > 0 ? numVal.toLocaleString() : '-'}</span>
+        {isRefillTarget && backlogTgt > 0 && (
+          <span className="block text-[9.5px] font-bold text-amber-700 mt-0.5 whitespace-nowrap">
+            {dailyTgt.toLocaleString()} + {backlogTgt.toLocaleString()} BL
+          </span>
+        )}
+      </td>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
@@ -772,7 +958,7 @@ export default function ManifestProgressReportPage() {
                 Manifest Progress Report
               </h1>
               <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-                LPG Refill (+Monthly Backlog) &amp; CRI HH Target Progress Tracking
+                LPG Refill (+Monthly Backlog) &amp; Multi-Month 7-Column Manifest HH Progress
               </p>
             </div>
           </div>
@@ -979,7 +1165,7 @@ export default function ManifestProgressReportPage() {
               <div className="py-20 flex flex-col items-center justify-center text-slate-500 gap-2">
                 <Loader2 size={28} className="animate-spin text-indigo-600" />
                 <p className="text-xs font-black uppercase tracking-wider">
-                  Computing live targets, backlogs &amp; distributions...
+                  Computing live targets, backlogs &amp; 7-column progress...
                 </p>
               </div>
             ) : Object.keys(reportData).length === 0 || !activeTab ? (
@@ -990,8 +1176,8 @@ export default function ManifestProgressReportPage() {
                   Report&rdquo;
                 </p>
                 <p className="text-xs text-slate-500 max-w-md">
-                  LPG Refill automatically includes monthly backlog, and CRI tracks Total Manifest
-                  Target vs Previous Days vs In-Range Target HH.
+                  LPG Refill uses monthly target + backlog (3 columns), while all other manifest
+                  categories display the full 7-column Total vs Selected Date Range breakdown.
                 </p>
               </div>
             ) : (
@@ -1013,11 +1199,16 @@ export default function ManifestProgressReportPage() {
                           Distribution Point
                         </th>
                         {activeTab.sections.map((sec) => {
-                          const isRefill = String(sec.type || '').toLowerCase().includes('refill');
+                          const cols = buildSectionColumns(
+                            activeTab.layout,
+                            sec,
+                            activeRangeLabel
+                          );
+                          const isRefill = activeTab.layout === 'STANDARD' && isRefillSection(sec);
                           return (
                             <th
                               key={`super-${sec.id}`}
-                              colSpan={sec.columns.length}
+                              colSpan={cols.length}
                               className={`p-2 border text-[11px] font-black text-center uppercase tracking-wide ${
                                 isRefill
                                   ? 'bg-orange-100 border-orange-300 text-orange-950'
@@ -1041,53 +1232,94 @@ export default function ManifestProgressReportPage() {
                         </th>
                       </tr>
                       <tr>
-                        {activeTab.sections.map((sec) =>
-                          sec.columns.map((col, idx) => (
+                        {activeTab.sections.map((sec) => {
+                          const cols = buildSectionColumns(
+                            activeTab.layout,
+                            sec,
+                            activeRangeLabel
+                          );
+                          return cols.map((col, idx) => (
                             <th
                               key={`col-${sec.id}-${idx}`}
-                              className="p-2 bg-slate-100 border border-slate-300 text-[10px] font-black text-slate-700 text-center uppercase"
+                              className={`p-2 border text-[10px] font-black text-center uppercase max-w-[130px] leading-tight ${
+                                col.tone === 'amber'
+                                  ? 'bg-amber-100 border-amber-300 text-amber-950'
+                                  : col.tone === 'indigo'
+                                  ? 'bg-indigo-50 border-indigo-200 text-indigo-950'
+                                  : col.tone === 'sky'
+                                  ? 'bg-sky-50 border-sky-200 text-sky-950'
+                                  : 'bg-slate-100 border-slate-300 text-slate-700'
+                              }`}
                             >
-                              {col}
+                              {col.label}
                             </th>
-                          ))
-                        )}
+                          ));
+                        })}
                       </tr>
                     </>
                   ) : (
-                    <tr>
-                      <th className="p-2.5 bg-slate-900 text-white border border-slate-700 text-[10px] font-black text-center w-12 uppercase">
-                        SL
-                      </th>
-                      <th className="p-2.5 bg-slate-900 text-white border border-slate-700 text-[10px] font-black w-52 uppercase">
-                        Distribution Point
-                      </th>
-                      <th className="p-2.5 bg-slate-800 text-cyan-200 border border-slate-700 text-[10px] font-black text-center uppercase max-w-[115px]">
-                        Total Manifest Target
-                      </th>
-                      <th className="p-2.5 bg-amber-100 text-amber-950 border border-amber-300 text-[10px] font-black text-center uppercase max-w-[115px]">
-                        Prev. Days Distributed HH
-                      </th>
-                      <th className="p-2.5 bg-indigo-100 text-indigo-950 border border-indigo-300 text-[10px] font-black text-center uppercase max-w-[115px]">
-                        Target HH (In Range)
-                      </th>
-                      <th className="p-2.5 bg-sky-100 text-sky-950 border border-sky-300 text-[10px] font-black text-center uppercase max-w-[110px]">
-                        HH Covered
-                      </th>
-                      <th className="p-2.5 bg-indigo-100 text-indigo-950 border border-indigo-300 text-[10px] font-black text-center uppercase w-28">
-                        HH Achievement %
-                      </th>
-                      {activeTab.items.map((item, idx) => (
+                    <>
+                      <tr>
                         <th
-                          key={`col-${idx}`}
-                          className="p-2 bg-emerald-50 border border-emerald-200 text-[10px] font-black text-emerald-950 text-center uppercase max-w-[120px]"
+                          rowSpan={2}
+                          className="p-2.5 bg-slate-900 text-white border border-slate-700 text-[10.5px] font-black text-center w-12 uppercase"
                         >
-                          {item}
+                          SL
                         </th>
-                      ))}
-                      <th className="p-2.5 bg-slate-900 text-white border border-slate-700 text-[10px] font-black uppercase">
-                        Manifest Name
-                      </th>
-                    </tr>
+                        <th
+                          rowSpan={2}
+                          className="p-2.5 bg-slate-900 text-white border border-slate-700 text-[10.5px] font-black w-52 uppercase"
+                        >
+                          Distribution Point
+                        </th>
+                        <th
+                          colSpan={criColDefs.length}
+                          className="p-2 bg-indigo-100 border border-indigo-200 text-[11px] font-black text-indigo-950 text-center uppercase tracking-wide"
+                        >
+                          {activeTab.title} — Manifest HH Progress
+                        </th>
+                        {activeTab.items.length > 0 && (
+                          <th
+                            colSpan={activeTab.items.length}
+                            className="p-2 bg-emerald-100 border border-emerald-200 text-[11px] font-black text-emerald-950 text-center uppercase tracking-wide"
+                          >
+                            Distributed Items ({activeRangeLabel})
+                          </th>
+                        )}
+                        <th
+                          rowSpan={2}
+                          className="p-2.5 bg-slate-900 text-white border border-slate-700 text-[10.5px] font-black uppercase"
+                        >
+                          Manifest Name
+                        </th>
+                      </tr>
+                      <tr>
+                        {criColDefs.map((col, idx) => (
+                          <th
+                            key={`cri-h-${idx}`}
+                            className={`p-2 border text-[10px] font-black text-center uppercase max-w-[130px] leading-tight ${
+                              col.tone === 'amber'
+                                ? 'bg-amber-100 border-amber-300 text-amber-950'
+                                : col.tone === 'indigo'
+                                ? 'bg-indigo-50 border-indigo-200 text-indigo-950'
+                                : col.tone === 'sky'
+                                ? 'bg-sky-50 border-sky-200 text-sky-950'
+                                : 'bg-slate-100 border-slate-300 text-slate-700'
+                            }`}
+                          >
+                            {col.label}
+                          </th>
+                        ))}
+                        {activeTab.items.map((item, idx) => (
+                          <th
+                            key={`cri-item-h-${idx}`}
+                            className="p-2 bg-emerald-50 border border-emerald-200 text-[10px] font-black text-emerald-950 text-center uppercase max-w-[120px] leading-tight"
+                          >
+                            {item}
+                          </th>
+                        ))}
+                      </tr>
+                    </>
                   )}
                 </thead>
 
@@ -1114,71 +1346,16 @@ export default function ManifestProgressReportPage() {
                       {activeTab.layout === 'STANDARD' ||
                       activeTab.layout === 'PRODUCT_TARGETS' ? (
                         <>
-                          {activeTab.sections.map((sec) =>
-                            sec.columns.map((col, cIdx) => {
-                              const cellVal = row[`${sec.id}_${col}`];
-                              const lc = col.toLowerCase();
-                              const isPct = lc.includes('%') || lc.includes('achievement');
-                              const isTarget = lc === 'target';
-                              const isRefillTarget =
-                                isTarget && Boolean(row[`${sec.id}__is_refill`]);
-                              const dailyTgt = Number(row[`${sec.id}__daily_target`]) || 0;
-                              const backlogTgt = Number(row[`${sec.id}__backlog`]) || 0;
-
-                              if (isPct) {
-                                const pct = parseFloat(String(cellVal || '0')) || 0;
-                                const barColor =
-                                  pct >= 100
-                                    ? 'bg-emerald-500'
-                                    : pct >= 50
-                                    ? 'bg-amber-500'
-                                    : 'bg-rose-500';
-                                return (
-                                  <td
-                                    key={`data-${sec.id}-${cIdx}`}
-                                    className="p-2 border border-slate-200 text-center align-middle"
-                                  >
-                                    <div className="flex flex-col items-center gap-1 px-1.5 min-w-[78px]">
-                                      <span className="font-black text-xs text-slate-900 tabular-nums">
-                                        {cellVal || '0.00%'}
-                                      </span>
-                                      <div className="w-full bg-slate-200 rounded-full h-1.5 overflow-hidden">
-                                        <div
-                                          className={`h-1.5 rounded-full ${barColor}`}
-                                          style={{ width: `${Math.min(pct, 100)}%` }}
-                                        />
-                                      </div>
-                                    </div>
-                                  </td>
-                                );
-                              }
-
-                              const numVal = Number(cellVal) || 0;
-                              return (
-                                <td
-                                  key={`data-${sec.id}-${cIdx}`}
-                                  className="p-2 border border-slate-200 text-center align-middle tabular-nums"
-                                >
-                                  <span
-                                    className={`font-black text-sm ${
-                                      isTarget
-                                        ? 'text-indigo-700'
-                                        : numVal > 0
-                                        ? 'text-emerald-700'
-                                        : 'text-slate-400'
-                                    }`}
-                                  >
-                                    {numVal > 0 ? numVal.toLocaleString() : '-'}
-                                  </span>
-                                  {isRefillTarget && backlogTgt > 0 && (
-                                    <span className="block text-[9.5px] font-bold text-amber-700 mt-0.5 whitespace-nowrap">
-                                      {dailyTgt.toLocaleString()} + {backlogTgt.toLocaleString()} BL
-                                    </span>
-                                  )}
-                                </td>
-                              );
-                            })
-                          )}
+                          {activeTab.sections.map((sec) => {
+                            const cols = buildSectionColumns(
+                              activeTab.layout,
+                              sec,
+                              activeRangeLabel
+                            );
+                            return cols.map((col, cIdx) =>
+                              renderMetricCell(col, row, `data-${sec.id}-${cIdx}`)
+                            );
+                          })}
                           <td className="p-2 border border-slate-200 align-middle">
                             <div className="text-[10px] font-bold text-slate-800 bg-slate-100 p-1.5 rounded border border-slate-200 break-words max-w-[210px] leading-tight">
                               {row['Manifest Name'] || '-'}
@@ -1187,43 +1364,9 @@ export default function ManifestProgressReportPage() {
                         </>
                       ) : (
                         <>
-                          <td className="p-2 border border-slate-200 text-center align-middle font-black text-sm text-slate-800 bg-slate-50/60 tabular-nums">
-                            {Number(row['Total Manifest Target'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2 border border-slate-200 text-center align-middle font-extrabold text-sm text-amber-800 bg-amber-50/40 tabular-nums">
-                            {Number(row['Prev Distributed HH'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2 border border-slate-200 text-center align-middle font-black text-sm text-indigo-700 bg-indigo-50/40 tabular-nums">
-                            {Number(row['HH Target'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2 border border-slate-200 text-center align-middle font-black text-sm text-sky-800 bg-sky-50/40 tabular-nums">
-                            {Number(row['HH Covered'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2 border border-slate-200 text-center align-middle">
-                            {(() => {
-                              const pctStr = row['HH Achievement %'] || '0.00%';
-                              const pct = parseFloat(pctStr) || 0;
-                              const barColor =
-                                pct >= 100
-                                  ? 'bg-emerald-500'
-                                  : pct >= 50
-                                  ? 'bg-amber-500'
-                                  : 'bg-rose-500';
-                              return (
-                                <div className="flex flex-col items-center gap-1 px-1.5">
-                                  <span className="font-black text-xs text-slate-900 tabular-nums">
-                                    {pctStr}
-                                  </span>
-                                  <div className="w-full bg-slate-200 rounded-full h-1.5 overflow-hidden">
-                                    <div
-                                      className={`h-1.5 rounded-full ${barColor}`}
-                                      style={{ width: `${Math.min(pct, 100)}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              );
-                            })()}
-                          </td>
+                          {criColDefs.map((col, cIdx) =>
+                            renderMetricCell(col, row, `cri-data-${cIdx}`)
+                          )}
                           {activeTab.items.map((item, iIdx) => (
                             <td
                               key={`data-item-${iIdx}`}
@@ -1254,15 +1397,25 @@ export default function ManifestProgressReportPage() {
                       {activeTab.layout === 'STANDARD' ||
                       activeTab.layout === 'PRODUCT_TARGETS' ? (
                         <>
-                          {activeTab.sections.map((sec) =>
-                            sec.columns.map((col, cIdx) => {
-                              const val = activeTabTotals[`${sec.id}_${col}`];
-                              const isTarget = col.toLowerCase() === 'target';
-                              const isRefill =
-                                isTarget && Boolean(activeTabTotals[`${sec.id}__is_refill`]);
-                              const sumDaily =
-                                Number(activeTabTotals[`${sec.id}__daily_target`]) || 0;
-                              const sumBl = Number(activeTabTotals[`${sec.id}__backlog`]) || 0;
+                          {activeTab.sections.map((sec) => {
+                            const cols = buildSectionColumns(
+                              activeTab.layout,
+                              sec,
+                              activeRangeLabel
+                            );
+                            return cols.map((col, cIdx) => {
+                              const val = activeTabTotals[col.key];
+                              const isRefillTarget = Boolean(
+                                col.isRefillTarget &&
+                                  col.secId &&
+                                  activeTabTotals[`${col.secId}__is_refill`]
+                              );
+                              const sumDaily = col.secId
+                                ? Number(activeTabTotals[`${col.secId}__daily_target`]) || 0
+                                : 0;
+                              const sumBl = col.secId
+                                ? Number(activeTabTotals[`${col.secId}__backlog`]) || 0
+                                : 0;
                               return (
                                 <td
                                   key={`tot-${sec.id}-${cIdx}`}
@@ -1271,34 +1424,30 @@ export default function ManifestProgressReportPage() {
                                   <span className="text-sm font-black">
                                     {typeof val === 'number' ? val.toLocaleString() : val || '-'}
                                   </span>
-                                  {isRefill && sumBl > 0 && (
+                                  {isRefillTarget && sumBl > 0 && (
                                     <span className="block text-[9.5px] font-extrabold text-amber-800">
                                       {sumDaily.toLocaleString()} + {sumBl.toLocaleString()} BL
                                     </span>
                                   )}
                                 </td>
                               );
-                            })
-                          )}
+                            });
+                          })}
                           <td className="p-2.5 border border-emerald-200" />
                         </>
                       ) : (
                         <>
-                          <td className="p-2.5 border border-emerald-200 text-center text-sm tabular-nums">
-                            {Number(activeTabTotals['Total Manifest Target'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2.5 border border-emerald-200 text-center text-sm text-amber-900 tabular-nums">
-                            {Number(activeTabTotals['Prev Distributed HH'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2.5 border border-emerald-200 text-center text-sm text-indigo-900 tabular-nums">
-                            {Number(activeTabTotals['HH Target'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2.5 border border-emerald-200 text-center text-sm text-sky-900 tabular-nums">
-                            {Number(activeTabTotals['HH Covered'] || 0).toLocaleString()}
-                          </td>
-                          <td className="p-2.5 border border-emerald-200 text-center text-sm text-emerald-900 tabular-nums">
-                            {activeTabTotals['HH Achievement %'] || '0.00%'}
-                          </td>
+                          {criColDefs.map((col, cIdx) => {
+                            const val = activeTabTotals[col.key];
+                            return (
+                              <td
+                                key={`tot-cri-${cIdx}`}
+                                className="p-2.5 border border-emerald-200 text-center text-sm tabular-nums"
+                              >
+                                {typeof val === 'number' ? val.toLocaleString() : val || '0.00%'}
+                              </td>
+                            );
+                          })}
                           {activeTab.items.map((item, idx) => (
                             <td
                               key={`tot-item-${idx}`}
@@ -1363,10 +1512,12 @@ export default function ManifestProgressReportPage() {
                   className="w-full px-3.5 py-2.5 border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:border-indigo-500 outline-none cursor-pointer"
                 >
                   <option value="STANDARD">
-                    Standard (Target per Manifest Type + LPG Backlog)
+                    Standard (Refill 3-Col + Other Manifest Types 7-Col)
                   </option>
-                  <option value="PRODUCT_TARGETS">Product Targets (Target per item)</option>
-                  <option value="CRI">CRI Format (Full HH Target Breakdown &amp; Items)</option>
+                  <option value="PRODUCT_TARGETS">
+                    Product Targets (7-Col Multi-Month Progress per Item)
+                  </option>
+                  <option value="CRI">CRI Format (7-Col Manifest HH Progress &amp; Items)</option>
                 </select>
               </div>
               <div className="flex gap-2 pt-1">
@@ -1390,7 +1541,7 @@ export default function ManifestProgressReportPage() {
         </div>
       )}
 
-      {/* TAB SETTINGS MODAL */}
+      {/* TAB SETTINGS MODAL (REDUNDANT HH TARGET CALC MODE REMOVED) */}
       {isSettingsOpen && activeTabSettings && (
         <div
           className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
@@ -1470,58 +1621,44 @@ export default function ManifestProgressReportPage() {
                       Select Manifest Types above to generate report sections.
                     </p>
                   ) : (
-                    activeTabSettings.sections.map((sec) => (
-                      <div
-                        key={sec.id}
-                        className="p-3 border border-slate-200 rounded-xl bg-slate-50 flex flex-wrap justify-between items-center gap-2"
-                      >
-                        <span className="font-black text-indigo-800">{sec.title}</span>
-                        <div className="flex flex-wrap gap-1.5">
-                          {sec.columns.map((col, idx) => (
-                            <span
-                              key={idx}
-                              className="text-[10px] bg-white border border-slate-300 px-2 py-0.5 rounded font-bold text-slate-700"
-                            >
-                              {col}
+                    activeTabSettings.sections.map((sec) => {
+                      const isRefill = isRefillSection(sec);
+                      return (
+                        <div
+                          key={sec.id}
+                          className="p-3 border border-slate-200 rounded-xl bg-slate-50 flex flex-wrap justify-between items-center gap-2"
+                        >
+                          <span className="font-black text-indigo-800">{sec.title}</span>
+                          {isRefill ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {['Target (+Backlog)', 'Achieved', 'Achievement %'].map(
+                                (col, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="text-[10px] bg-orange-50 border border-orange-200 px-2 py-0.5 rounded font-bold text-orange-800"
+                                  >
+                                    {col}
+                                  </span>
+                                )
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[10px] bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 rounded font-extrabold text-indigo-800">
+                              7-Col Multi-Month Manifest HH Breakdown
                             </span>
-                          ))}
+                          )}
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {activeTabSettings.layout === 'CRI' && (
-                    <div className="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-2">
-                      <label className="block text-[10.5px] font-black text-indigo-950 uppercase">
-                        HH Target Calculation Mode (Optional Base Product)
-                      </label>
-                      <select
-                        value={activeTabSettings.baseTargetProduct || ''}
-                        onChange={(e) =>
-                          setActiveTabSettings({
-                            ...activeTabSettings,
-                            baseTargetProduct: e.target.value,
-                          })
-                        }
-                        className="w-full px-3 py-2 bg-white border border-indigo-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-600 cursor-pointer"
-                      >
-                        <option value="">
-                          ✨ Auto — Manifest Max HH Target (Recommended for New System)
-                        </option>
-                        {allProducts.map((prod) => (
-                          <option key={prod.id} value={prod.name}>
-                            Specific Base Product: {prod.name}
-                          </option>
-                        ))}
-                      </select>
-                      <p className="text-[10.5px] font-semibold text-indigo-800">
-                        In Auto mode, each manifest&apos;s HH target is extracted automatically and
-                        reduced by previous days&apos; distributed HH.
-                      </p>
-                    </div>
-                  )}
+                  <div className="p-3 rounded-xl bg-teal-50/70 border border-teal-200 text-[11px] font-semibold text-teal-950">
+                    Manifest HH values are automatically calculated from each manifest&apos;s
+                    dynamic <strong>Total HH</strong> recorded in Daily Distribution Reports (using
+                    Master Manifest Target &amp; Previous Distribution deduction).
+                  </div>
 
                   <div className="space-y-2">
                     <div className="flex flex-wrap justify-between items-center gap-2">

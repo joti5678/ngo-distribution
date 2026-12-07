@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
 import DistributionHistorySection, {
@@ -15,6 +15,9 @@ import ReportSubmitModals, {
   PendingSaveGroup,
   StockShortageItem,
 } from './components/ReportSubmitModals';
+import { Loader2, RotateCcw, Save, Trash2 } from 'lucide-react';
+
+type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
 
 interface PortalItem {
   id: string;
@@ -42,6 +45,12 @@ interface ProductItem {
   is_open_stock?: boolean | null;
 }
 
+interface ManifestTypeItem {
+  id: string;
+  name: string;
+  hh_calc_mode?: HhCalcMode | null;
+}
+
 interface MasterManifest {
   id: string;
   title: string;
@@ -58,6 +67,8 @@ interface MasterManifest {
   review_status: string | null;
   report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
   source_daily_report_name: string | null;
+  hh_calc_mode?: HhCalcMode | null;
+  effective_hh_calc_mode?: HhCalcMode;
   target_total: number;
   delivered_count: number;
   pending_count: number;
@@ -119,6 +130,46 @@ interface JobStatusItem {
   error_message: string | null;
 }
 
+interface SavedManifestDraftOverlay {
+  manifest_id: string;
+  total_hh: string;
+  total_hh_manually_edited: boolean;
+  products: {
+    product_id: string;
+    quantity: number;
+    item_hh: number;
+    hh_manually_edited: boolean;
+  }[];
+}
+
+interface SavedDraftPayload {
+  version: 1;
+  saved_at_ms: number;
+  manifests: Record<string, SavedManifestDraftOverlay>;
+}
+
+interface SavedDraftRow {
+  id: string;
+  distribution_point_id: string;
+  report_date: string;
+  remarks: string | null;
+  draft_data: SavedDraftPayload | null;
+  updated_by_id: string | null;
+  updated_by_name: string | null;
+  updated_by_email: string | null;
+  updated_at_gmt6: string | null;
+  updated_at: string;
+}
+
+interface LocalDraftRecord {
+  distribution_point_id: string;
+  report_date: string;
+  remarks: string;
+  draft_data: SavedDraftPayload;
+  saved_at_ms: number;
+  saved_by_name: string;
+}
+
 interface DraftProductLine {
   key: string;
   product_id: string;
@@ -139,12 +190,15 @@ interface DraftManifestBlock {
   manifest_type: string | null;
   report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
   source_daily_report_name: string | null;
+  hh_calc_mode: HhCalcMode;
   valid_from: string | null;
   valid_to: string | null;
   effective_active: boolean;
   total_hh: string;
+  total_hh_manually_edited: boolean;
   entry_mode: 'auto' | 'manual' | 'hybrid';
   fetch_status: 'not_fetched' | 'matched' | 'no_rows' | 'manual_only';
+  restored_from_draft: boolean;
   last_fetched_at: string | null;
   pdf_saved_path: string | null;
   raw_preview: string;
@@ -152,6 +206,7 @@ interface DraftManifestBlock {
 }
 
 const ALL_DPS_VALUE = 'ALL_DPS';
+const LOCAL_DRAFT_PREFIX = 'dp_daily_draft_v1::';
 
 const NO_SPINNER_CLS =
   '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
@@ -161,6 +216,104 @@ const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.preventDefault();
   }
 };
+
+function isValidHhCalcMode(val: any): val is HhCalcMode {
+  return val === 'max_item_hh' || val === 'sum_item_hh' || val === 'manual_required';
+}
+
+function getHhModeBadgeMeta(mode: HhCalcMode): { label: string; cls: string } {
+  if (mode === 'max_item_hh') {
+    return { label: 'Auto: MAX HH', cls: 'bg-teal-50 text-teal-800 border-teal-200' };
+  }
+  if (mode === 'manual_required') {
+    return { label: 'Manual HH Required', cls: 'bg-orange-50 text-orange-800 border-orange-300' };
+  }
+  return { label: 'Auto: SUM HH', cls: 'bg-blue-50 text-blue-800 border-blue-200' };
+}
+
+function computeAutoManifestHh(mode: HhCalcMode, lines: DraftProductLine[]): string {
+  const activeLines = lines.filter((pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0));
+  if (activeLines.length === 0) return '';
+  if (mode === 'manual_required') return '';
+  if (mode === 'max_item_hh') {
+    const maxVal = activeLines.reduce((mx, pl) => Math.max(mx, Number(pl.item_hh) || 0), 0);
+    return maxVal > 0 ? String(maxVal) : '';
+  }
+  const sumVal = activeLines.reduce((sum, pl) => sum + (Number(pl.item_hh) || 0), 0);
+  return sumVal > 0 ? String(sumVal) : '';
+}
+
+function getLocalDraftKey(dpId: string, reportDate: string): string {
+  return `${LOCAL_DRAFT_PREFIX}${dpId}::${reportDate}`;
+}
+
+function readLocalDraft(dpId: string, reportDate: string): LocalDraftRecord | null {
+  if (typeof window === 'undefined' || !dpId || !reportDate) return null;
+  try {
+    const raw = window.localStorage.getItem(getLocalDraftKey(dpId, reportDate));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.draft_data && typeof parsed.draft_data === 'object') {
+      return parsed as LocalDraftRecord;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalDraft(record: LocalDraftRecord) {
+  if (typeof window === 'undefined' || !record.distribution_point_id || !record.report_date) return;
+  try {
+    window.localStorage.setItem(
+      getLocalDraftKey(record.distribution_point_id, record.report_date),
+      JSON.stringify(record)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function removeLocalDraft(dpId: string, reportDate: string) {
+  if (typeof window === 'undefined' || !dpId || !reportDate) return;
+  try {
+    window.localStorage.removeItem(getLocalDraftKey(dpId, reportDate));
+  } catch {
+    // ignore
+  }
+}
+
+function serializeBlocksForDp(blocks: DraftManifestBlock[], dpId: string): SavedDraftPayload {
+  const manifestsMap: Record<string, SavedManifestDraftOverlay> = {};
+  for (const b of blocks) {
+    if (b.distribution_point_id !== dpId) continue;
+    const hasProducts = b.products.some(
+      (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+    );
+    const hasHh = b.total_hh.trim() !== '';
+    if (!hasProducts && !hasHh) continue;
+
+    manifestsMap[b.manifest_id] = {
+      manifest_id: b.manifest_id,
+      total_hh: b.total_hh,
+      total_hh_manually_edited: b.total_hh_manually_edited,
+      products: b.products
+        .filter((pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0))
+        .map((pl) => ({
+          product_id: pl.product_id,
+          quantity: pl.quantity,
+          item_hh: pl.item_hh,
+          hh_manually_edited: pl.hh_manually_edited,
+        })),
+    };
+  }
+
+  return {
+    version: 1,
+    saved_at_ms: Date.now(),
+    manifests: manifestsMap,
+  };
+}
 
 function generateClientRequestId(prefix = 'dist'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -267,6 +420,7 @@ function extractAutoQuantitiesFromLiveResult(
   rules: ManifestItemRule[]
 ): {
   productQuantities: Record<string, { qty: number }>;
+  extractedTotalCount: number;
   rawPreview: string;
   hasData: boolean;
 } {
@@ -276,6 +430,7 @@ function extractAutoQuantitiesFromLiveResult(
   if (headers.length === 0 || rows.length === 0) {
     return {
       productQuantities: {},
+      extractedTotalCount: 0,
       rawPreview: 'Portal returned 0 rows for this date.',
       hasData: false,
     };
@@ -352,6 +507,7 @@ function extractAutoQuantitiesFromLiveResult(
 
     return {
       productQuantities,
+      extractedTotalCount,
       rawPreview: previewParts.join(' | '),
       hasData: true,
     };
@@ -365,6 +521,7 @@ function extractAutoQuantitiesFromLiveResult(
 
   return {
     productQuantities,
+    extractedTotalCount,
     rawPreview: `${headers[totalColIdx] || 'Total'}: ${extractedTotalCount}`,
     hasData: true,
   };
@@ -373,22 +530,24 @@ function extractAutoQuantitiesFromLiveResult(
 export default function DpDailyReportGeneratorPage() {
   const defaultWorkerInitialized = useRef(false);
 
-  // Auto-detected logged-in user via secure /api/auth/me (zero client Supabase)
+  // Auto-detected logged-in user via secure /api/auth/me
   const [authUserId, setAuthUserId] = useState<string | null>(null);
   const [authUserName, setAuthUserName] = useState<string>('Unknown User');
   const [authUserEmail, setAuthUserEmail] = useState<string>('');
 
   const [loading, setLoading] = useState(true);
+  const [fetchedForDate, setFetchedForDate] = useState<string>('');
   const [todayDhaka, setTodayDhaka] = useState<string>('');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
   const [onlineWorkerCount, setOnlineWorkerCount] = useState<number>(0);
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
   const [targetWorkerId, setTargetWorkerId] = useState<string>('AUTO');
 
-  // Master data & History
+  // Master data, Saved Drafts & History
   const [sites, setSites] = useState<PortalItem[]>([]);
   const [dps, setDps] = useState<DpItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
+  const [manifestTypes, setManifestTypes] = useState<ManifestTypeItem[]>([]);
   const [manifests, setManifests] = useState<MasterManifest[]>([]);
   const [manifestItems, setManifestItems] = useState<ManifestItemRule[]>([]);
   const [inventoryRows, setInventoryRows] = useState<InventoryRow[]>([]);
@@ -397,6 +556,7 @@ export default function DpDailyReportGeneratorPage() {
   const [historyLimit, setHistoryLimit] = useState<number>(25);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState<boolean>(false);
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
+  const [savedDrafts, setSavedDrafts] = useState<SavedDraftRow[]>([]);
 
   // Workspace Selection
   const [reportDate, setReportDate] = useState<string>('');
@@ -416,15 +576,36 @@ export default function DpDailyReportGeneratorPage() {
   const [activeJobs, setActiveJobs] = useState<JobStatusItem[]>([]);
   const [triggeringFetch, setTriggeringFetch] = useState<boolean>(false);
 
-  // Unified Draft State + Ref for deterministic Auto-Fetch Summary
+  // Unified Draft State + Ref for deterministic Auto-Fetch & Auto-Save
   const [draftBlocks, setDraftBlocks] = useState<DraftManifestBlock[]>([]);
   const draftBlocksRef = useRef<DraftManifestBlock[]>([]);
+  const latestRemarksRef = useRef<string>('');
   const [draftInitializedKey, setDraftInitializedKey] = useState<string>('');
   const [manualAddManifestId, setManualAddManifestId] = useState<string>('');
+
+  // Hybrid Shared Draft (Cloud + LocalStorage) States
+  const [isUserDirty, setIsUserDirty] = useState<boolean>(false);
+  const [draftSaveState, setDraftSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>(
+    'idle'
+  );
+  const [activeDraftMeta, setActiveDraftMeta] = useState<{
+    source: 'cloud' | 'local';
+    savedAtText: string;
+    savedByName: string;
+    dpIds: string[];
+  } | null>(null);
+  const [discardingDraft, setDiscardingDraft] = useState<boolean>(false);
+
+  const contextVersionRef = useRef<number>(0);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     draftBlocksRef.current = draftBlocks;
   }, [draftBlocks]);
+
+  useEffect(() => {
+    latestRemarksRef.current = remarks;
+  }, [remarks]);
 
   // Notification banner
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -443,10 +624,10 @@ export default function DpDailyReportGeneratorPage() {
   const [successPopup, setSuccessPopup] = useState<ActionSuccessInfo | null>(null);
   const activeRequestIdRef = useRef<string | null>(null);
 
-  const showNotice = (type: 'ok' | 'err', text: string) => {
+  const showNotice = useCallback((type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
     setTimeout(() => setNotice(null), 6000);
-  };
+  }, []);
 
   // Detect logged-in user securely from /api/auth/me
   useEffect(() => {
@@ -520,13 +701,16 @@ export default function DpDailyReportGeneratorPage() {
       setSites(data.sites || []);
       setDps(data.distribution_points || []);
       setProducts(data.products || []);
+      setManifestTypes(data.manifest_types || []);
       setManifests(data.manifests || []);
       setManifestItems(data.manifest_items || []);
       setInventoryRows(data.inventory || []);
       setHistoryDistributions(data.history_distributions || []);
       setTotalHistoryCount(data.total_history_count || 0);
       setLiveResults(data.live_results || []);
+      setSavedDrafts(data.saved_drafts || []);
       setWorkers(data.workers || []);
+      setFetchedForDate(targetDate);
 
       if (data.worker?.status) setWorkerStatus(data.worker.status);
       if (typeof data.worker?.online_count === 'number') {
@@ -595,7 +779,7 @@ export default function DpDailyReportGeneratorPage() {
     return () => clearInterval(timer);
   }, [reportDate, activeJobIds, selectedDpId, historyLimit]);
 
-  const callApi = async (action: string, payload?: any) => {
+  const callApi = useCallback(async (action: string, payload?: any) => {
     const res = await fetch('/api/dp/daily-report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -609,7 +793,7 @@ export default function DpDailyReportGeneratorPage() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Operation failed');
     return data;
-  };
+  }, []);
 
   const callApiWithRetry = async (
     action: string,
@@ -686,6 +870,17 @@ export default function DpDailyReportGeneratorPage() {
   const productById = (id: string) => products.find((p) => p.id === id) || null;
   const dpNameById = (id: string | null) => dpById(id)?.name || 'Unknown DP';
 
+  const resolveManifestHhMode = (m: MasterManifest): HhCalcMode => {
+    if (isValidHhCalcMode(m.effective_hh_calc_mode)) return m.effective_hh_calc_mode;
+    if (isValidHhCalcMode(m.hh_calc_mode)) return m.hh_calc_mode;
+    const typeKey = String(m.manifest_type || '').trim().toLowerCase();
+    const matchedType = manifestTypes.find(
+      (t) => String(t.name || '').trim().toLowerCase() === typeKey
+    );
+    if (isValidHhCalcMode(matchedType?.hh_calc_mode)) return matchedType!.hh_calc_mode;
+    return 'sum_item_hh';
+  };
+
   const getWarehouseIdFor = (dpId: string, stream: 'LPG' | 'NFI'): string | null => {
     const dp = dpById(dpId);
     if (!dp) return null;
@@ -708,28 +903,104 @@ export default function DpDailyReportGeneratorPage() {
     return looksLpg ? 'LPG' : 'NFI';
   };
 
-  const computeContextKey = (
-    dpId: string,
-    dt: string,
-    sf: 'ALL' | 'LPG' | 'NFI',
-    incPend: boolean,
-    incInact: boolean
-  ) => `${dpId}|${dt}|${sf}|${incPend}|${incInact}`;
+  // streamFilter বাদ রাখা হয়েছে যাতে All / LPG / NFI ট্যাবে ক্লিক করলে ড্রাফট না হারায়
+  const computeContextKey = (dpId: string, dt: string, incPend: boolean, incInact: boolean) =>
+    `${dpId}|${dt}|${incPend}|${incInact}`;
 
-  const buildFreshDraftBlocks = (overrideLiveResults?: LiveResultRow[]) => {
+  // Build blocks with strict per-DP priority: Saved Draft (Cloud/Local) > GDT Live Pre-fill > Blank
+  const buildDraftBlocksForContext = (
+    ignoreSavedDraft = false,
+    overrideLiveResults?: LiveResultRow[]
+  ) => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
+      setActiveDraftMeta(null);
+      setIsUserDirty(false);
       return;
+    }
+
+    contextVersionRef.current += 1;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
     }
 
     const lrSource = overrideLiveResults || liveResults;
     const targetDpIds = isAllDpsMode ? dps.map((d) => d.id) : [selectedDpId];
     const targetDpSet = new Set(targetDpIds);
 
+    // প্রতি DP-র জন্য সর্বশেষ ড্রাফট (Cloud বনাম LocalStorage) খুঁজে বের করা
+    const draftByDp = new Map<
+      string,
+      {
+        payload: SavedDraftPayload;
+        remarks: string;
+        source: 'cloud' | 'local';
+        savedAtText: string;
+        savedByName: string;
+        savedAtMs: number;
+      }
+    >();
+    let needsCloudSyncFromLocal = false;
+
+    if (!ignoreSavedDraft) {
+      for (const dpId of targetDpIds) {
+        const cloudRow =
+          savedDrafts.find(
+            (d) =>
+              d.distribution_point_id === dpId &&
+              String(d.report_date || '').split('T')[0] === reportDate
+          ) || null;
+        const localRow = readLocalDraft(dpId, reportDate);
+
+        const cloudTimeMs = cloudRow?.updated_at ? new Date(cloudRow.updated_at).getTime() : 0;
+        const localTimeMs = localRow?.saved_at_ms || 0;
+
+        if (localRow && localTimeMs > cloudTimeMs + 2000) {
+          draftByDp.set(dpId, {
+            payload: localRow.draft_data,
+            remarks: localRow.remarks || '',
+            source: 'local',
+            savedAtText: formatDhakaTime(new Date(localTimeMs).toISOString()),
+            savedByName: localRow.saved_by_name || authUserName,
+            savedAtMs: localTimeMs,
+          });
+          needsCloudSyncFromLocal = true;
+        } else if (cloudRow && cloudRow.draft_data) {
+          draftByDp.set(dpId, {
+            payload: cloudRow.draft_data,
+            remarks: cloudRow.remarks || '',
+            source: 'cloud',
+            savedAtText: cloudRow.updated_at_gmt6 || formatDhakaTime(cloudRow.updated_at),
+            savedByName: cloudRow.updated_by_name || 'Officer',
+            savedAtMs: cloudTimeMs,
+          });
+        } else if (localRow) {
+          draftByDp.set(dpId, {
+            payload: localRow.draft_data,
+            remarks: localRow.remarks || '',
+            source: 'local',
+            savedAtText: formatDhakaTime(new Date(localTimeMs).toISOString()),
+            savedByName: localRow.saved_by_name || authUserName,
+            savedAtMs: localTimeMs,
+          });
+          needsCloudSyncFromLocal = true;
+        }
+      }
+    }
+
+    const draftManifestIds = new Set<string>();
+    for (const dInfo of draftByDp.values()) {
+      for (const mId of Object.keys(dInfo.payload.manifests || {})) {
+        draftManifestIds.add(mId);
+      }
+    }
+
     const eligibleManifests = manifests.filter((m) => {
+      if (draftManifestIds.has(m.id) && m.distribution_point_id && targetDpSet.has(m.distribution_point_id)) {
+        return true;
+      }
       if (!m.distribution_point_id || !targetDpSet.has(m.distribution_point_id)) return false;
-      const stream = detectManifestStream(m);
-      if (streamFilter !== 'ALL' && stream !== streamFilter) return false;
       if (!includeInactiveManifests && !m.effective_active) return false;
       if (!includePendingManifests && m.review_status === 'pending_review') return false;
       return true;
@@ -750,31 +1021,59 @@ export default function DpDailyReportGeneratorPage() {
     });
 
     const blocks: DraftManifestBlock[] = eligibleManifests.map((m) => {
-      const dpId = m.distribution_point_id || selectedDpId;
+      const dpId = m.distribution_point_id || (!isAllDpsMode ? selectedDpId : dps[0]?.id || '');
       const stream = detectManifestStream(m);
-      const rules = manifestItems.filter((it) => it.manifest_id === m.id);
+      const hhMode = resolveManifestHhMode(m);
+      const rules = manifestItems
+        .filter((it) => it.manifest_id === m.id)
+        .sort((a, b) => (Number(a.sort_order) || 999) - (Number(b.sort_order) || 999));
 
-      const matchedLive = findLatestLiveResult(
-        lrSource,
-        reportDate,
-        m.portal_manifest_name,
-        m.source_daily_report_name
-      );
+      const dpDraft = draftByDp.get(dpId);
 
-      if (matchedLive && m.report_category !== 'manual_only') {
-        const parsed = extractAutoQuantitiesFromLiveResult(matchedLive, m, rules);
+      // অগ্রাধিকার ১: ওই DP-র সেভ করা ড্রাফট থাকলে সেটিই লোড হবে (GDT ওভাররাইট করবে না)
+      if (dpDraft) {
+        const savedM = dpDraft.payload.manifests?.[m.id];
+        const savedProds = savedM?.products || [];
+        const savedByProdId = new Map<string, SavedManifestDraftOverlay['products'][number]>();
+        for (const sp of savedProds) {
+          if (sp.product_id) savedByProdId.set(sp.product_id, sp);
+        }
+
+        const usedProdIds = new Set<string>();
         const prodLines: DraftProductLine[] = rules.map((r, idx) => {
-          const qty = parsed.productQuantities[r.product_id]?.qty ?? 0;
+          usedProdIds.add(r.product_id);
+          const sp = savedByProdId.get(r.product_id);
           return {
             key: `${m.id}_${r.product_id}_${idx}`,
             product_id: r.product_id,
             qty_per_hh: Number(r.qty_per_hh) || 1,
             report_column_header: r.report_column_header || '',
-            quantity: qty,
-            item_hh: qty,
-            hh_manually_edited: false,
+            quantity: sp ? Number(sp.quantity) || 0 : 0,
+            item_hh: sp ? Number(sp.item_hh) || 0 : 0,
+            hh_manually_edited: sp ? Boolean(sp.hh_manually_edited) : false,
           };
         });
+
+        savedProds.forEach((sp, idx) => {
+          if (sp.product_id && !usedProdIds.has(sp.product_id)) {
+            prodLines.push({
+              key: `${m.id}_draft_${sp.product_id}_${idx}`,
+              product_id: sp.product_id,
+              qty_per_hh: 1,
+              report_column_header: '',
+              quantity: Number(sp.quantity) || 0,
+              item_hh: Number(sp.item_hh) || 0,
+              hh_manually_edited: Boolean(sp.hh_manually_edited),
+            });
+          }
+        });
+
+        const savedManuallyEdited = Boolean(savedM?.total_hh_manually_edited);
+        const restoredTotalHh = savedM
+          ? savedManuallyEdited || hhMode === 'manual_required'
+            ? String(savedM.total_hh || '')
+            : savedM.total_hh || computeAutoManifestHh(hhMode, prodLines)
+          : '';
 
         return {
           manifest_id: m.id,
@@ -786,12 +1085,72 @@ export default function DpDailyReportGeneratorPage() {
           manifest_type: m.manifest_type,
           report_category: m.report_category,
           source_daily_report_name: m.source_daily_report_name,
+          hh_calc_mode: hhMode,
           valid_from: m.valid_from,
           valid_to: m.valid_to,
           effective_active: m.effective_active,
-          total_hh: '',
+          total_hh: restoredTotalHh,
+          total_hh_manually_edited: savedManuallyEdited,
+          entry_mode: savedM ? 'hybrid' : m.report_category === 'manual_only' ? 'manual' : 'auto',
+          fetch_status: m.report_category === 'manual_only' ? 'manual_only' : 'not_fetched',
+          restored_from_draft: Boolean(savedM),
+          last_fetched_at: null,
+          pdf_saved_path: null,
+          raw_preview: '',
+          products: prodLines,
+        };
+      }
+
+      // অগ্রাধিকার ২: ওই DP-তে ড্রাফট না থাকলে GDT লাইভ ডেটা প্রি-ফিল (কিন্তু অটো-ড্রাফট সেভ হবে না)
+      const matchedLive = findLatestLiveResult(
+        lrSource,
+        reportDate,
+        m.portal_manifest_name,
+        m.source_daily_report_name
+      );
+
+      if (matchedLive && m.report_category !== 'manual_only') {
+        const parsed = extractAutoQuantitiesFromLiveResult(matchedLive, m, rules);
+        const prodLines: DraftProductLine[] = rules.map((r, idx) => {
+          const qty = parsed.hasData ? parsed.productQuantities[r.product_id]?.qty ?? 0 : 0;
+          return {
+            key: `${m.id}_${r.product_id}_${idx}`,
+            product_id: r.product_id,
+            qty_per_hh: Number(r.qty_per_hh) || 1,
+            report_column_header: r.report_column_header || '',
+            quantity: qty,
+            item_hh: qty,
+            hh_manually_edited: false,
+          };
+        });
+
+        const autoHh = parsed.hasData
+          ? hhMode === 'manual_required'
+            ? parsed.extractedTotalCount > 0
+              ? String(parsed.extractedTotalCount)
+              : ''
+            : computeAutoManifestHh(hhMode, prodLines)
+          : '';
+
+        return {
+          manifest_id: m.id,
+          distribution_point_id: dpId,
+          stream_type: stream,
+          title: m.title,
+          portal_site_id: m.portal_site_id,
+          portal_manifest_name: m.portal_manifest_name,
+          manifest_type: m.manifest_type,
+          report_category: m.report_category,
+          source_daily_report_name: m.source_daily_report_name,
+          hh_calc_mode: hhMode,
+          valid_from: m.valid_from,
+          valid_to: m.valid_to,
+          effective_active: m.effective_active,
+          total_hh: autoHh,
+          total_hh_manually_edited: false,
           entry_mode: 'auto',
           fetch_status: parsed.hasData ? 'matched' : 'no_rows',
+          restored_from_draft: false,
           last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
           pdf_saved_path: matchedLive.pdf_saved_path || null,
           raw_preview: parsed.rawPreview,
@@ -799,6 +1158,7 @@ export default function DpDailyReportGeneratorPage() {
         };
       }
 
+      // অগ্রাধিকার ৩: খালি ড্রাফট
       const prodLines: DraftProductLine[] = rules.map((r, idx) => ({
         key: `${m.id}_${r.product_id}_${idx}`,
         product_id: r.product_id,
@@ -819,12 +1179,15 @@ export default function DpDailyReportGeneratorPage() {
         manifest_type: m.manifest_type,
         report_category: m.report_category,
         source_daily_report_name: m.source_daily_report_name,
+        hh_calc_mode: hhMode,
         valid_from: m.valid_from,
         valid_to: m.valid_to,
         effective_active: m.effective_active,
         total_hh: '',
+        total_hh_manually_edited: false,
         entry_mode: m.report_category === 'manual_only' ? 'manual' : 'auto',
         fetch_status: m.report_category === 'manual_only' ? 'manual_only' : 'not_fetched',
+        restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
         raw_preview: '',
@@ -832,12 +1195,240 @@ export default function DpDailyReportGeneratorPage() {
       };
     });
 
+    // সর্বশেষ ড্রাফট মেটাডাটা প্রস্তুত করা
+    const draftEntries = Array.from(draftByDp.entries());
+    let summaryMeta: {
+      source: 'cloud' | 'local';
+      savedAtText: string;
+      savedByName: string;
+      dpIds: string[];
+    } | null = null;
+    let restoredRemarks = '';
+
+    if (draftEntries.length > 0) {
+      draftEntries.sort((a, b) => b[1].savedAtMs - a[1].savedAtMs);
+      const newest = draftEntries[0][1];
+      summaryMeta = {
+        source: newest.source,
+        savedAtText: newest.savedAtText,
+        savedByName: newest.savedByName,
+        dpIds: draftEntries.map(([id]) => id),
+      };
+      restoredRemarks = newest.remarks || '';
+    }
+
     setDraftBlocks(blocks);
+    setRemarks(restoredRemarks);
+    setActiveDraftMeta(summaryMeta);
+    setDraftSaveState(summaryMeta ? 'saved' : 'idle');
+    setIsUserDirty(needsCloudSyncFromLocal);
+  };
+
+  // Save Draft(s) to Cloud DB + LocalStorage (supports both Single DP and ALL_DPS mode)
+  const persistDraftNow = useCallback(
+    async (manualTrigger = false) => {
+      if (loadedDist || !selectedDpId || !reportDate) return;
+      const versionAtStart = contextVersionRef.current;
+      const currentBlocks = draftBlocksRef.current;
+      const currentRemarks = latestRemarksRef.current;
+
+      const dpIdsToSave: string[] = [];
+      if (selectedDpId === ALL_DPS_VALUE) {
+        const dpSet = new Set<string>(activeDraftMeta?.dpIds || []);
+        for (const b of currentBlocks) {
+          const hasData =
+            b.total_hh.trim() !== '' ||
+            b.products.some((pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0));
+          if (hasData && b.distribution_point_id) dpSet.add(b.distribution_point_id);
+        }
+        dpIdsToSave.push(...Array.from(dpSet));
+      } else {
+        dpIdsToSave.push(selectedDpId);
+      }
+
+      if (dpIdsToSave.length === 0) {
+        if (manualTrigger) showNotice('err', 'No draft input to save yet.');
+        return;
+      }
+
+      const draftsPayload = dpIdsToSave.map((dpId) => {
+        const data = serializeBlocksForDp(currentBlocks, dpId);
+        writeLocalDraft({
+          distribution_point_id: dpId,
+          report_date: reportDate,
+          remarks: currentRemarks,
+          draft_data: data,
+          saved_at_ms: data.saved_at_ms,
+          saved_by_name: authUserName,
+        });
+        return {
+          distribution_point_id: dpId,
+          remarks: currentRemarks,
+          draft_data: data,
+        };
+      });
+
+      setDraftSaveState('saving');
+      try {
+        const res = await callApi('save_draft', {
+          report_date: reportDate,
+          drafts: draftsPayload,
+        });
+
+        if (versionAtStart !== contextVersionRef.current) return;
+
+        const savedAtText = res.saved_at_gmt6 || formatDhakaTime(new Date().toISOString());
+        const savedByName = res.saved_by_name || authUserName;
+
+        setActiveDraftMeta({
+          source: 'cloud',
+          savedAtText,
+          savedByName,
+          dpIds: dpIdsToSave,
+        });
+        setDraftSaveState('saved');
+        setIsUserDirty(false);
+
+        if (Array.isArray(res.saved_drafts) && res.saved_drafts.length > 0) {
+          setSavedDrafts((prev) => {
+            const incoming = res.saved_drafts as SavedDraftRow[];
+            const incomingKeys = new Set(
+              incoming.map(
+                (r) => `${r.distribution_point_id}::${String(r.report_date).split('T')[0]}`
+              )
+            );
+            const kept = prev.filter(
+              (d) =>
+                !incomingKeys.has(
+                  `${d.distribution_point_id}::${String(d.report_date).split('T')[0]}`
+                )
+            );
+            return [...kept, ...incoming];
+          });
+        }
+
+        if (manualTrigger) {
+          showNotice(
+            'ok',
+            `Draft saved to cloud (${savedAtText})${
+              dpIdsToSave.length > 1 ? ` for ${dpIdsToSave.length} DPs` : ''
+            }.`
+          );
+        }
+      } catch (err: any) {
+        if (versionAtStart !== contextVersionRef.current) return;
+        setDraftSaveState('error');
+        setActiveDraftMeta({
+          source: 'local',
+          savedAtText: formatDhakaTime(new Date().toISOString()),
+          savedByName: authUserName,
+          dpIds: dpIdsToSave,
+        });
+        if (manualTrigger) {
+          showNotice(
+            'err',
+            `Cloud draft save failed (saved locally in browser): ${err?.message || 'Network error'}`
+          );
+        }
+      }
+    },
+    [loadedDist, selectedDpId, reportDate, activeDraftMeta, authUserName, callApi, showNotice]
+  );
+
+  // Debounced Auto-Save (কেবল ইউজার নিজে টাইপ/পরিবর্তন করলে — GDT প্রি-ফিল থেকে নয়)
+  useEffect(() => {
+    if (!isUserDirty || loadedDist || !selectedDpId || !reportDate) return;
+
+    // তাৎক্ষণিক লোকাল ব্যাকআপ
+    if (selectedDpId !== ALL_DPS_VALUE) {
+      const data = serializeBlocksForDp(draftBlocks, selectedDpId);
+      writeLocalDraft({
+        distribution_point_id: selectedDpId,
+        report_date: reportDate,
+        remarks,
+        draft_data: data,
+        saved_at_ms: data.saved_at_ms,
+        saved_by_name: authUserName,
+      });
+    } else {
+      const activeDpSet = new Set<string>();
+      for (const b of draftBlocks) {
+        const hasData =
+          b.total_hh.trim() !== '' ||
+          b.products.some((pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0));
+        if (hasData && b.distribution_point_id) activeDpSet.add(b.distribution_point_id);
+      }
+      for (const dpId of activeDpSet) {
+        const data = serializeBlocksForDp(draftBlocks, dpId);
+        writeLocalDraft({
+          distribution_point_id: dpId,
+          report_date: reportDate,
+          remarks,
+          draft_data: data,
+          saved_at_ms: data.saved_at_ms,
+          saved_by_name: authUserName,
+        });
+      }
+    }
+
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    autosaveTimerRef.current = setTimeout(() => {
+      persistDraftNow(false);
+    }, 2500);
+
+    return () => {
+      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    };
+  }, [draftBlocks, remarks, isUserDirty, loadedDist, selectedDpId, reportDate, authUserName, persistDraftNow]);
+
+  // Discard Saved Draft (Cloud + Local) & Restore Fresh / GDT Pre-fill
+  const handleDiscardDraft = async () => {
+    if (!selectedDpId || !reportDate) return;
+    const dpIdsToDelete =
+      selectedDpId === ALL_DPS_VALUE
+        ? activeDraftMeta?.dpIds || dps.map((d) => d.id)
+        : [selectedDpId];
+    if (dpIdsToDelete.length === 0) return;
+
+    setDiscardingDraft(true);
+    try {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      for (const dpId of dpIdsToDelete) {
+        removeLocalDraft(dpId, reportDate);
+      }
+      await callApi('delete_draft', {
+        report_date: reportDate,
+        distribution_point_ids: dpIdsToDelete,
+      });
+
+      const delSet = new Set(dpIdsToDelete);
+      setSavedDrafts((prev) =>
+        prev.filter(
+          (d) =>
+            !(delSet.has(d.distribution_point_id) && String(d.report_date).split('T')[0] === reportDate)
+        )
+      );
+      buildDraftBlocksForContext(true);
+      showNotice('ok', 'Saved draft discarded. Restored fresh / synced portal inputs.');
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to discard draft.');
+    } finally {
+      setDiscardingDraft(false);
+    }
   };
 
   const handleLoadPreviousReport = (dist: HistoryDistributionRecord) => {
     const dpId = dist.distribution_points?.id || dist.distribution_point_id;
     const distDateStr = String(dist.distribution_date || '').split('T')[0];
+
+    contextVersionRef.current += 1;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
 
     const savedItemsByManifest = new Map<string, typeof dist.distribution_items>();
     for (const it of dist.distribution_items || []) {
@@ -869,6 +1460,7 @@ export default function DpDailyReportGeneratorPage() {
     for (const masterM of dpManifests) {
       handledManifestIds.add(masterM.id);
       const stream = detectManifestStream(masterM);
+      const hhMode = resolveManifestHhMode(masterM);
       const rules = manifestItems.filter((r) => r.manifest_id === masterM.id);
       const savedLines = savedItemsByManifest.get(masterM.id) || [];
 
@@ -914,6 +1506,11 @@ export default function DpDailyReportGeneratorPage() {
         }
       });
 
+      const autoFromLoaded = computeAutoManifestHh(hhMode, prodLines);
+      const savedHhStr = savedManifestHhRow
+        ? String(savedManifestHhRow.manifest_total_hh)
+        : autoFromLoaded;
+
       loadedBlocks.push({
         manifest_id: masterM.id,
         distribution_point_id: dpId,
@@ -924,12 +1521,15 @@ export default function DpDailyReportGeneratorPage() {
         manifest_type: masterM.manifest_type,
         report_category: masterM.report_category,
         source_daily_report_name: masterM.source_daily_report_name,
+        hh_calc_mode: hhMode,
         valid_from: masterM.valid_from,
         valid_to: masterM.valid_to,
         effective_active: computeManifestActiveOnDate(masterM, distDateStr),
-        total_hh: savedManifestHhRow ? String(savedManifestHhRow.manifest_total_hh) : '',
+        total_hh: savedHhStr,
+        total_hh_manually_edited: Boolean(savedManifestHhRow && savedHhStr !== autoFromLoaded),
         entry_mode: savedLines.length > 0 ? 'hybrid' : 'manual',
         fetch_status: 'not_fetched',
+        restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
         raw_preview: '',
@@ -944,6 +1544,19 @@ export default function DpDailyReportGeneratorPage() {
       );
       const firstProdType = String(items[0]?.products?.product_type || '').toLowerCase();
       const stream: 'LPG' | 'NFI' = firstProdType.includes('lpg') ? 'LPG' : 'NFI';
+      const prodLines: DraftProductLine[] = items.map((si, idx) => {
+        const qty = Number(si.quantity) || 0;
+        const itemHh = Number(si.total_hh) || 0;
+        return {
+          key: `${mId}_${si.product_id}_${idx}`,
+          product_id: si.product_id,
+          qty_per_hh: 1,
+          report_column_header: '',
+          quantity: qty,
+          item_hh: itemHh,
+          hh_manually_edited: itemHh !== qty,
+        };
+      });
 
       loadedBlocks.push({
         manifest_id: mId,
@@ -955,35 +1568,27 @@ export default function DpDailyReportGeneratorPage() {
         manifest_type: null,
         report_category: 'manual_only',
         source_daily_report_name: null,
+        hh_calc_mode: 'sum_item_hh',
         valid_from: null,
         valid_to: null,
         effective_active: true,
-        total_hh: savedManifestHhRow ? String(savedManifestHhRow.manifest_total_hh) : '',
+        total_hh: savedManifestHhRow
+          ? String(savedManifestHhRow.manifest_total_hh)
+          : computeAutoManifestHh('sum_item_hh', prodLines),
+        total_hh_manually_edited: Boolean(savedManifestHhRow),
         entry_mode: 'hybrid',
         fetch_status: 'not_fetched',
+        restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
         raw_preview: '',
-        products: items.map((si, idx) => {
-          const qty = Number(si.quantity) || 0;
-          const itemHh = Number(si.total_hh) || 0;
-          return {
-            key: `${mId}_${si.product_id}_${idx}`,
-            product_id: si.product_id,
-            qty_per_hh: 1,
-            report_column_header: '',
-            quantity: qty,
-            item_hh: itemHh,
-            hh_manually_edited: itemHh !== qty,
-          };
-        }),
+        products: prodLines,
       });
     }
 
     const nextKey = computeContextKey(
       dpId,
       distDateStr,
-      'ALL',
       includePendingManifests,
       includeInactiveManifests
     );
@@ -991,6 +1596,9 @@ export default function DpDailyReportGeneratorPage() {
     setSubmitStatusText('');
     setSubmitErrorText('');
     setDuplicateWarningOpen(false);
+    setIsUserDirty(false);
+    setActiveDraftMeta(null);
+    setDraftSaveState('idle');
     setSelectedDpId(dpId);
     setReportDate(distDateStr);
     setStreamFilter('ALL');
@@ -1014,6 +1622,7 @@ export default function DpDailyReportGeneratorPage() {
     setSubmitErrorText('');
     setLoadedDist(null);
     setRemarks('');
+    setIsUserDirty(false);
     setDraftInitializedKey('');
     showNotice('ok', 'Switched back to New Report Draft mode.');
   };
@@ -1021,20 +1630,25 @@ export default function DpDailyReportGeneratorPage() {
   const currentContextKey = computeContextKey(
     selectedDpId,
     reportDate,
-    streamFilter,
     includePendingManifests,
     includeInactiveManifests
   );
 
   useEffect(() => {
-    if (!loading && selectedDpId && reportDate && currentContextKey !== draftInitializedKey) {
+    if (
+      !loading &&
+      selectedDpId &&
+      reportDate &&
+      fetchedForDate === reportDate &&
+      currentContextKey !== draftInitializedKey
+    ) {
       setLoadedDist(null);
-      setRemarks('');
-      buildFreshDraftBlocks();
+      buildDraftBlocksForContext(false);
       setDraftInitializedKey(currentContextKey);
     }
-  }, [loading, currentContextKey]);
+  }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, savedDrafts]);
 
+  // Apply Live GDT Results (does NOT auto-save draft — only fills screen inputs)
   const applyLiveResultsToDraft = (
     latestLiveResults: LiveResultRow[],
     allManifests: MasterManifest[],
@@ -1090,6 +1704,18 @@ export default function DpDailyReportGeneratorPage() {
               };
             });
 
+      let nextTotalHh = block.total_hh;
+      if (!block.total_hh_manually_edited) {
+        if (parsed.hasData) {
+          nextTotalHh =
+            block.hh_calc_mode === 'manual_required'
+              ? parsed.extractedTotalCount > 0
+                ? String(parsed.extractedTotalCount)
+                : block.total_hh
+              : computeAutoManifestHh(block.hh_calc_mode, nextProducts);
+        }
+      }
+
       if (parsed.hasData) {
         matchedManifests += 1;
         const blockQty = nextProducts.reduce((s, p) => s + (p.quantity || 0), 0);
@@ -1106,8 +1732,10 @@ export default function DpDailyReportGeneratorPage() {
 
       return {
         ...block,
+        total_hh: nextTotalHh,
         entry_mode: 'auto' as const,
         fetch_status: (parsed.hasData ? 'matched' : 'no_rows') as 'matched' | 'no_rows',
+        restored_from_draft: false,
         last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
         pdf_saved_path: matchedLive.pdf_saved_path || null,
         raw_preview: parsed.rawPreview,
@@ -1145,7 +1773,7 @@ export default function DpDailyReportGeneratorPage() {
       }
     }
 
-    const fetchableBlocks = draftBlocks.filter(
+    const fetchableBlocks = visibleDraftBlocks.filter(
       (b) =>
         b.report_category !== 'manual_only' &&
         b.portal_site_id &&
@@ -1206,6 +1834,7 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
+  // Input Handlers (সব ইউজার এডিটে isUserDirty = true ও ডায়নামিক HH রিক্যালকুলেট)
   const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
     const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
@@ -1214,10 +1843,26 @@ export default function DpDailyReportGeneratorPage() {
         return {
           ...b,
           total_hh: cleaned,
+          total_hh_manually_edited: true,
           entry_mode: b.entry_mode === 'auto' ? 'hybrid' : b.entry_mode,
         };
       })
     );
+    if (!loadedDist) setIsUserDirty(true);
+  };
+
+  const resetBlockTotalHhToAuto = (manifestId: string) => {
+    setDraftBlocks((prev) =>
+      prev.map((b) => {
+        if (b.manifest_id !== manifestId) return b;
+        return {
+          ...b,
+          total_hh: computeAutoManifestHh(b.hh_calc_mode, b.products),
+          total_hh_manually_edited: false,
+        };
+      })
+    );
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   const updateProductLine = (
@@ -1231,13 +1876,29 @@ export default function DpDailyReportGeneratorPage() {
         const nextProducts = b.products.map((pl) =>
           pl.key === lineKey ? { ...pl, ...patch } : pl
         );
+        const hasAnyActive = nextProducts.some(
+          (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+        );
+        let nextTotalHh = b.total_hh;
+        let nextManualFlag = b.total_hh_manually_edited;
+
+        if (!hasAnyActive) {
+          nextTotalHh = '';
+          nextManualFlag = false;
+        } else if (!b.total_hh_manually_edited && b.hh_calc_mode !== 'manual_required') {
+          nextTotalHh = computeAutoManifestHh(b.hh_calc_mode, nextProducts);
+        }
+
         return {
           ...b,
+          total_hh: nextTotalHh,
+          total_hh_manually_edited: nextManualFlag,
           entry_mode: b.entry_mode === 'auto' ? 'hybrid' : b.entry_mode,
           products: nextProducts,
         };
       })
     );
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   const handleProductQtyChange = (manifestId: string, pl: DraftProductLine, rawVal: string) => {
@@ -1281,6 +1942,7 @@ export default function DpDailyReportGeneratorPage() {
         };
       })
     );
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   const handleAddManualManifestBlock = () => {
@@ -1306,12 +1968,15 @@ export default function DpDailyReportGeneratorPage() {
         manifest_type: m.manifest_type,
         report_category: m.report_category,
         source_daily_report_name: m.source_daily_report_name,
+        hh_calc_mode: resolveManifestHhMode(m),
         valid_from: m.valid_from,
         valid_to: m.valid_to,
         effective_active: m.effective_active,
         total_hh: '',
+        total_hh_manually_edited: false,
         entry_mode: 'manual',
         fetch_status: 'manual_only',
+        restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
         raw_preview: '',
@@ -1327,6 +1992,7 @@ export default function DpDailyReportGeneratorPage() {
       },
     ]);
     setManualAddManifestId('');
+    if (!loadedDist) setIsUserDirty(true);
   };
 
   // --- LIVE WAREHOUSE STOCK LOOKUP ---
@@ -1363,6 +2029,22 @@ export default function DpDailyReportGeneratorPage() {
         : 0;
     return { whId, available: currentStock + prevAddedBack, isOpenStock: false };
   };
+
+  const visibleDraftBlocks = useMemo(() => {
+    if (streamFilter === 'ALL') return draftBlocks;
+    return draftBlocks.filter((b) => b.stream_type === streamFilter);
+  }, [draftBlocks, streamFilter]);
+
+  const missingHhBlocks = useMemo(() => {
+    return draftBlocks.filter((b) => {
+      const hasActiveLine = b.products.some(
+        (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+      );
+      if (!hasActiveLine) return false;
+      const parsed = parseInt(b.total_hh.trim(), 10);
+      return !Number.isFinite(parsed) || parsed <= 0;
+    });
+  }, [draftBlocks]);
 
   const productSummaryList = (() => {
     const totals = new Map<
@@ -1516,7 +2198,7 @@ export default function DpDailyReportGeneratorPage() {
 
   const blocksByDp = (() => {
     const map = new Map<string, DraftManifestBlock[]>();
-    for (const b of draftBlocks) {
+    for (const b of visibleDraftBlocks) {
       const list = map.get(b.distribution_point_id) || [];
       list.push(b);
       map.set(b.distribution_point_id, list);
@@ -1533,6 +2215,26 @@ export default function DpDailyReportGeneratorPage() {
   const handleInitiateSubmit = async () => {
     if (saveGroups.length === 0 || !reportDate) {
       showNotice('err', 'Enter at least one product quantity or HH before submitting.');
+      return;
+    }
+
+    if (missingHhBlocks.length > 0) {
+      const firstMissing = missingHhBlocks[0];
+      if (streamFilter !== 'ALL' && firstMissing.stream_type !== streamFilter) {
+        setStreamFilter('ALL');
+      }
+      showNotice(
+        'err',
+        `Manifest Total HH is required for ${missingHhBlocks.length} manifest(s): ${missingHhBlocks
+          .map((m) => m.title)
+          .slice(0, 2)
+          .join(', ')}${missingHhBlocks.length > 2 ? '...' : ''}`
+      );
+      setTimeout(() => {
+        document
+          .getElementById(`manifest-block-${firstMissing.manifest_id}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 100);
       return;
     }
 
@@ -1583,6 +2285,7 @@ export default function DpDailyReportGeneratorPage() {
     const reqId = activeRequestIdRef.current;
     const wasUpdatingLoaded = saveGroups.some((g) => Boolean(g.distribution_id));
     const submittedDateCopy = reportDate;
+    const submittedDpIdsCopy = Array.from(new Set(saveGroups.map((g) => g.distribution_point_id)));
 
     try {
       const res = await callApiWithRetry(
@@ -1611,6 +2314,15 @@ export default function DpDailyReportGeneratorPage() {
         (statusMsg) => setSubmitStatusText(statusMsg)
       );
 
+      // সাবমিশন সফল -> সংশ্লিষ্ট সব DP-র লোকাল ড্রাফট ক্লিয়ার
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      for (const dpId of submittedDpIdsCopy) {
+        removeLocalDraft(dpId, submittedDateCopy);
+      }
+
       activeRequestIdRef.current = null;
       setSubmitStatusText('');
       setSubmitErrorText('');
@@ -1619,6 +2331,9 @@ export default function DpDailyReportGeneratorPage() {
       setDuplicateExistingReports([]);
       setIsAdditionalConfirmed(false);
       setLoadedDist(null);
+      setIsUserDirty(false);
+      setActiveDraftMeta(null);
+      setDraftSaveState('idle');
       setRemarks('');
 
       await fetchData(reportDate, activeJobIds, historyLimit);
@@ -1809,8 +2524,8 @@ export default function DpDailyReportGeneratorPage() {
               DP Daily Distribution Report Generator (Auto + Manual)
             </h1>
             <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-              Combined LPG &amp; NFI single transaction per DP, All-DP batch fetch (LPG → NFI),
-              stock check &amp; atomic ledger save
+              Combined LPG &amp; NFI single transaction per DP, dynamic Manifest HH, shared cloud
+              draft &amp; atomic ledger save
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1869,7 +2584,7 @@ export default function DpDailyReportGeneratorPage() {
           </div>
         )}
 
-        {/* Spacious 2-Row Control & Auto-Fetch Bar (Dedicated Wide Row for SportyDatePicker) */}
+        {/* Spacious Control & Auto-Fetch Bar */}
         <div className="bg-white border border-indigo-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
           {/* Row 1: Distribution Point + Stream View */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end text-xs">
@@ -1922,7 +2637,7 @@ export default function DpDailyReportGeneratorPage() {
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  All
+                  All ({draftBlocks.length})
                 </button>
                 <button
                   type="button"
@@ -1933,7 +2648,7 @@ export default function DpDailyReportGeneratorPage() {
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  LPG
+                  LPG ({lpgInDraftCount})
                 </button>
                 <button
                   type="button"
@@ -1944,7 +2659,7 @@ export default function DpDailyReportGeneratorPage() {
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  NFI
+                  NFI ({nfiInDraftCount})
                 </button>
               </div>
             </div>
@@ -1965,7 +2680,9 @@ export default function DpDailyReportGeneratorPage() {
               <button
                 type="button"
                 onClick={handleAutoFetchDailyData}
-                disabled={triggeringFetch || activeJobIds.length > 0 || draftBlocks.length === 0}
+                disabled={
+                  triggeringFetch || activeJobIds.length > 0 || visibleDraftBlocks.length === 0
+                }
                 className="flex-1 py-3 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs sm:text-sm font-black shadow-md disabled:opacity-45 transition cursor-pointer"
               >
                 {activeJobIds.length > 0
@@ -2005,7 +2722,7 @@ export default function DpDailyReportGeneratorPage() {
             </div>
           </div>
 
-          {/* Row 3: Secondary options */}
+          {/* Row 3: Secondary options + Draft Status */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
             <div className="flex flex-wrap items-center gap-3.5">
               <div className="flex items-center gap-1.5">
@@ -2059,12 +2776,25 @@ export default function DpDailyReportGeneratorPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 font-bold border border-indigo-200">
-                LPG: {lpgInDraftCount}
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 font-bold border border-emerald-200">
-                NFI: {nfiInDraftCount}
-              </span>
+              {!loadedDist && draftSaveState === 'saving' && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 font-bold border border-indigo-200">
+                  <Loader2 size={11} className="animate-spin" />
+                  Saving Draft...
+                </span>
+              )}
+              {!loadedDist && activeDraftMeta && draftSaveState !== 'saving' && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold border ${
+                    activeDraftMeta.source === 'cloud'
+                      ? 'bg-sky-50 text-sky-900 border-sky-200'
+                      : 'bg-amber-50 text-amber-900 border-amber-300'
+                  }`}
+                >
+                  <Save size={11} />
+                  {activeDraftMeta.source === 'cloud' ? 'Shared Draft' : 'Local Backup'}:{' '}
+                  {activeDraftMeta.savedAtText}
+                </span>
+              )}
               <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold border border-slate-200">
                 Date: {formatDisplayDate(reportDate || todayDhaka)}
               </span>
@@ -2100,6 +2830,51 @@ export default function DpDailyReportGeneratorPage() {
             </div>
           )}
         </div>
+
+        {/* Saved Shared Draft Recovery Banner */}
+        {!loadedDist && activeDraftMeta && (
+          <div className="bg-sky-50 border-2 border-sky-300 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs shadow-xs">
+            <div className="flex items-start sm:items-center gap-2.5 text-sky-950">
+              <span className="w-8 h-8 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0">
+                <Save size={15} />
+              </span>
+              <div>
+                <p className="font-black text-sky-950">
+                  Shared Draft Active (
+                  {isAllDpsMode
+                    ? `${activeDraftMeta.dpIds.length} DP(s)`
+                    : selectedDp?.name || 'DP'}{' '}
+                  • {formatDisplayDate(reportDate)})
+                </p>
+                <p className="text-sky-800 font-semibold mt-0.5">
+                  Last saved by <strong>{activeDraftMeta.savedByName}</strong> at{' '}
+                  <strong>{activeDraftMeta.savedAtText}</strong>. Draft takes priority over GDT
+                  auto-fill until submitted or discarded.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => persistDraftNow(true)}
+                disabled={draftSaveState === 'saving'}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-extrabold text-xs disabled:opacity-50 cursor-pointer"
+              >
+                <Save size={12} />
+                <span>{draftSaveState === 'saving' ? 'Saving...' : 'Save Now'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDiscardDraft}
+                disabled={discardingDraft}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-700 hover:bg-rose-50 font-extrabold text-xs disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 size={12} />
+                <span>{discardingDraft ? 'Discarding...' : 'Discard Draft'}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Editing Loaded Report Banner OR Same-Day Existing Report Warning Banner */}
         {loadedDist ? (
@@ -2159,7 +2934,7 @@ export default function DpDailyReportGeneratorPage() {
             <div className="xl:col-span-8 space-y-4">
               <div className="bg-white border border-slate-200 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
                 <span className="text-xs font-black text-slate-800">
-                  Manifests in Draft ({draftBlocks.length}) —{' '}
+                  Manifests in Draft ({visibleDraftBlocks.length}) —{' '}
                   {isAllDpsMode
                     ? `All DPs (${blocksByDp.length})`
                     : selectedDp?.name || 'Select DP'}{' '}
@@ -2192,7 +2967,7 @@ export default function DpDailyReportGeneratorPage() {
                 </div>
               </div>
 
-              {draftBlocks.length === 0 ? (
+              {visibleDraftBlocks.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2 shadow-sm">
                   <p className="text-sm font-bold text-slate-700">
                     No active manifests found for{' '}
@@ -2228,20 +3003,37 @@ export default function DpDailyReportGeneratorPage() {
 
                     {dpGroup.blocks.map((block) => {
                       const isLpg = block.stream_type === 'LPG';
+                      const hhBadge = getHhModeBadgeMeta(block.hh_calc_mode);
+                      const hasActiveLine = block.products.some(
+                        (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
+                      );
+                      const parsedHh = parseInt(block.total_hh.trim(), 10);
+                      const isMissingRequiredHh =
+                        hasActiveLine && (!Number.isFinite(parsedHh) || parsedHh <= 0);
+
                       return (
                         <div
+                          id={`manifest-block-${block.manifest_id}`}
                           key={block.manifest_id}
                           className={`bg-white rounded-2xl border overflow-hidden shadow-sm border-l-4 ${
                             isLpg ? 'border-l-indigo-600' : 'border-l-emerald-600'
                           } ${
-                            block.fetch_status === 'matched'
+                            isMissingRequiredHh
+                              ? 'border-rose-400 ring-2 ring-rose-100'
+                              : block.restored_from_draft
+                              ? 'border-sky-300'
+                              : block.fetch_status === 'matched'
                               ? 'border-emerald-300'
                               : 'border-slate-200'
                           }`}
                         >
                           <div
                             className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
-                              block.fetch_status === 'matched'
+                              isMissingRequiredHh
+                                ? 'bg-rose-50/50 border-rose-200'
+                                : block.restored_from_draft
+                                ? 'bg-sky-50/40 border-sky-200'
+                                : block.fetch_status === 'matched'
                                 ? 'bg-emerald-50/40 border-emerald-200'
                                 : 'bg-slate-50 border-slate-200'
                             }`}
@@ -2271,12 +3063,22 @@ export default function DpDailyReportGeneratorPage() {
                                     {block.manifest_type}
                                   </span>
                                 )}
-                                {block.fetch_status === 'matched' && (
+                                <span
+                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${hhBadge.cls}`}
+                                >
+                                  {hhBadge.label}
+                                </span>
+                                {block.restored_from_draft && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800">
+                                    💾 From Draft
+                                  </span>
+                                )}
+                                {block.fetch_status === 'matched' && !block.restored_from_draft && (
                                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
                                     ✓ Auto-Matched ({formatDhakaTime(block.last_fetched_at)})
                                   </span>
                                 )}
-                                {block.fetch_status === 'no_rows' && (
+                                {block.fetch_status === 'no_rows' && !block.restored_from_draft && (
                                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
                                     0 rows on portal for {reportDate}
                                   </span>
@@ -2297,26 +3099,74 @@ export default function DpDailyReportGeneratorPage() {
                               )}
                             </div>
 
-                            <div
-                              className="flex items-center gap-2 shrink-0 bg-white border border-slate-300 rounded-xl px-3 py-1.5"
-                              title="Optional manifest-level Total HH (for CRI / unique HH tracking). Does not change product quantities."
-                            >
-                              <label className="text-xs font-bold text-slate-600">
-                                Total HH:
-                              </label>
-                              <input
-                                type="number"
-                                inputMode="numeric"
-                                min={0}
-                                value={block.total_hh}
-                                placeholder="Optional"
-                                onWheel={(e) => e.currentTarget.blur()}
-                                onKeyDown={preventArrowKeyStep}
-                                onChange={(e) =>
-                                  updateBlockTotalHh(block.manifest_id, e.target.value)
-                                }
-                                className={`w-20 text-right font-extrabold text-sm text-indigo-700 placeholder:text-slate-300 placeholder:font-normal focus:outline-none ${NO_SPINNER_CLS}`}
-                              />
+                            {/* Dynamic & Mandatory Manifest Total HH Input */}
+                            <div className="flex flex-col items-end gap-1 shrink-0">
+                              <div
+                                className={`flex items-center gap-2 rounded-xl px-3 py-1.5 border-2 transition ${
+                                  isMissingRequiredHh
+                                    ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-200'
+                                    : block.hh_calc_mode === 'manual_required' && !block.total_hh
+                                    ? 'bg-amber-50 border-amber-400'
+                                    : block.total_hh_manually_edited
+                                    ? 'bg-indigo-50 border-indigo-400'
+                                    : 'bg-white border-slate-300'
+                                }`}
+                                title="Manifest-level Total HH (required whenever distributed quantity > 0)"
+                              >
+                                <label
+                                  className={`text-xs font-black ${
+                                    isMissingRequiredHh ? 'text-rose-700' : 'text-slate-700'
+                                  }`}
+                                >
+                                  Total HH{hasActiveLine ? ' *' : ''}:
+                                </label>
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={0}
+                                  value={block.total_hh}
+                                  placeholder={
+                                    hasActiveLine
+                                      ? 'Required'
+                                      : block.hh_calc_mode === 'manual_required'
+                                      ? 'Manual'
+                                      : 'Auto'
+                                  }
+                                  onWheel={(e) => e.currentTarget.blur()}
+                                  onKeyDown={preventArrowKeyStep}
+                                  onChange={(e) =>
+                                    updateBlockTotalHh(block.manifest_id, e.target.value)
+                                  }
+                                  className={`w-20 text-right font-black text-sm focus:outline-none bg-transparent ${NO_SPINNER_CLS} ${
+                                    isMissingRequiredHh
+                                      ? 'text-rose-700 placeholder:text-rose-400'
+                                      : 'text-indigo-700 placeholder:text-slate-300 placeholder:font-semibold'
+                                  }`}
+                                />
+                                {block.hh_calc_mode !== 'manual_required' &&
+                                  block.total_hh_manually_edited && (
+                                    <button
+                                      type="button"
+                                      onClick={() => resetBlockTotalHhToAuto(block.manifest_id)}
+                                      className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-0.5 cursor-pointer"
+                                      title="Restore automatic HH calculation"
+                                    >
+                                      <RotateCcw size={10} />
+                                      <span>Auto</span>
+                                    </button>
+                                  )}
+                              </div>
+
+                              {isMissingRequiredHh && (
+                                <span className="text-[10px] font-black text-rose-600">
+                                  ⚠ Enter Manifest Total HH before submit
+                                </span>
+                              )}
+                              {!isMissingRequiredHh && block.total_hh_manually_edited && (
+                                <span className="text-[10px] font-bold text-indigo-700">
+                                  Manual override active
+                                </span>
+                              )}
                             </div>
                           </div>
 
@@ -2477,14 +3327,17 @@ export default function DpDailyReportGeneratorPage() {
                 <textarea
                   rows={2}
                   value={remarks}
-                  onChange={(e) => setRemarks(e.target.value)}
+                  onChange={(e) => {
+                    setRemarks(e.target.value);
+                    if (!loadedDist) setIsUserDirty(true);
+                  }}
                   placeholder="Add any field remarks, litigation notes, or manual adjustment explanations..."
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs outline-none focus:border-indigo-500"
                 />
               </div>
             </div>
 
-            {/* RIGHT (4 cols): STATIC Stock Check & Product Summary + STATIC Load Previous Report */}
+            {/* RIGHT (4 cols): Stock Check & Final Summary + Save Draft + Load Previous Report */}
             <div className="xl:col-span-4 space-y-4">
               <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                 <div className="p-4 bg-slate-900 text-white space-y-1">
@@ -2497,6 +3350,18 @@ export default function DpDailyReportGeneratorPage() {
                 </div>
 
                 <div className="p-4 space-y-4">
+                  {missingHhBlocks.length > 0 && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
+                      <p className="font-extrabold">
+                        ⚠ Manifest Total HH Missing ({missingHhBlocks.length})
+                      </p>
+                      <p className="text-[11px]">
+                        Enter <strong>Total HH</strong> for:{' '}
+                        {missingHhBlocks.map((m) => m.title).join(', ')}
+                      </p>
+                    </div>
+                  )}
+
                   {stockShortages.length > 0 && (
                     <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
                       <p className="font-extrabold">
@@ -2598,14 +3463,44 @@ export default function DpDailyReportGeneratorPage() {
                         : `Review & Submit Combined Report (${totalLinesToSave} Lines)`}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={handleCopyWhatsAppSummary}
-                      disabled={saveGroups.length === 0}
-                      className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
-                    >
-                      Copy WhatsApp EOD Summary
-                    </button>
+                    {!loadedDist ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => persistDraftNow(true)}
+                          disabled={
+                            draftSaveState === 'saving' ||
+                            (saveGroups.length === 0 && !remarks.trim())
+                          }
+                          className="py-2 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-900 text-xs font-extrabold disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          {draftSaveState === 'saving' ? (
+                            <Loader2 size={13} className="animate-spin" />
+                          ) : (
+                            <Save size={13} />
+                          )}
+                          <span>{draftSaveState === 'saving' ? 'Saving...' : 'Save Draft'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleCopyWhatsAppSummary}
+                          disabled={saveGroups.length === 0}
+                          className="py-2 px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                        >
+                          WhatsApp EOD
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCopyWhatsAppSummary}
+                        disabled={saveGroups.length === 0}
+                        className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                      >
+                        Copy WhatsApp EOD Summary
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

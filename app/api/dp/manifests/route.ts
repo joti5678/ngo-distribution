@@ -3,6 +3,21 @@ import { getGdtAdminSupabase } from '@/lib/gdtServer';
 import { resolveWarehouseAuth } from '@/lib/warehouseServer';
 import { verifyGlobalMasterPassword } from '@/lib/masterPassword';
 
+type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
+
+function sanitizeHhCalcMode(raw: any, allowNull: true): HhCalcMode | null;
+function sanitizeHhCalcMode(raw: any, allowNull?: false): HhCalcMode;
+function sanitizeHhCalcMode(raw: any, allowNull = false): HhCalcMode | null {
+  const clean = String(raw ?? '').trim();
+  if (!clean || clean === 'inherit') {
+    return allowNull ? null : 'sum_item_hh';
+  }
+  if (clean === 'max_item_hh' || clean === 'sum_item_hh' || clean === 'manual_required') {
+    return clean;
+  }
+  return allowNull ? null : 'sum_item_hh';
+}
+
 function getTodayDhakaIso(): string {
   try {
     return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' });
@@ -178,7 +193,7 @@ async function runProductKeywordAutoAttach(
     supabase.from('manifest_items').select('manifest_id, product_id, sort_order'),
     supabase
       .from('manifest_types')
-      .select('id, name, default_report_category, default_source_daily_report')
+      .select('id, name, default_report_category, default_source_daily_report, hh_calc_mode')
       .eq('is_active', true),
   ]);
 
@@ -378,7 +393,7 @@ export async function GET(req: NextRequest) {
       supabase
         .from('manifest_types')
         .select(
-          'id, name, sort_order, is_active, match_keywords, default_report_category, default_source_daily_report'
+          'id, name, sort_order, is_active, match_keywords, default_report_category, default_source_daily_report, hh_calc_mode'
         )
         .eq('is_active', true)
         .order('sort_order', { ascending: true })
@@ -794,7 +809,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Universal Camp -> DP routing rule saved.' });
     }
 
-    // 3. Save or Create Manifest Type Routing Rule + Default Products
+    // 3. Save or Create Manifest Type Routing Rule + HH Rule + Default Products (Auto-Cascade Rename)
     if (action === 'save_manifest_type_rule') {
       const {
         id,
@@ -802,10 +817,12 @@ export async function POST(req: NextRequest) {
         keywords_text,
         default_report_category,
         default_source_daily_report,
+        hh_calc_mode,
         default_products,
       } = payload || {};
 
-      if (!name?.trim()) {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) {
         return NextResponse.json({ error: 'Manifest Type name is required.' }, { status: 400 });
       }
 
@@ -823,19 +840,45 @@ export async function POST(req: NextRequest) {
         ? default_report_category
         : 'manual_only';
 
+      const cleanHhCalcMode = sanitizeHhCalcMode(hh_calc_mode, false);
+
       let typeId = id as string | null;
+      let cascadedManifests = false;
 
       if (typeId) {
+        // নাম পরিবর্তন হলে পুরোনো সব ম্যানিফেস্ট ও কি-ওয়ার্ড রুলে স্বয়ংক্রিয়ভাবে নতুন নাম আপডেট করা
+        const { data: prevType } = await supabase
+          .from('manifest_types')
+          .select('name')
+          .eq('id', typeId)
+          .maybeSingle();
+
         const { error } = await supabase
           .from('manifest_types')
           .update({
-            name: name.trim(),
+            name: cleanName,
             match_keywords,
             default_report_category: cleanCategory,
             default_source_daily_report: (default_source_daily_report || '').trim() || null,
+            hh_calc_mode: cleanHhCalcMode,
           })
           .eq('id', typeId);
         if (error) throw error;
+
+        const oldName = String(prevType?.name || '').trim();
+        if (oldName && oldName !== cleanName) {
+          await Promise.all([
+            supabase
+              .from('manifests')
+              .update({ manifest_type: cleanName })
+              .eq('manifest_type', oldName),
+            supabase
+              .from('manifest_product_keyword_rules')
+              .update({ apply_to_type: cleanName })
+              .eq('apply_to_type', oldName),
+          ]);
+          cascadedManifests = true;
+        }
       } else {
         const { count } = await supabase
           .from('manifest_types')
@@ -843,10 +886,11 @@ export async function POST(req: NextRequest) {
         const { data: created, error } = await supabase
           .from('manifest_types')
           .insert({
-            name: name.trim(),
+            name: cleanName,
             match_keywords,
             default_report_category: cleanCategory,
             default_source_daily_report: (default_source_daily_report || '').trim() || null,
+            hh_calc_mode: cleanHhCalcMode,
             is_active: true,
             sort_order: (count || 0) + 1,
           })
@@ -883,7 +927,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         ok: true,
         manifest_type_id: typeId,
-        message: 'Manifest Type routing rule & default products saved.',
+        message: cascadedManifests
+          ? 'Manifest Type rule & HH mode saved (existing manifests auto-updated to new type name).'
+          : 'Manifest Type routing rule, HH mode & default products saved.',
       });
     }
 
@@ -1178,7 +1224,7 @@ export async function POST(req: NextRequest) {
         supabase
           .from('manifest_types')
           .select(
-            'id, name, match_keywords, default_report_category, default_source_daily_report'
+            'id, name, match_keywords, default_report_category, default_source_daily_report, hh_calc_mode'
           )
           .eq('is_active', true),
         supabase
@@ -1353,7 +1399,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 6. Save or Create a Master Manifest + its Warehouse Product Rules
+    // 6. Save or Create a Master Manifest + HH Rule Override + Warehouse Product Rules
     if (action === 'save_manifest') {
       const {
         id,
@@ -1371,6 +1417,7 @@ export async function POST(req: NextRequest) {
         review_status,
         report_category,
         source_daily_report_name,
+        hh_calc_mode,
         target_total,
         reviewed_by,
         items,
@@ -1394,6 +1441,7 @@ export async function POST(req: NextRequest) {
       ].includes(report_category)
         ? report_category
         : 'manual_only';
+      const cleanHhOverride = sanitizeHhCalcMode(hh_calc_mode, true);
 
       const effectiveActive = computeIsActive(cleanValidFrom, cleanValidTo, cleanOverride, true);
       const nowIso = new Date().toISOString();
@@ -1415,6 +1463,7 @@ export async function POST(req: NextRequest) {
         review_status: cleanReview,
         report_category: cleanCategory,
         source_daily_report_name: (source_daily_report_name || '').trim() || null,
+        hh_calc_mode: cleanHhOverride,
       };
 
       if (target_total !== undefined && target_total !== null && target_total !== '') {

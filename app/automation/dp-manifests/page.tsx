@@ -9,6 +9,8 @@ import ProductKeywordRulesPanel, {
 } from './components/ProductKeywordRulesPanel';
 import ManifestAlignmentPanel from './components/ManifestAlignmentPanel';
 
+type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
+
 interface PortalItem {
   id: string;
   site_name: string;
@@ -44,6 +46,7 @@ interface ManifestTypeItem {
   match_keywords: string[] | null;
   default_report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
   default_source_daily_report: string | null;
+  hh_calc_mode?: HhCalcMode;
 }
 
 interface TypeDefaultProductItem {
@@ -90,6 +93,7 @@ interface MasterManifest {
   review_status: 'pending_review' | 'approved';
   report_category: 'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped';
   source_daily_report_name: string | null;
+  hh_calc_mode?: HhCalcMode | null;
   target_total: number;
   delivered_count: number;
   pending_count: number;
@@ -130,6 +134,34 @@ interface JobStatusItem {
   claimed_by_worker?: string | null;
   logs: { time: string; message: string }[];
   error_message: string | null;
+}
+
+const HH_CALC_MODE_META: Record<
+  HhCalcMode,
+  { label: string; short: string; desc: string; badge: string }
+> = {
+  max_item_hh: {
+    label: 'Auto: Max Item HH (CRI / LPG Initial / Replenishment)',
+    short: 'HH: MAX',
+    desc: 'সব প্রোডাক্টের Item HH-এর মধ্যে সর্বোচ্চ সংখ্যাটি Manifest Total HH হিসেবে অটো বসবে।',
+    badge: 'bg-teal-50 text-teal-800 border-teal-200',
+  },
+  sum_item_hh: {
+    label: 'Auto: Sum of Item HH (LPG Refill / Pressure Cooker / Single NFI)',
+    short: 'HH: SUM',
+    desc: 'সব প্রোডাক্টের Item HH-এর যোগফল Manifest Total HH হিসেবে অটো বসবে।',
+    badge: 'bg-blue-50 text-blue-800 border-blue-200',
+  },
+  manual_required: {
+    label: 'Manual Required (Variable Ratio e.g. Soap)',
+    short: 'HH: MANUAL',
+    desc: 'অটো-হিসাব হবে না; ডেইলি রিপোর্টে প্রকৃত HH ম্যানুয়ালি না বসানো পর্যন্ত সাবমিট হবে না।',
+    badge: 'bg-orange-50 text-orange-800 border-orange-300',
+  },
+};
+
+function isValidHhMode(val: any): val is HhCalcMode {
+  return val === 'max_item_hh' || val === 'sum_item_hh' || val === 'manual_required';
 }
 
 function getTodayDhaka(): string {
@@ -369,6 +401,7 @@ export default function DpMasterManifestsPage() {
   const [typeDefaultCatInput, setTypeDefaultCatInput] = useState<
     'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped'
   >('manual_only');
+  const [typeHhCalcModeInput, setTypeHhCalcModeInput] = useState<HhCalcMode>('sum_item_hh');
   const [typeDefaultReportInput, setTypeDefaultReportInput] = useState<string>('');
   const [typeDefaultProdRows, setTypeDefaultProdRows] = useState<TypeDefaultProductItem[]>([]);
   const [typeProductSearch, setTypeProductSearch] = useState<string>('');
@@ -404,6 +437,7 @@ export default function DpMasterManifestsPage() {
   const [formReportCategory, setFormReportCategory] = useState<
     'manual_only' | 'single_product' | 'kit_multiplier' | 'column_mapped'
   >('manual_only');
+  const [formHhCalcMode, setFormHhCalcMode] = useState<'inherit' | HhCalcMode>('inherit');
   const [formSourceDailyReport, setFormSourceDailyReport] = useState<string>('');
   const [formTargetTotal, setFormTargetTotal] = useState<number>(0);
   const [formProductRules, setFormProductRules] = useState<ManifestProductRule[]>([]);
@@ -557,6 +591,23 @@ export default function DpMasterManifestsPage() {
     manifestItems.filter((it) => it.manifest_id === manifestId);
   const defaultProductsForType = (typeId: string) =>
     typeDefaultProducts.filter((p) => p.manifest_type_id === typeId);
+
+  const resolveEffectiveHhMode = (m: MasterManifest) => {
+    const matchedType = manifestTypes.find(
+      (t) => m.manifest_type && t.name.toLowerCase() === m.manifest_type.trim().toLowerCase()
+    );
+    const inheritedMode: HhCalcMode = isValidHhMode(matchedType?.hh_calc_mode)
+      ? matchedType!.hh_calc_mode
+      : 'sum_item_hh';
+    const isOverride = isValidHhMode(m.hh_calc_mode);
+    const mode: HhCalcMode = isOverride ? (m.hh_calc_mode as HhCalcMode) : inheritedMode;
+    return {
+      mode,
+      isOverride,
+      inheritedMode,
+      meta: HH_CALC_MODE_META[mode],
+    };
+  };
 
   const selectedScanSiteObj = siteById(scanSiteId);
   const beneficiaryReportsForScanSite = catalogReports.filter(
@@ -905,6 +956,7 @@ export default function DpMasterManifestsPage() {
     setTypeNameInput('');
     setTypeKeywordsInput('');
     setTypeDefaultCatInput('manual_only');
+    setTypeHhCalcModeInput('sum_item_hh');
     setTypeDefaultReportInput('');
     setTypeDefaultProdRows([]);
     setTypeProductSearch('');
@@ -916,6 +968,7 @@ export default function DpMasterManifestsPage() {
     setTypeNameInput(t.name);
     setTypeKeywordsInput((t.match_keywords || []).join(', '));
     setTypeDefaultCatInput(t.default_report_category || 'manual_only');
+    setTypeHhCalcModeInput(isValidHhMode(t.hh_calc_mode) ? t.hh_calc_mode : 'sum_item_hh');
     setTypeDefaultReportInput(t.default_source_daily_report || '');
     setTypeDefaultProdRows(
       defaultProductsForType(t.id).map((p) => ({
@@ -950,6 +1003,7 @@ export default function DpMasterManifestsPage() {
         keywords_text: typeKeywordsInput,
         default_report_category: typeDefaultCatInput,
         default_source_daily_report: typeDefaultReportInput,
+        hh_calc_mode: typeHhCalcModeInput,
         default_products: typeDefaultProdRows.map((r) => ({ ...r, qty_per_hh: 1 })),
       });
       await fetchData();
@@ -1068,6 +1122,7 @@ export default function DpMasterManifestsPage() {
       setFormValidTo(m.valid_to || '');
       setFormStatusOverride(m.status_override || 'auto');
       setFormReportCategory(m.report_category || 'manual_only');
+      setFormHhCalcMode(isValidHhMode(m.hh_calc_mode) ? m.hh_calc_mode : 'inherit');
       setFormSourceDailyReport(m.source_daily_report_name || '');
       setFormTargetTotal(m.target_total || 0);
       setFormProductRules(
@@ -1094,6 +1149,7 @@ export default function DpMasterManifestsPage() {
       setFormValidTo('');
       setFormStatusOverride('auto');
       setFormReportCategory('manual_only');
+      setFormHhCalcMode('inherit');
       setFormSourceDailyReport('');
       setFormTargetTotal(0);
       setFormProductRules([]);
@@ -1150,6 +1206,7 @@ export default function DpMasterManifestsPage() {
         review_status: reviewStatus,
         report_category: formReportCategory,
         source_daily_report_name: formSourceDailyReport || null,
+        hh_calc_mode: formHhCalcMode === 'inherit' ? null : formHhCalcMode,
         target_total: formTargetTotal,
         items: formProductRules.map((it) => ({ ...it, qty_per_hh: Number(it.qty_per_hh) || 1 })),
       });
@@ -1354,6 +1411,9 @@ export default function DpMasterManifestsPage() {
   const matchedFormTypeDefaults = matchedFormTypeRow
     ? defaultProductsForType(matchedFormTypeRow.id)
     : [];
+  const inheritedFormHhMode: HhCalcMode = isValidHhMode(matchedFormTypeRow?.hh_calc_mode)
+    ? matchedFormTypeRow!.hh_calc_mode
+    : 'sum_item_hh';
 
   const allConsoleLogs = activeJobs.flatMap((j) =>
     (j.logs || []).map((l) => ({
@@ -1384,8 +1444,8 @@ export default function DpMasterManifestsPage() {
               DP Master Manifest Registry &amp; Integrated Sync Hub
             </h1>
             <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-              Smart Sync, Universal Auto-Routing, Name-Keyword Product Auto-Attach, Category
-              Drag-Drop Board &amp; Manual-to-Auto Alignment
+              Smart Sync, Universal Auto-Routing, Dynamic HH Rules, Product Auto-Attach &amp;
+              Manual-to-Auto Alignment
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1480,7 +1540,7 @@ export default function DpMasterManifestsPage() {
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
             }`}
           >
-            2. Universal Auto-Routing &amp; Product Rules ({manifestTypes.length} Types •{' '}
+            2. Universal Auto-Routing, HH &amp; Product Rules ({manifestTypes.length} Types •{' '}
             {productKeywordRules.length} Keyword Rules)
           </button>
           <button
@@ -1553,11 +1613,7 @@ export default function DpMasterManifestsPage() {
 
                 {validityMode === 'date' ? (
                   <div className="w-full sm:w-[320px]">
-                    <SportyDatePicker
-                      value={selectedDate}
-                      onChange={setSelectedDate}
-                      compact
-                    />
+                    <SportyDatePicker value={selectedDate} onChange={setSelectedDate} compact />
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2">
@@ -2170,6 +2226,7 @@ export default function DpMasterManifestsPage() {
                             const daysInfo = getDaysRemainingLabel(m.valid_to, refDateForRemaining);
                             const catInfo =
                               CATEGORY_LABELS[m.report_category] || CATEGORY_LABELS.manual_only;
+                            const hhInfo = resolveEffectiveHhMode(m);
                             const pct =
                               m.target_total > 0
                                 ? Math.min(
@@ -2244,6 +2301,17 @@ export default function DpMasterManifestsPage() {
                                           className={`text-[10px] font-bold px-2 py-0.5 rounded border ${catInfo.badge}`}
                                         >
                                           {catInfo.short}
+                                        </span>
+                                        <span
+                                          className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${hhInfo.meta.badge}`}
+                                          title={`${hhInfo.meta.label}${
+                                            hhInfo.isOverride
+                                              ? ' (Manifest Override)'
+                                              : ' (Inherited from Manifest Type)'
+                                          }`}
+                                        >
+                                          {hhInfo.meta.short}
+                                          {hhInfo.isOverride ? ' ★' : ''}
                                         </span>
                                       </div>
 
@@ -2413,7 +2481,7 @@ export default function DpMasterManifestsPage() {
           </div>
         )}
 
-        {/* TAB 2: UNIVERSAL AUTO-ROUTING SETTINGS, TYPE DEFAULTS & KEYWORD PRODUCT RULES */}
+        {/* TAB 2: UNIVERSAL AUTO-ROUTING SETTINGS, HH RULES, TYPE DEFAULTS & KEYWORD PRODUCT RULES */}
         {activeWorkspaceTab === 'routing' && (
           <div className="space-y-6">
             <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -2422,8 +2490,8 @@ export default function DpMasterManifestsPage() {
                   Universal Routing Engine (Rearranges Both Master Manifests &amp; DP Live Catalog)
                 </h2>
                 <p className="text-xs text-indigo-800 mt-0.5">
-                  Configure Camp → DP mapping, Manifest Type rules, and Name-Keyword Auto-Product
-                  rules below, then apply globally.
+                  Configure Camp → DP mapping, Manifest Type rules, Default HH Calculation modes,
+                  and Name-Keyword Auto-Product rules below.
                 </p>
               </div>
               <button
@@ -2509,7 +2577,7 @@ export default function DpMasterManifestsPage() {
               </div>
             </div>
 
-            {/* Section B: Manifest Type Routing, Text Extractor & Default Products */}
+            {/* Section B: Manifest Type Routing, HH Calculation Mode, Text Extractor & Default Products */}
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
               <div className="xl:col-span-5 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                 <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
@@ -2518,7 +2586,7 @@ export default function DpMasterManifestsPage() {
                       B. Configured Manifest Types ({manifestTypes.length})
                     </h3>
                     <p className="text-[11px] text-slate-500">
-                      Click Edit Rules to configure keywords &amp; default warehouse products
+                      Click Edit Rules to configure keywords, HH mode &amp; default products
                     </p>
                   </div>
                   <button
@@ -2530,7 +2598,7 @@ export default function DpMasterManifestsPage() {
                   </button>
                 </div>
 
-                <div className="divide-y divide-slate-100 max-h-[650px] overflow-y-auto">
+                <div className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto">
                   {manifestTypes.length === 0 ? (
                     <div className="p-6 text-center text-xs text-slate-500">
                       No Manifest Types configured yet. Create your first Manifest Type on the
@@ -2541,6 +2609,10 @@ export default function DpMasterManifestsPage() {
                       const defProds = defaultProductsForType(t.id);
                       const catInfo =
                         CATEGORY_LABELS[t.default_report_category] || CATEGORY_LABELS.manual_only;
+                      const hhMode: HhCalcMode = isValidHhMode(t.hh_calc_mode)
+                        ? t.hh_calc_mode
+                        : 'sum_item_hh';
+                      const hhMeta = HH_CALC_MODE_META[hhMode];
                       const isEditing = editingTypeId === t.id;
 
                       return (
@@ -2558,6 +2630,12 @@ export default function DpMasterManifestsPage() {
                                   className={`text-[10px] font-bold px-2 py-0.5 rounded border ${catInfo.badge}`}
                                 >
                                   {catInfo.short}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${hhMeta.badge}`}
+                                  title={hhMeta.label}
+                                >
+                                  {hhMeta.short}
                                 </span>
                               </div>
                               {t.default_source_daily_report && (
@@ -2689,6 +2767,27 @@ export default function DpMasterManifestsPage() {
                           </option>
                         ))}
                       </select>
+                    </div>
+
+                    {/* Default Manifest Total HH Calculation Rule */}
+                    <div className="md:col-span-2 p-3 rounded-xl bg-teal-50/60 border border-teal-200 space-y-1.5">
+                      <label className="block font-extrabold text-teal-950">
+                        Default Manifest Total HH Rule (Daily Distribution Report) *
+                      </label>
+                      <select
+                        value={typeHhCalcModeInput}
+                        onChange={(e) => setTypeHhCalcModeInput(e.target.value as HhCalcMode)}
+                        className="w-full px-3 py-2 border border-teal-300 rounded-lg bg-white text-xs font-bold text-slate-900 cursor-pointer"
+                      >
+                        {(Object.keys(HH_CALC_MODE_META) as HhCalcMode[]).map((modeKey) => (
+                          <option key={modeKey} value={modeKey}>
+                            {HH_CALC_MODE_META[modeKey].label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-teal-800">
+                        {HH_CALC_MODE_META[typeHhCalcModeInput].desc}
+                      </p>
                     </div>
 
                     <div className="md:col-span-2">
@@ -3140,7 +3239,7 @@ export default function DpMasterManifestsPage() {
         </div>
       )}
 
-      {/* Modal 2: Review & Edit Manifest (Spacious SportyDatePickers) */}
+      {/* Modal 2: Review & Edit Manifest (Spacious SportyDatePickers + Optional HH Override) */}
       {editModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-4"
@@ -3158,8 +3257,8 @@ export default function DpMasterManifestsPage() {
                     : 'Add Manual Manifest'}
                 </h3>
                 <p className="text-xs text-slate-300">
-                  Select Manifest Type from dropdown to auto-load default warehouse products or
-                  adjust manually
+                  Select Manifest Type from dropdown to auto-load default warehouse products &amp;
+                  HH rules, or override individually
                 </p>
               </div>
               <button
@@ -3339,6 +3438,33 @@ export default function DpMasterManifestsPage() {
                       onChange={(e) => setFormTargetTotal(parseInt(e.target.value || '0', 10) || 0)}
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                     />
+                  </div>
+
+                  {/* Optional Per-Manifest Total HH Override */}
+                  <div className="md:col-span-2 p-3 rounded-xl bg-teal-50/60 border border-teal-200 space-y-1">
+                    <label className="block font-extrabold text-teal-950">
+                      Manifest Total HH Calculation Rule (Optional Override)
+                    </label>
+                    <select
+                      value={formHhCalcMode}
+                      onChange={(e) => setFormHhCalcMode(e.target.value as 'inherit' | HhCalcMode)}
+                      className="w-full px-3 py-2 border border-teal-300 rounded-xl bg-white font-bold text-slate-900 cursor-pointer"
+                    >
+                      <option value="inherit">
+                        Inherit from Manifest Type ({HH_CALC_MODE_META[inheritedFormHhMode].short} —{' '}
+                        {HH_CALC_MODE_META[inheritedFormHhMode].label})
+                      </option>
+                      {(Object.keys(HH_CALC_MODE_META) as HhCalcMode[]).map((modeKey) => (
+                        <option key={modeKey} value={modeKey}>
+                          Override → {HH_CALC_MODE_META[modeKey].label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-teal-800">
+                      {formHhCalcMode === 'inherit'
+                        ? `বর্তমানে Manifest Type অনুযায়ী "${HH_CALC_MODE_META[inheritedFormHhMode].short}" ফলো করছে। সাবান বা ব্যতিক্রমী ম্যানিফেস্ট হলে এখান থেকে Override সিলেক্ট করুন।`
+                        : HH_CALC_MODE_META[formHhCalcMode].desc}
+                    </p>
                   </div>
                 </div>
               </div>
