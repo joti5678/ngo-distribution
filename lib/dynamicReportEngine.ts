@@ -22,7 +22,6 @@ export type WhDimensionKey =
   | 'month'
   | 'cuboid_wh';
 
-// Supports Dist dims, WH dims, and Direct DB column dims (`dbcol:<table>:<col>`)
 export type DimensionKey = string;
 
 export type DistMetricKey =
@@ -54,12 +53,34 @@ export type WhMetricKey =
   | 'cuboid_stock'
   | 'stock_mismatch';
 
-// Supports DistMetricKey | WhMetricKey | `db:<table>:<agg>:<col>` | `calc:<id>`
 export type MetricKey = string;
 
 export type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
 export type DimSortMode = 'db' | 'asc' | 'desc' | 'custom';
 export type MetricTone = 'slate' | 'emerald' | 'amber' | 'indigo' | 'sky' | 'orange' | 'violet';
+
+export type QueryOperator =
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'eq'
+  | 'neq'
+  | 'between'
+  | 'contains'
+  | 'not_contains'
+  | 'starts_with'
+  | 'is_empty'
+  | 'is_not_empty';
+
+export interface QueryRuleDef {
+  id: string;
+  fieldKind: 'metric' | 'dimension';
+  fieldKey: string;
+  operator: QueryOperator;
+  value: string;
+  value2?: string;
+}
 
 export interface CalculatedFieldDef {
   id: string;
@@ -90,34 +111,102 @@ export const DIST_DIMENSION_META: Record<
   DistDimensionKey,
   { label: string; short: string; description: string }
 > = {
-  dp: { label: 'Distribution Point', short: 'DP', description: 'Group by Distribution Point' },
-  stream: { label: 'Stream (LPG / NFI)', short: 'Stream', description: 'Split LPG and NFI' },
-  manifest_type: { label: 'Manifest Type', short: 'Type', description: 'Manifest category' },
-  manifest: { label: 'Manifest Name', short: 'Manifest', description: 'Individual manifest' },
-  product: { label: 'Product', short: 'Product', description: 'Warehouse product' },
-  date: { label: 'Date (Daily)', short: 'Date', description: 'Daily date' },
-  month: { label: 'Month', short: 'Month', description: 'Month grouping' },
+  dp: {
+    label: 'Distribution Point',
+    short: 'Distribution Point',
+    description: 'Group by Distribution Point',
+  },
+  stream: {
+    label: 'Stream (LPG / NFI)',
+    short: 'Stream (LPG / NFI)',
+    description: 'Split between LPG and NFI',
+  },
+  manifest_type: {
+    label: 'Manifest Type',
+    short: 'Manifest Type',
+    description: 'Group by Manifest Category / Type',
+  },
+  manifest: {
+    label: 'Manifest Name',
+    short: 'Manifest Name',
+    description: 'Individual Manifest breakdown',
+  },
+  product: {
+    label: 'Product Name',
+    short: 'Product Name',
+    description: 'Warehouse & Distribution Product',
+  },
+  date: {
+    label: 'Date (Daily)',
+    short: 'Date (Daily)',
+    description: 'Day-by-day dates within selected range',
+  },
+  month: {
+    label: 'Month',
+    short: 'Month',
+    description: 'Month-by-month grouping',
+  },
 };
 
 export const WH_DIMENSION_META: Record<
   WhDimensionKey,
   { label: string; short: string; description: string }
 > = {
-  warehouse: { label: 'Warehouse Name', short: 'WH Name', description: 'Primary warehouse' },
-  from_wh: { label: 'From Warehouse', short: 'From WH', description: 'Source warehouse' },
-  to_wh: { label: 'To WH / Destination', short: 'To WH', description: 'Destination WH/DP/Partner' },
-  tx_type: { label: 'Transaction Type', short: 'TX Type', description: 'Entry / Transfer / Gap / Dist' },
-  destination_type: {
-    label: 'Received To / Type',
-    short: 'Dest. Type',
-    description: 'Warehouse / DP / Partner / Contingency',
+  warehouse: {
+    label: 'Warehouse Name',
+    short: 'Warehouse Name',
+    description: 'Primary Internal Warehouse',
   },
-  partner: { label: 'Partner / Source', short: 'Partner', description: 'Partner or received from' },
-  product: { label: 'Product', short: 'Product', description: 'Inventory product' },
-  reference_no: { label: 'Reference / TXN No', short: 'Ref No', description: 'Transaction reference' },
-  date: { label: 'Date', short: 'Date', description: 'Transaction / stock date' },
-  month: { label: 'Month', short: 'Month', description: 'Transaction month' },
-  cuboid_wh: { label: 'CUBOID Warehouse', short: 'CUBOID WH', description: 'Donor portal WH name' },
+  from_wh: {
+    label: 'From Warehouse',
+    short: 'From Warehouse',
+    description: 'Source / Sending Warehouse',
+  },
+  to_wh: {
+    label: 'To Warehouse / Destination',
+    short: 'To Warehouse / Destination',
+    description: 'Receiving Warehouse, DP, or Partner',
+  },
+  tx_type: {
+    label: 'Transaction Type',
+    short: 'Transaction Type',
+    description: 'Stock Entry, Transfer, Gap/Damage, Distribution Out, Contingency',
+  },
+  destination_type: {
+    label: 'Received To / Destination Type',
+    short: 'Received To / Destination Type',
+    description: 'Warehouse, Distribution Point, Partner, Contingency',
+  },
+  partner: {
+    label: 'Partner / Received From',
+    short: 'Partner / Received From',
+    description: 'Supplier, Donor, or Partner Name',
+  },
+  product: {
+    label: 'Product Name',
+    short: 'Product Name',
+    description: 'Inventory Product',
+  },
+  reference_no: {
+    label: 'Reference / Transaction No',
+    short: 'Reference / Transaction No',
+    description: 'Transfer or Entry Reference Number',
+  },
+  date: {
+    label: 'Date (Daily)',
+    short: 'Date (Daily)',
+    description: 'Transaction or Stock Date',
+  },
+  month: {
+    label: 'Month',
+    short: 'Month',
+    description: 'Transaction Month',
+  },
+  cuboid_wh: {
+    label: 'CUBOID Warehouse Name',
+    short: 'CUBOID Warehouse Name',
+    description: 'Donor Portal (CUBOID) Warehouse Name',
+  },
 };
 
 export const DIST_METRIC_META: Record<
@@ -130,44 +219,171 @@ export const DIST_METRIC_META: Record<
     group: 'hh7' | 'qty' | 'hh' | 'refill';
   }
 > = {
-  total_manifest_target: { label: 'Total Manifest Target', short: 'Total Target', tone: 'slate', group: 'hh7' },
-  total_manifest_distributed: { label: 'Total Manifest Distributed', short: 'Total Dist. HH', tone: 'emerald', group: 'hh7' },
-  total_achievement_pct: { label: 'Total Achievement (%)', short: 'Total %', isPct: true, tone: 'slate', group: 'hh7' },
-  previous_distribution: { label: 'Previous Distribution', short: 'Prev. HH', tone: 'amber', group: 'hh7' },
-  range_target: { label: 'Target within (Date Range)', short: 'Period Target', tone: 'indigo', group: 'hh7' },
-  range_achieved: { label: 'Achievement within (Date Range)', short: 'Period HH', tone: 'sky', group: 'hh7' },
-  range_achievement_pct: { label: 'Achievement (%) within (Date Range)', short: 'Period %', isPct: true, tone: 'indigo', group: 'hh7' },
-  distributed_qty: { label: 'Distributed Qty (Period)', short: 'Dist. Qty', tone: 'emerald', group: 'qty' },
-  prev_distributed_qty: { label: 'Previous Distributed Qty', short: 'Prev. Qty', tone: 'amber', group: 'qty' },
-  total_distributed_qty: { label: 'Total Distributed Qty', short: 'Total Qty', tone: 'emerald', group: 'qty' },
-  item_hh: { label: 'Distributed Item HH (Period)', short: 'Item HH', tone: 'sky', group: 'hh' },
-  prev_item_hh: { label: 'Previous Item HH', short: 'Prev. Item HH', tone: 'amber', group: 'hh' },
-  manifest_hh: { label: 'Manifest HH (Period)', short: 'Manifest HH', tone: 'indigo', group: 'hh' },
-  lpg_refill_target: { label: 'LPG Refill Target (+Backlog)', short: 'Refill Target', tone: 'orange', group: 'refill' },
-  lpg_refill_daily_target: { label: 'LPG Refill Daily Target', short: 'Refill Daily', tone: 'orange', group: 'refill' },
-  lpg_refill_backlog: { label: 'LPG Monthly Backlog', short: 'Refill Backlog', tone: 'amber', group: 'refill' },
+  total_manifest_target: {
+    label: 'Total Manifest Target',
+    short: 'Total Manifest Target',
+    tone: 'slate',
+    group: 'hh7',
+  },
+  total_manifest_distributed: {
+    label: 'Total Manifest Distributed',
+    short: 'Total Manifest Distributed',
+    tone: 'emerald',
+    group: 'hh7',
+  },
+  total_achievement_pct: {
+    label: 'Total Achievement (%)',
+    short: 'Total Achievement (%)',
+    isPct: true,
+    tone: 'slate',
+    group: 'hh7',
+  },
+  previous_distribution: {
+    label: 'Previous Distribution',
+    short: 'Previous Distribution',
+    tone: 'amber',
+    group: 'hh7',
+  },
+  range_target: {
+    label: 'Target within Date Range',
+    short: 'Target within Date Range',
+    tone: 'indigo',
+    group: 'hh7',
+  },
+  range_achieved: {
+    label: 'Achievement within Date Range',
+    short: 'Achievement within Date Range',
+    tone: 'sky',
+    group: 'hh7',
+  },
+  range_achievement_pct: {
+    label: 'Achievement (%) within Date Range',
+    short: 'Achievement (%) within Date Range',
+    isPct: true,
+    tone: 'indigo',
+    group: 'hh7',
+  },
+  distributed_qty: {
+    label: 'Distributed Quantity (Period)',
+    short: 'Distributed Quantity (Period)',
+    tone: 'emerald',
+    group: 'qty',
+  },
+  prev_distributed_qty: {
+    label: 'Previous Distributed Quantity',
+    short: 'Previous Distributed Quantity',
+    tone: 'amber',
+    group: 'qty',
+  },
+  total_distributed_qty: {
+    label: 'Total Distributed Quantity',
+    short: 'Total Distributed Quantity',
+    tone: 'emerald',
+    group: 'qty',
+  },
+  item_hh: {
+    label: 'Distributed Item Household (Period)',
+    short: 'Distributed Item Household (Period)',
+    tone: 'sky',
+    group: 'hh',
+  },
+  prev_item_hh: {
+    label: 'Previous Item Household',
+    short: 'Previous Item Household',
+    tone: 'amber',
+    group: 'hh',
+  },
+  manifest_hh: {
+    label: 'Manifest Household (Period)',
+    short: 'Manifest Household (Period)',
+    tone: 'indigo',
+    group: 'hh',
+  },
+  lpg_refill_target: {
+    label: 'LPG Refill Target (Including Backlog)',
+    short: 'LPG Refill Target (Including Backlog)',
+    tone: 'orange',
+    group: 'refill',
+  },
+  lpg_refill_daily_target: {
+    label: 'LPG Refill Daily Target',
+    short: 'LPG Refill Daily Target',
+    tone: 'orange',
+    group: 'refill',
+  },
+  lpg_refill_backlog: {
+    label: 'LPG Monthly Backlog',
+    short: 'LPG Monthly Backlog',
+    tone: 'amber',
+    group: 'refill',
+  },
 };
 
 export const WH_METRIC_META: Record<
   WhMetricKey,
   { label: string; short: string; isPct?: boolean; tone: MetricTone; group: 'tx' | 'stock' }
 > = {
-  wh_entry_qty: { label: 'Stock Entry / Received Qty', short: 'Stock Entry', tone: 'emerald', group: 'tx' },
-  wh_transfer_in_qty: { label: 'Transfer In Qty', short: 'Transfer In', tone: 'sky', group: 'tx' },
-  wh_transfer_out_qty: { label: 'Transfer Out Qty', short: 'Transfer Out', tone: 'indigo', group: 'tx' },
-  wh_gap_damage_qty: { label: 'Gap / Damage Qty', short: 'Gap/Damage', tone: 'amber', group: 'tx' },
-  wh_dist_out_qty: { label: 'Distribution Out Qty', short: 'Dist. Out', tone: 'orange', group: 'tx' },
-  wh_tx_qty: { label: 'Net Transaction Movement', short: 'Net Move', tone: 'slate', group: 'tx' },
-  our_wh_stock: { label: 'Our WH Live Stock', short: 'Our WH Stock', tone: 'emerald', group: 'stock' },
-  cuboid_stock: { label: 'CUBOID Auto-Saved Stock', short: 'CUBOID Stock', tone: 'indigo', group: 'stock' },
-  stock_mismatch: { label: 'Stock Mismatch (Our − CUBOID)', short: 'Mismatch', tone: 'amber', group: 'stock' },
+  wh_entry_qty: {
+    label: 'Stock Entry / Received Quantity',
+    short: 'Stock Entry / Received Quantity',
+    tone: 'emerald',
+    group: 'tx',
+  },
+  wh_transfer_in_qty: {
+    label: 'Transfer In Quantity',
+    short: 'Transfer In Quantity',
+    tone: 'sky',
+    group: 'tx',
+  },
+  wh_transfer_out_qty: {
+    label: 'Transfer Out Quantity',
+    short: 'Transfer Out Quantity',
+    tone: 'indigo',
+    group: 'tx',
+  },
+  wh_gap_damage_qty: {
+    label: 'Gap / Damage Quantity',
+    short: 'Gap / Damage Quantity',
+    tone: 'amber',
+    group: 'tx',
+  },
+  wh_dist_out_qty: {
+    label: 'Distribution Out Quantity',
+    short: 'Distribution Out Quantity',
+    tone: 'orange',
+    group: 'tx',
+  },
+  wh_tx_qty: {
+    label: 'Net Warehouse Movement',
+    short: 'Net Warehouse Movement',
+    tone: 'slate',
+    group: 'tx',
+  },
+  our_wh_stock: {
+    label: 'Our Warehouse Live Stock',
+    short: 'Our Warehouse Live Stock',
+    tone: 'emerald',
+    group: 'stock',
+  },
+  cuboid_stock: {
+    label: 'CUBOID Auto-Saved Stock',
+    short: 'CUBOID Auto-Saved Stock',
+    tone: 'indigo',
+    group: 'stock',
+  },
+  stock_mismatch: {
+    label: 'Stock Mismatch (Our Stock − CUBOID)',
+    short: 'Stock Mismatch (Our Stock − CUBOID)',
+    tone: 'amber',
+    group: 'stock',
+  },
 };
 
 export interface DynamicReportTab {
   id: string;
   title: string;
   domain?: CubeDomain;
-  dbTableName?: string; // last browsed DB table in left palette
+  dbTableName?: string;
   customReportTitle?: string;
   customSubtitle?: string;
   rows: DimensionKey[];
@@ -181,6 +397,8 @@ export interface DynamicReportTab {
   dimSortModes: Record<string, DimSortMode>;
   customDimOrder: Record<string, string[]>;
   dimFilters: Record<string, string[]>;
+  queryMatchMode?: 'AND' | 'OR';
+  queryRules?: QueryRuleDef[];
   showRowGroupTotals: boolean;
   showColGroupTotals: boolean;
   showRowTotal: boolean;
@@ -247,6 +465,7 @@ export interface PivotTableResult {
     subtotalRowCount: number;
     leafColumnCount: number;
     truncatedColumns?: boolean;
+    queryFilteredOutCount?: number;
   };
 }
 
@@ -413,7 +632,6 @@ export function parseDbDimKey(dim: string): { table: string; col: string } | nul
   return { table: parts[1], col: parts.slice(2).join(':') };
 }
 
-// Supports both new 4-part `db:<table>:<agg>:<col>` and legacy 3-part `db:<agg>:<col>`
 export function parseDbMetricKey(
   mk: string,
   fallbackTable?: string
@@ -439,8 +657,9 @@ export function getDimensionLabel(_domainOrDim: string, maybeDim?: string): stri
   }
   const dbParsed = parseDbDimKey(dim);
   if (dbParsed) {
+    const niceTable = dbParsed.table.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     const niceCol = dbParsed.col.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-    return `${dbParsed.table}.${niceCol}`;
+    return `${niceTable}: ${niceCol}`;
   }
   return dim.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -463,16 +682,16 @@ export function resolveMetricDisplayInfo(
         tone: found.tone || 'violet',
       };
     }
-    return { label: 'Calculated', short: 'Calc', isPct: false, tone: 'violet' };
+    return { label: 'Calculated Field', short: 'Calculated Field', isPct: false, tone: 'violet' };
   }
 
   const dbParsed = parseDbMetricKey(mk, fallbackDbTable);
   if (dbParsed) {
-    const niceTable = dbParsed.table.replace(/_/g, ' ');
+    const niceTable = dbParsed.table.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     if (dbParsed.agg === 'count') {
       return {
-        label: `Count (${dbParsed.table})`,
-        short: `Count:${dbParsed.table.slice(0, 10)}`,
+        label: `Row Count (${niceTable})`,
+        short: `Row Count (${niceTable})`,
         isPct: false,
         tone: 'violet',
       };
@@ -480,8 +699,8 @@ export function resolveMetricDisplayInfo(
     const cleanCol = dbParsed.col.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     const aggLbl = dbParsed.agg.toUpperCase();
     return {
-      label: `${aggLbl}(${dbParsed.table}.${cleanCol})`,
-      short: `${aggLbl} ${cleanCol} (${niceTable.slice(0, 8)})`,
+      label: `${aggLbl} of ${cleanCol} (${niceTable})`,
+      short: `${aggLbl} of ${cleanCol} (${niceTable})`,
       isPct: false,
       tone: dbParsed.agg === 'sum' ? 'emerald' : 'sky',
     };
@@ -491,27 +710,42 @@ export function resolveMetricDisplayInfo(
     const meta = WH_METRIC_META[mk as WhMetricKey];
     return {
       label: meta.label,
-      short: meta.short,
+      short: meta.label,
       isPct: Boolean(meta.isPct),
       tone: meta.tone,
     };
   }
 
   if (mk === 'range_target') {
-    return { label: `Target within (${rangeLabel})`, short: 'Period Target', isPct: false, tone: 'indigo' };
+    return {
+      label: `Target within (${rangeLabel})`,
+      short: 'Target within Date Range',
+      isPct: false,
+      tone: 'indigo',
+    };
   }
   if (mk === 'range_achieved') {
-    return { label: `Achievement within (${rangeLabel})`, short: 'Period HH', isPct: false, tone: 'sky' };
+    return {
+      label: `Achievement within (${rangeLabel})`,
+      short: 'Achievement within Date Range',
+      isPct: false,
+      tone: 'sky',
+    };
   }
   if (mk === 'range_achievement_pct') {
-    return { label: `Achievement (%) within (${rangeLabel})`, short: 'Period %', isPct: true, tone: 'indigo' };
+    return {
+      label: `Achievement (%) within (${rangeLabel})`,
+      short: 'Achievement (%) within Date Range',
+      isPct: true,
+      tone: 'indigo',
+    };
   }
 
   if (mk in DIST_METRIC_META) {
     const meta = DIST_METRIC_META[mk as DistMetricKey];
     return {
       label: meta.label,
-      short: meta.short,
+      short: meta.label,
       isPct: Boolean(meta.isPct),
       tone: meta.tone,
     };
@@ -532,7 +766,9 @@ function normalizeSortOrder(val: any): number {
 }
 
 // ============================================================================
-// SAFE RECURSIVE-DESCENT MATH FORMULA EVALUATOR
+// SAFE RECURSIVE-DESCENT MATH & CONDITIONAL FORMULA EVALUATOR
+// Supports: [metric], [calc:id], numbers, +, -, *, /, ( ), >, >=, <, <=, =, !=
+// Functions: SUM(...), AVG(...), MAX(...), MIN(...), ABS(...), IF(cond, t, f)
 // ============================================================================
 
 export function extractExpressionMetricKeys(expression: string): string[] {
@@ -546,9 +782,35 @@ export function extractExpressionMetricKeys(expression: string): string[] {
   return keys;
 }
 
+export function validateFormulaSyntax(expression: string): string | null {
+  const s = String(expression || '').trim();
+  if (!s) return 'Enter a formula expression.';
+  let parenDepth = 0;
+  let bracketOpen = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '[') {
+      if (bracketOpen) return 'Nested "[" is not allowed inside a field reference.';
+      bracketOpen = true;
+    } else if (ch === ']') {
+      if (!bracketOpen) return 'Unmatched "]" bracket.';
+      bracketOpen = false;
+    } else if (!bracketOpen) {
+      if (ch === '(') parenDepth++;
+      else if (ch === ')') {
+        parenDepth--;
+        if (parenDepth < 0) return 'Unmatched ")" parenthesis.';
+      }
+    }
+  }
+  if (bracketOpen) return 'Unclosed "[" field bracket.';
+  if (parenDepth !== 0) return 'Unclosed "(" parenthesis.';
+  return null;
+}
+
 type ExprToken =
   | { type: 'num'; value: number }
-  | { type: 'op'; value: '+' | '-' | '*' | '/' }
+  | { type: 'op'; value: '+' | '-' | '*' | '/' | '>' | '>=' | '<' | '<=' | '=' | '!=' }
   | { type: 'paren'; value: '(' | ')' }
   | { type: 'comma' }
   | { type: 'fn'; value: string };
@@ -573,8 +835,22 @@ function tokenizeExpression(expr: string, valuesMap: Record<string, number>): Ex
       i = end + 1;
       continue;
     }
-    if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
-      tokens.push({ type: 'op', value: ch });
+    const two = s.slice(i, i + 2);
+    if (two === '>=' || two === '<=' || two === '!=' || two === '==') {
+      tokens.push({ type: 'op', value: two === '==' ? '=' : (two as any) });
+      i += 2;
+      continue;
+    }
+    if (
+      ch === '>' ||
+      ch === '<' ||
+      ch === '=' ||
+      ch === '+' ||
+      ch === '-' ||
+      ch === '*' ||
+      ch === '/'
+    ) {
+      tokens.push({ type: 'op', value: ch as any });
       i++;
       continue;
     }
@@ -629,9 +905,30 @@ export function evaluateFormulaExpression(
   const peek = () => tokens[pos];
   const consume = () => tokens[pos++];
 
+  const parseComparison = (): number => {
+    let left = parseExpr();
+    while (
+      peek()?.type === 'op' &&
+      ['>', '>=', '<', '<=', '=', '!='].includes((peek() as any).value)
+    ) {
+      const op = (consume() as any).value as '>' | '>=' | '<' | '<=' | '=' | '!=';
+      const right = parseExpr();
+      if (op === '>') left = left > right ? 1 : 0;
+      else if (op === '>=') left = left >= right ? 1 : 0;
+      else if (op === '<') left = left < right ? 1 : 0;
+      else if (op === '<=') left = left <= right ? 1 : 0;
+      else if (op === '=') left = Math.abs(left - right) < 1e-9 ? 1 : 0;
+      else if (op === '!=') left = Math.abs(left - right) >= 1e-9 ? 1 : 0;
+    }
+    return left;
+  };
+
   const parseExpr = (): number => {
     let left = parseTerm();
-    while (peek()?.type === 'op' && ((peek() as any).value === '+' || (peek() as any).value === '-')) {
+    while (
+      peek()?.type === 'op' &&
+      ((peek() as any).value === '+' || (peek() as any).value === '-')
+    ) {
       const op = (consume() as { type: 'op'; value: '+' | '-' }).value;
       const right = parseTerm();
       left = op === '+' ? left + right : left - right;
@@ -641,7 +938,10 @@ export function evaluateFormulaExpression(
 
   const parseTerm = (): number => {
     let left = parseFactor();
-    while (peek()?.type === 'op' && ((peek() as any).value === '*' || (peek() as any).value === '/')) {
+    while (
+      peek()?.type === 'op' &&
+      ((peek() as any).value === '*' || (peek() as any).value === '/')
+    ) {
       const op = (consume() as { type: 'op'; value: '*' | '/' }).value;
       const right = parseFactor();
       if (op === '*') left = left * right;
@@ -667,7 +967,7 @@ export function evaluateFormulaExpression(
 
     if (t.type === 'paren' && t.value === '(') {
       consume();
-      const val = parseExpr();
+      const val = parseComparison();
       if (peek()?.type === 'paren' && (peek() as any).value === ')') consume();
       return val;
     }
@@ -679,15 +979,16 @@ export function evaluateFormulaExpression(
       if (peek()?.type === 'paren' && (peek() as any).value === '(') {
         consume();
         if (!(peek()?.type === 'paren' && (peek() as any).value === ')')) {
-          args.push(parseExpr());
+          args.push(parseComparison());
           while (peek()?.type === 'comma') {
             consume();
-            args.push(parseExpr());
+            args.push(parseComparison());
           }
         }
         if (peek()?.type === 'paren' && (peek() as any).value === ')') consume();
       }
       if (args.length === 0) return 0;
+      if (fnName === 'IF') return args[0] !== 0 ? (args[1] ?? 0) : (args[2] ?? 0);
       if (fnName === 'SUM') return args.reduce((a, b) => a + b, 0);
       if (fnName === 'MAX') return Math.max(...args);
       if (fnName === 'MIN') return Math.min(...args);
@@ -701,7 +1002,7 @@ export function evaluateFormulaExpression(
   };
 
   try {
-    const res = parseExpr();
+    const res = parseComparison();
     if (!Number.isFinite(res)) return 0;
     return Math.round(res * 100) / 100;
   } catch {
@@ -710,7 +1011,63 @@ export function evaluateFormulaExpression(
 }
 
 // ============================================================================
-// DOMAIN HELPERS + CROSS-DOMAIN RELATIONAL BRIDGE (DP <-> WAREHOUSE <-> DB)
+// QUERY CONDITION EVALUATOR (>, >=, <, <=, =, !=, Between, Contains, etc.)
+// ============================================================================
+
+function parseNumericVal(raw: number | string | undefined): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  const n = parseFloat(String(raw || '0').replace(/[%,]/g, '').trim());
+  return Number.isFinite(n) ? n : 0;
+}
+
+function evaluateSingleQueryRule(
+  rule: QueryRuleDef,
+  rowMetricValues: Record<string, number | string>,
+  rowDimLabels: Record<string, string>
+): boolean {
+  const op = rule.operator;
+
+  if (rule.fieldKind === 'dimension') {
+    const rawText = String(rowDimLabels[rule.fieldKey] ?? '').trim();
+    const lowText = rawText.toLowerCase();
+    const target = String(rule.value || '').trim().toLowerCase();
+
+    if (op === 'is_empty') return rawText === '' || rawText === '-' || rawText === '(Empty)';
+    if (op === 'is_not_empty') return rawText !== '' && rawText !== '-' && rawText !== '(Empty)';
+    if (!target) return true;
+    if (op === 'contains') return lowText.includes(target);
+    if (op === 'not_contains') return !lowText.includes(target);
+    if (op === 'starts_with') return lowText.startsWith(target);
+    if (op === 'eq') return lowText === target;
+    if (op === 'neq') return lowText !== target;
+    return true;
+  }
+
+  const numVal = parseNumericVal(rowMetricValues[rule.fieldKey]);
+  if (op === 'is_empty') return numVal === 0;
+  if (op === 'is_not_empty') return numVal !== 0;
+
+  const target1 = parseFloat(String(rule.value ?? '').replace(/[%,]/g, '').trim());
+  if (!Number.isFinite(target1)) return true;
+
+  if (op === 'gt') return numVal > target1;
+  if (op === 'gte') return numVal >= target1;
+  if (op === 'lt') return numVal < target1;
+  if (op === 'lte') return numVal <= target1;
+  if (op === 'eq') return Math.abs(numVal - target1) < 1e-6;
+  if (op === 'neq') return Math.abs(numVal - target1) >= 1e-6;
+  if (op === 'between') {
+    const target2 = parseFloat(String(rule.value2 ?? '').replace(/[%,]/g, '').trim());
+    if (!Number.isFinite(target2)) return numVal >= target1;
+    const lo = Math.min(target1, target2);
+    const hi = Math.max(target1, target2);
+    return numVal >= lo && numVal <= hi;
+  }
+  return true;
+}
+
+// ============================================================================
+// DOMAIN HELPERS
 // ============================================================================
 
 function isManifestActiveOnDateOrMonth(
@@ -803,7 +1160,7 @@ function extractRowDateIso(row: any, preferredDateCol?: string): string {
 }
 
 // ============================================================================
-// UNIFIED CROSS-DOMAIN N-LEVEL PIVOT BUILDER (ALL 3 CUBES IN 1 REPORT)
+// UNIFIED CROSS-DOMAIN N-LEVEL PIVOT ENGINE WITH DYNAMIC QUERY SUBTOTALS
 // ============================================================================
 
 export function buildDynamicPivotTable(
@@ -812,10 +1169,18 @@ export function buildDynamicPivotTable(
 ): PivotTableResult {
   const rangeLabel = formatRangeLabel(source.fromDate, source.toDate);
   const calcFields = Array.isArray(tab.calculatedFields) ? tab.calculatedFields : [];
+  const calcFieldMap = new Map(calcFields.map((c) => [c.id, c]));
   const dimFilters = tab.dimFilters || {};
   const fallbackDbTable = tab.dbTableName;
 
-  // Build bidirectional DP <-> Warehouse relational lookup maps
+  const activeQueryRules = (tab.queryRules || []).filter((r) => {
+    if (!r || !r.fieldKey) return false;
+    if (r.operator === 'is_empty' || r.operator === 'is_not_empty') return true;
+    return String(r.value ?? '').trim() !== '';
+  });
+  const queryMatchMode: 'AND' | 'OR' = tab.queryMatchMode === 'OR' ? 'OR' : 'AND';
+  const hasActiveQueryRules = activeQueryRules.length > 0;
+
   const dpObjMap = new Map(source.dps.map((d) => [d.id, d]));
   const whIdsByDp = new Map<string, Set<string>>();
   const dpStreamsByWh = new Map<string, { dpId: string; stream: 'LPG' | 'NFI' }[]>();
@@ -878,12 +1243,8 @@ export function buildDynamicPivotTable(
   const refFilter = getFilterSet('reference_no');
   const cuboidWhFilter = getFilterSet('cuboid_wh');
 
-  // If user filtered by `dp` only, also know linked WH IDs for warehouse records;
-  // If user filtered by `warehouse` only, also know linked DP IDs for distribution records.
   const whIdsAllowedByDpFilter = dpFilter
-    ? new Set(
-        Array.from(dpFilter).flatMap((dpId) => Array.from(whIdsByDp.get(dpId) || []))
-      )
+    ? new Set(Array.from(dpFilter).flatMap((dpId) => Array.from(whIdsByDp.get(dpId) || [])))
     : null;
 
   const dpIdsAllowedByWhFilter = whFilter
@@ -892,12 +1253,14 @@ export function buildDynamicPivotTable(
       )
     : null;
 
-  // --- Pre-filter Distribution Records ---
   const distRangeLines = source.rangeLines.filter((l) => {
     if (dpFilter && !dpFilter.has(l.dpId)) return false;
-    if (dpIdsAllowedByWhFilter && dpIdsAllowedByWhFilter.size > 0 && !dpIdsAllowedByWhFilter.has(l.dpId)) {
+    if (
+      dpIdsAllowedByWhFilter &&
+      dpIdsAllowedByWhFilter.size > 0 &&
+      !dpIdsAllowedByWhFilter.has(l.dpId)
+    )
       return false;
-    }
     if (streamFilter && !streamFilter.has(l.stream)) return false;
     if (typeFilterLower && !typeFilterLower.has(l.manifestType.toLowerCase())) return false;
     if (manifestFilter && !manifestFilter.has(l.manifestId)) return false;
@@ -918,9 +1281,12 @@ export function buildDynamicPivotTable(
 
   const distManifests = source.manifests.filter((m) => {
     if (dpFilter && !dpFilter.has(m.dpId)) return false;
-    if (dpIdsAllowedByWhFilter && dpIdsAllowedByWhFilter.size > 0 && !dpIdsAllowedByWhFilter.has(m.dpId)) {
+    if (
+      dpIdsAllowedByWhFilter &&
+      dpIdsAllowedByWhFilter.size > 0 &&
+      !dpIdsAllowedByWhFilter.has(m.dpId)
+    )
       return false;
-    }
     if (streamFilter && !streamFilter.has(m.stream)) return false;
     if (typeFilterLower && !typeFilterLower.has(m.manifestType.toLowerCase())) return false;
     if (manifestFilter && !manifestFilter.has(m.id)) return false;
@@ -948,12 +1314,14 @@ export function buildDynamicPivotTable(
     return true;
   });
 
-  // --- Pre-filter Warehouse Records ---
   const whTxs = source.whTransactions.filter((t) => {
     if (whFilter && !whFilter.has(t.warehouseId)) return false;
-    if (whIdsAllowedByDpFilter && whIdsAllowedByDpFilter.size > 0 && !whIdsAllowedByDpFilter.has(t.warehouseId)) {
+    if (
+      whIdsAllowedByDpFilter &&
+      whIdsAllowedByDpFilter.size > 0 &&
+      !whIdsAllowedByDpFilter.has(t.warehouseId)
+    )
       return false;
-    }
     if (fromWhFilter && !fromWhFilter.has(t.fromWhId)) return false;
     if (toWhFilter && !toWhFilter.has(t.toWhId)) return false;
     if (txTypeFilter && !txTypeFilter.has(t.txType)) return false;
@@ -969,22 +1337,22 @@ export function buildDynamicPivotTable(
 
   const whStocks = source.whStocks.filter((s) => {
     if (whFilter && !whFilter.has(s.warehouseId)) return false;
-    if (whIdsAllowedByDpFilter && whIdsAllowedByDpFilter.size > 0 && !whIdsAllowedByDpFilter.has(s.warehouseId)) {
+    if (
+      whIdsAllowedByDpFilter &&
+      whIdsAllowedByDpFilter.size > 0 &&
+      !whIdsAllowedByDpFilter.has(s.warehouseId)
+    )
       return false;
-    }
     if (prodFilter && !prodFilter.has(s.productId)) return false;
     if (cuboidWhFilter && !cuboidWhFilter.has(s.cuboidWhName)) return false;
     return true;
   });
 
-  // --- Cross-Domain Constraint Matchers ---
   const matchesDistLineWithBridge = (line: NormalizedDistLine, c: ConstraintMap): boolean => {
     if (c.dp && line.dpId !== c.dp) return false;
     if (c.warehouse) {
       const pairs = dpStreamsByWh.get(c.warehouse) || [];
-      if (pairs.length === 0) return false;
-      const ok = pairs.some((p) => p.dpId === line.dpId && p.stream === line.stream);
-      if (!ok) return false;
+      if (!pairs.some((p) => p.dpId === line.dpId && p.stream === line.stream)) return false;
     }
     if (c.stream && line.stream !== c.stream) return false;
     if (c.manifest_type && line.manifestType !== c.manifest_type) return false;
@@ -1028,15 +1396,12 @@ export function buildDynamicPivotTable(
   };
 
   const matchesDbRowWithBridge = (tableName: string, row: any, c: ConstraintMap): boolean => {
-    // 1. Explicit DB column constraints for this table
     for (const [k, expected] of Object.entries(c)) {
       const dbp = parseDbDimKey(k);
       if (dbp && dbp.table === tableName) {
         if (String(row?.[dbp.col] ?? '(Empty)') !== expected) return false;
       }
     }
-
-    // 2. Smart auto-join against shared operational dimensions when present on the table row
     if (c.dp) {
       const rowDp = row?.distribution_point_id ?? row?.dp_id;
       if (rowDp !== undefined && rowDp !== null && String(rowDp) !== c.dp) return false;
@@ -1068,35 +1433,46 @@ export function buildDynamicPivotTable(
         if (c.month && dtIso.slice(0, 7) !== c.month) return false;
       }
     }
-
     return true;
   };
 
-  // --- Unified Cell Evaluator (Can evaluate Distribution + Warehouse + Direct DB + Cross-Domain Formulas simultaneously!) ---
+  const expandMetricDependencies = (
+    requested: Set<MetricKey>
+  ): { baseNeeded: Set<string>; orderedCalcs: CalculatedFieldDef[] } => {
+    const baseNeeded = new Set<string>();
+    const orderedCalcs: CalculatedFieldDef[] = [];
+    const visitedCalcIds = new Set<string>();
+    const inStack = new Set<string>();
+
+    const visitMetric = (mk: string) => {
+      if (isCalcMetricKey(mk)) {
+        const cid = mk.slice(5);
+        if (visitedCalcIds.has(cid) || inStack.has(cid)) return;
+        const cf = calcFieldMap.get(cid);
+        if (!cf) return;
+        inStack.add(cid);
+        for (const dep of extractExpressionMetricKeys(cf.expression)) {
+          visitMetric(dep);
+        }
+        inStack.delete(cid);
+        visitedCalcIds.add(cid);
+        orderedCalcs.push(cf);
+      } else {
+        baseNeeded.add(mk);
+      }
+    };
+
+    for (const mk of requested) visitMetric(mk);
+    return { baseNeeded, orderedCalcs };
+  };
+
   const evaluateCell = (
     c: ConstraintMap,
     neededMetrics: Set<MetricKey>
   ): Record<string, number | string> => {
     const out: Record<string, number | string> = {};
+    const { baseNeeded, orderedCalcs } = expandMetricDependencies(neededMetrics);
 
-    const baseNeeded = new Set<string>();
-    const usedCalcs: CalculatedFieldDef[] = [];
-
-    for (const mk of neededMetrics) {
-      if (isCalcMetricKey(mk)) {
-        const cf = calcFields.find((x) => x.id === mk.slice(5));
-        if (cf) {
-          usedCalcs.push(cf);
-          for (const refKey of extractExpressionMetricKeys(cf.expression)) {
-            baseNeeded.add(refKey);
-          }
-        }
-      } else {
-        baseNeeded.add(mk);
-      }
-    }
-
-    // 1. Evaluate Distribution Metrics (if any needed)
     const needsDistProgress =
       SEVEN_COL_METRICS.some((k) => baseNeeded.has(k)) || baseNeeded.has('manifest_hh');
     const needsDistQty =
@@ -1257,7 +1633,6 @@ export function buildDynamicPivotTable(
       }
     }
 
-    // 2. Evaluate Warehouse Transaction Metrics (if any needed)
     const needsWhTx =
       baseNeeded.has('wh_entry_qty') ||
       baseNeeded.has('wh_transfer_in_qty') ||
@@ -1292,7 +1667,6 @@ export function buildDynamicPivotTable(
       out.wh_tx_qty = netMove;
     }
 
-    // 3. Evaluate Live Warehouse + CUBOID Stock Metrics (if any needed)
     if (
       baseNeeded.has('our_wh_stock') ||
       baseNeeded.has('cuboid_stock') ||
@@ -1310,7 +1684,6 @@ export function buildDynamicPivotTable(
       out.stock_mismatch = ourSum - cuboidSum;
     }
 
-    // 4. Evaluate Direct Database Table Metrics (supports multiple DB tables in same report!)
     const dbCacheByTable = new Map<string, any[]>();
     for (const mk of baseNeeded) {
       const dbParsed = parseDbMetricKey(mk, fallbackDbTable);
@@ -1339,8 +1712,7 @@ export function buildDynamicPivotTable(
       }
     }
 
-    // 5. Evaluate Custom Cross-Domain Formula Columns
-    for (const cf of usedCalcs) {
+    for (const cf of orderedCalcs) {
       const val = evaluateFormulaExpression(cf.expression, out);
       out[`calc:${cf.id}`] = cf.isPercentage ? `${val.toFixed(2)}%` : val;
     }
@@ -1348,7 +1720,7 @@ export function buildDynamicPivotTable(
     return out;
   };
 
-  // --- Unified Distinct Dimension Values Extractor (Preserves DB sort_order by default!) ---
+  // --- Distinct Dimension Options ---
   const typeSortMap = new Map<string, number>();
   for (const t of source.manifestTypes || []) {
     if (t.name) typeSortMap.set(t.name.trim().toLowerCase(), normalizeSortOrder(t.sort_order));
@@ -1363,7 +1735,6 @@ export function buildDynamicPivotTable(
       map.set(key, { key, label, sortNum: normalizeSortOrder(sortNum), sortKey });
     };
 
-    // Direct DB Table Column Dimension (`dbcol:<table>:<col>`)
     const dbDim = parseDbDimKey(dim);
     if (dbDim) {
       const rows = (source.dbTableRows?.[dbDim.table] || []).filter((r) =>
@@ -1469,11 +1840,15 @@ export function buildDynamicPivotTable(
         if (t.cuboidWhName) addOpt(t.cuboidWhName, t.cuboidWhName, 1, t.cuboidWhName);
       }
     } else if (dim === 'product') {
-      // Collect products from Distribution + Manifests + Warehouse Txs + Warehouse/CUBOID Stocks
       for (const l of distRangeLines) {
         if (!matchesDistLineWithBridge(l, parentC) || !l.productId) continue;
         const p = prodLookup.get(l.productId);
-        addOpt(l.productId, p?.name || l.productName, p?.sort_order ?? l.productOrder, p?.name || l.productName);
+        addOpt(
+          l.productId,
+          p?.name || l.productName,
+          p?.sort_order ?? l.productOrder,
+          p?.name || l.productName
+        );
       }
       for (const m of distManifests) {
         if (parentC.dp && m.dpId !== parentC.dp) continue;
@@ -1489,12 +1864,22 @@ export function buildDynamicPivotTable(
       for (const t of whTxs) {
         if (!matchesWhTxWithBridge(t, parentC) || !t.productId) continue;
         const p = prodLookup.get(t.productId);
-        addOpt(t.productId, p?.name || t.productName, p?.sort_order ?? t.productOrder, p?.name || t.productName);
+        addOpt(
+          t.productId,
+          p?.name || t.productName,
+          p?.sort_order ?? t.productOrder,
+          p?.name || t.productName
+        );
       }
       for (const s of whStocks) {
         if (!matchesWhStockWithBridge(s, parentC) || !s.productId) continue;
         const p = prodLookup.get(s.productId);
-        addOpt(s.productId, p?.name || s.productName, p?.sort_order ?? s.productOrder, p?.name || s.productName);
+        addOpt(
+          s.productId,
+          p?.name || s.productName,
+          p?.sort_order ?? s.productOrder,
+          p?.name || s.productName
+        );
       }
       if (prodFilter && Object.keys(parentC).length === 0) {
         for (const pid of prodFilter) {
@@ -1504,7 +1889,8 @@ export function buildDynamicPivotTable(
       }
     } else if (dim === 'date') {
       const set = new Set<string>();
-      for (const l of distRangeLines) if (matchesDistLineWithBridge(l, parentC) && l.date) set.add(l.date);
+      for (const l of distRangeLines)
+        if (matchesDistLineWithBridge(l, parentC) && l.date) set.add(l.date);
       for (const t of whTxs) if (matchesWhTxWithBridge(t, parentC) && t.date) set.add(t.date);
       for (const rt of distRefillTargets) {
         if (parentC.dp && rt.dpId !== parentC.dp) continue;
@@ -1514,7 +1900,8 @@ export function buildDynamicPivotTable(
       for (const dt of set) addOpt(dt, formatDateDMY(dt), 1, dt);
     } else if (dim === 'month') {
       const set = new Set<string>();
-      for (const l of distRangeLines) if (matchesDistLineWithBridge(l, parentC) && l.month) set.add(l.month);
+      for (const l of distRangeLines)
+        if (matchesDistLineWithBridge(l, parentC) && l.month) set.add(l.month);
       for (const t of whTxs) if (matchesWhTxWithBridge(t, parentC) && t.month) set.add(t.month);
       for (const rt of distRefillTargets) {
         if (parentC.dp && rt.dpId !== parentC.dp) continue;
@@ -1546,11 +1933,21 @@ export function buildDynamicPivotTable(
   const colDims: DimensionKey[] = [...(tab.columns || [])];
   const valueMetrics: MetricKey[] = tab.values.length > 0 ? [...tab.values] : ['distributed_qty'];
   const summaryMetrics: MetricKey[] = colDims.length > 0 ? [...(tab.summaryMetrics || [])] : [];
-  const allNeededMetrics = new Set<MetricKey>([...summaryMetrics, ...valueMetrics]);
+  const queryMetricKeys = activeQueryRules
+    .filter((r) => r.fieldKind === 'metric')
+    .map((r) => r.fieldKey);
+
+  const allNeededMetrics = new Set<MetricKey>([
+    ...summaryMetrics,
+    ...valueMetrics,
+    ...queryMetricKeys,
+  ]);
+  const { orderedCalcs: allOrderedCalcs } = expandMetricDependencies(allNeededMetrics);
 
   interface LeafEvalSpec {
     spec: LeafColumnSpec;
     colConstraint: ConstraintMap;
+    colConstraintKey: string;
   }
 
   let leafEvals: LeafEvalSpec[] = [];
@@ -1572,6 +1969,7 @@ export function buildDynamicPivotTable(
         kind: 'summary',
       },
       colConstraint: {},
+      colConstraintKey: '{}',
     });
   }
 
@@ -1590,6 +1988,7 @@ export function buildDynamicPivotTable(
           kind: 'pivot_leaf',
         },
         colConstraint: {},
+        colConstraintKey: '{}',
       });
     }
   } else {
@@ -1612,12 +2011,19 @@ export function buildDynamicPivotTable(
           return;
         }
         const nextC: ConstraintMap = { ...parentC, [dim]: opt.key };
+        const nextCKey = JSON.stringify(nextC);
         const nextLabels = [...pathLabels, opt.label];
         const nextKeys = [...pathKeys, opt.key];
 
         if (level === colDims.length - 1) {
           for (const mk of valueMetrics) {
-            const info = resolveMetricDisplayInfo('unified', mk, rangeLabel, calcFields, fallbackDbTable);
+            const info = resolveMetricDisplayInfo(
+              'unified',
+              mk,
+              rangeLabel,
+              calcFields,
+              fallbackDbTable
+            );
             leafEvals.push({
               spec: {
                 id: `p_${nextKeys.join('__')}__${mk}`,
@@ -1630,6 +2036,7 @@ export function buildDynamicPivotTable(
                 kind: 'pivot_leaf',
               },
               colConstraint: nextC,
+              colConstraintKey: nextCKey,
             });
           }
         } else {
@@ -1644,7 +2051,13 @@ export function buildDynamicPivotTable(
               return 'Subtotal';
             });
             for (const mk of valueMetrics) {
-              const info = resolveMetricDisplayInfo('unified', mk, rangeLabel, calcFields, fallbackDbTable);
+              const info = resolveMetricDisplayInfo(
+                'unified',
+                mk,
+                rangeLabel,
+                calcFields,
+                fallbackDbTable
+              );
               leafEvals.push({
                 spec: {
                   id: `cgt_${level}_${nextKeys.join('__')}__${mk}`,
@@ -1657,6 +2070,7 @@ export function buildDynamicPivotTable(
                   kind: 'col_group_total',
                 },
                 colConstraint: nextC,
+                colConstraintKey: nextCKey,
               });
             }
           }
@@ -1669,7 +2083,13 @@ export function buildDynamicPivotTable(
     if (tab.showRowTotal && leafEvals.length > summaryMetrics.length) {
       const rtPath = colDims.map((_, idx) => (idx === 0 ? 'Row Total' : 'All'));
       for (const mk of valueMetrics) {
-        const info = resolveMetricDisplayInfo('unified', mk, rangeLabel, calcFields, fallbackDbTable);
+        const info = resolveMetricDisplayInfo(
+          'unified',
+          mk,
+          rangeLabel,
+          calcFields,
+          fallbackDbTable
+        );
         leafEvals.push({
           spec: {
             id: `rtot__${mk}`,
@@ -1682,6 +2102,7 @@ export function buildDynamicPivotTable(
             kind: 'row_total',
           },
           colConstraint: {},
+          colConstraintKey: '{}',
         });
       }
     }
@@ -1802,42 +2223,101 @@ export function buildDynamicPivotTable(
     });
   }
 
-  // --- Unlimited N-Level Row Tree Builder ---
-  const buildRowCells = (rowConstraint: ConstraintMap) => {
+  // --- Row Evaluator + Dynamic Filtered Subtotal / Grand Total Aggregator ---
+  interface EvaluatedRowPack {
+    cells: Record<string, number | string>;
+    hasNonZero: boolean;
+    rawByColKey: Map<string, Record<string, number | string>>;
+  }
+
+  const buildRowPack = (rowConstraint: ConstraintMap): EvaluatedRowPack => {
     const cells: Record<string, number | string> = {};
-    const cache = new Map<string, Record<string, number | string>>();
+    const rawByColKey = new Map<string, Record<string, number | string>>();
     let hasNonZero = false;
 
     for (const le of leafEvals) {
-      const mergedC: ConstraintMap = { ...rowConstraint, ...le.colConstraint };
-      const cacheKey = JSON.stringify(mergedC);
-      let vals = cache.get(cacheKey);
+      let vals = rawByColKey.get(le.colConstraintKey);
       if (!vals) {
+        const mergedC: ConstraintMap = { ...rowConstraint, ...le.colConstraint };
         vals = evaluateCell(mergedC, allNeededMetrics);
-        cache.set(cacheKey, vals);
+        rawByColKey.set(le.colConstraintKey, vals);
       }
       const cellVal = vals[le.spec.metricKey] ?? (le.spec.isPct ? '0.00%' : 0);
       cells[le.spec.id] = cellVal;
       if (!le.spec.isPct && Number(cellVal) !== 0) hasNonZero = true;
     }
 
-    return { cells, hasNonZero };
+    return { cells, hasNonZero, rawByColKey };
+  };
+
+  const aggregateCellsFromSurvivingPacks = (
+    packs: EvaluatedRowPack[]
+  ): Record<string, number | string> => {
+    const aggByColKey = new Map<string, Record<string, number | string>>();
+    const cells: Record<string, number | string> = {};
+
+    for (const le of leafEvals) {
+      let summed = aggByColKey.get(le.colConstraintKey);
+      if (!summed) {
+        const numSums: Record<string, number> = {};
+        for (const p of packs) {
+          const raw = p.rawByColKey.get(le.colConstraintKey);
+          if (!raw) continue;
+          for (const [k, v] of Object.entries(raw)) {
+            if (typeof v === 'number' && Number.isFinite(v)) {
+              numSums[k] = (numSums[k] || 0) + v;
+            }
+          }
+        }
+
+        summed = { ...numSums };
+        if (
+          numSums.total_manifest_target !== undefined ||
+          numSums.total_manifest_distributed !== undefined
+        ) {
+          summed.total_achievement_pct = formatPct(
+            numSums.total_manifest_distributed || 0,
+            numSums.total_manifest_target || 0
+          );
+        }
+        if (numSums.range_target !== undefined || numSums.range_achieved !== undefined) {
+          summed.range_achievement_pct = formatPct(
+            numSums.range_achieved || 0,
+            numSums.range_target || 0
+          );
+        }
+        if (numSums.our_wh_stock !== undefined || numSums.cuboid_stock !== undefined) {
+          summed.stock_mismatch = (numSums.our_wh_stock || 0) - (numSums.cuboid_stock || 0);
+        }
+        for (const cf of allOrderedCalcs) {
+          const val = evaluateFormulaExpression(cf.expression, summed);
+          summed[`calc:${cf.id}`] = cf.isPercentage ? `${val.toFixed(2)}%` : val;
+        }
+        aggByColKey.set(le.colConstraintKey, summed);
+      }
+
+      cells[le.spec.id] = summed[le.spec.metricKey] ?? (le.spec.isPct ? '0.00%' : 0);
+    }
+
+    return cells;
   };
 
   let bodyRows: PivotOutputRow[] = [];
+  const allSurvivingPacks: EvaluatedRowPack[] = [];
   let serialCounter = 1;
   let dataRowCount = 0;
   let subtotalRowCount = 0;
+  let queryFilteredOutCount = 0;
 
   const traverseRowLevel = (
     level: number,
     parentC: ConstraintMap,
     parentLabels: string[],
     parentKeys: string[]
-  ): number => {
+  ): EvaluatedRowPack[] => {
     const dim = rowDims[level];
     const options = getDistinctDimOptions(dim, parentC);
-    let addedInBranch = 0;
+    const survivingInBranch: EvaluatedRowPack[] = [];
 
     for (const opt of options) {
       const nextC: ConstraintMap = { ...parentC, [dim]: opt.key };
@@ -1845,8 +2325,31 @@ export function buildDynamicPivotTable(
       const nextKeys = [...parentKeys, opt.key];
 
       if (level === rowDims.length - 1) {
-        const { cells, hasNonZero } = buildRowCells(nextC);
-        if (tab.hideZeroRows && !hasNonZero) continue;
+        const pack = buildRowPack(nextC);
+        if (tab.hideZeroRows && !pack.hasNonZero) continue;
+
+        if (hasActiveQueryRules) {
+          const rowDimLabelMap: Record<string, string> = {};
+          rowDims.forEach((dKey, idx) => {
+            rowDimLabelMap[dKey] = nextLabels[idx] || '';
+          });
+          const rowOverallMetrics =
+            pack.rawByColKey.get('{}') || evaluateCell(nextC, allNeededMetrics);
+
+          const passed =
+            queryMatchMode === 'AND'
+              ? activeQueryRules.every((r) =>
+                  evaluateSingleQueryRule(r, rowOverallMetrics, rowDimLabelMap)
+                )
+              : activeQueryRules.some((r) =>
+                  evaluateSingleQueryRule(r, rowOverallMetrics, rowDimLabelMap)
+                );
+
+          if (!passed) {
+            queryFilteredOutCount += 1;
+            continue;
+          }
+        }
 
         const rKey = `d::${nextKeys.join('||')}`;
         bodyRows.push({
@@ -1856,16 +2359,20 @@ export function buildDynamicPivotTable(
           groupLevel: -1,
           sl: serialCounter++,
           dimValues: nextLabels,
-          cells,
+          cells: pack.cells,
         });
         dataRowCount += 1;
-        addedInBranch += 1;
+        survivingInBranch.push(pack);
+        allSurvivingPacks.push(pack);
       } else {
-        const childCount = traverseRowLevel(level + 1, nextC, nextLabels, nextKeys);
-        addedInBranch += childCount;
+        const childPacks = traverseRowLevel(level + 1, nextC, nextLabels, nextKeys);
+        survivingInBranch.push(...childPacks);
 
-        if (tab.showRowGroupTotals && childCount > 0) {
-          const { cells } = buildRowCells(nextC);
+        if (tab.showRowGroupTotals && childPacks.length > 0) {
+          const subCells = hasActiveQueryRules
+            ? aggregateCellsFromSurvivingPacks(childPacks)
+            : buildRowPack(nextC).cells;
+
           const subtotalDimValues = rowDims.map((_, idx) => {
             if (idx < level) return nextLabels[idx] || '';
             if (idx === level) return `${opt.label} — Subtotal`;
@@ -1879,14 +2386,14 @@ export function buildDynamicPivotTable(
             groupLevel: level,
             sl: '∑',
             dimValues: subtotalDimValues,
-            cells,
+            cells: subCells,
           });
           subtotalRowCount += 1;
         }
       }
     }
 
-    return addedInBranch;
+    return survivingInBranch;
   };
 
   traverseRowLevel(0, {}, [], []);
@@ -1903,10 +2410,17 @@ export function buildDynamicPivotTable(
   }
 
   let totalRow: PivotOutputRow | null = null;
-  if (tab.showColTotal && bodyRows.length > 0) {
-    const { cells } = buildRowCells({});
+  if (tab.showColTotal && allSurvivingPacks.length > 0) {
+    const grandCells = hasActiveQueryRules
+      ? aggregateCellsFromSurvivingPacks(allSurvivingPacks)
+      : buildRowPack({}).cells;
+
     const dimValues = rowDims.map((_, idx) =>
-      idx === 0 ? `GRAND TOTAL (${dataRowCount} Rows)` : ''
+      idx === 0
+        ? `GRAND TOTAL (${dataRowCount} Row${dataRowCount > 1 ? 's' : ''}${
+            hasActiveQueryRules ? ' • Filtered' : ''
+          })`
+        : ''
     );
     totalRow = {
       id: 'grand_total_row',
@@ -1915,7 +2429,7 @@ export function buildDynamicPivotTable(
       groupLevel: -1,
       sl: '∑',
       dimValues,
-      cells,
+      cells: grandCells,
     };
   }
 
@@ -1939,6 +2453,7 @@ export function buildDynamicPivotTable(
       subtotalRowCount,
       leafColumnCount: leafColumns.length,
       truncatedColumns,
+      queryFilteredOutCount,
     },
   };
 }

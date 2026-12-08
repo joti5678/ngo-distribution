@@ -72,6 +72,36 @@ function computeIsActive(
   return fallbackActive;
 }
 
+async function getSubmittedReportCountsByManifest(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  manifestIds: string[]
+) {
+  const counts: Record<string, number> = {};
+  if (manifestIds.length === 0) return counts;
+
+  for (let i = 0; i < manifestIds.length; i += 100) {
+    const chunk = manifestIds.slice(i, i + 100);
+    let offset = 0;
+    const batchSize = 1000;
+    while (offset < 50000) {
+      const { data, error } = await supabase
+        .from('distribution_items')
+        .select('manifest_id')
+        .in('manifest_id', chunk)
+        .range(offset, offset + batchSize - 1);
+      if (error || !data || data.length === 0) break;
+      for (const row of data) {
+        const mid = String(row.manifest_id || '');
+        if (mid) counts[mid] = (counts[mid] || 0) + 1;
+      }
+      if (data.length < batchSize) break;
+      offset += batchSize;
+    }
+  }
+
+  return counts;
+}
+
 function matchCampUniversal(
   text: string,
   camps: {
@@ -166,12 +196,7 @@ function matchManifestTypeUniversal(
 async function runProductKeywordAutoAttach(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   options: { ruleId?: string; includeInactive?: boolean } = {}
-): Promise<{
-  manifestsRouted: number;
-  manifestsUpdated: number;
-  productsAttached: number;
-  skippedInactive: number;
-}> {
+) {
   let rulesQuery = supabase
     .from('manifest_product_keyword_rules')
     .select('*')
@@ -189,7 +214,7 @@ async function runProductKeywordAutoAttach(
     { data: allTypes },
   ] = await Promise.all([
     rulesQuery,
-    supabase.from('manifests').select('*'),
+    supabase.from('manifests').select('*').is('deleted_at', null),
     supabase.from('manifest_items').select('manifest_id, product_id, sort_order'),
     supabase
       .from('manifest_types')
@@ -367,7 +392,8 @@ export async function GET(req: NextRequest) {
       { data: productKeywordRules },
       { data: products },
       { data: catalogReports },
-      { data: manifests },
+      { data: activeManifests },
+      { data: trashedManifests },
       { data: manifestItems },
       { data: workerRows },
       { data: legacyWorker },
@@ -421,8 +447,14 @@ export async function GET(req: NextRequest) {
       supabase
         .from('manifests')
         .select('*')
+        .is('deleted_at', null)
         .order('sort_order', { ascending: true })
         .order('created_at', { ascending: false }),
+      supabase
+        .from('manifests')
+        .select('*')
+        .not('deleted_at', 'is', null)
+        .order('deleted_at', { ascending: false }),
       supabase
         .from('manifest_items')
         .select('*')
@@ -435,6 +467,21 @@ export async function GET(req: NextRequest) {
         .eq('id', 1)
         .maybeSingle(),
     ]);
+
+    const allManifestIds = [...(activeManifests || []), ...(trashedManifests || [])]
+      .map((m: any) => String(m.id || ''))
+      .filter(Boolean);
+    const usageCounts = await getSubmittedReportCountsByManifest(supabase, allManifestIds);
+
+    const enrichedManifests = (activeManifests || []).map((m: any) => ({
+      ...m,
+      submitted_report_count: usageCounts[m.id] || 0,
+    }));
+
+    const enrichedTrashed = (trashedManifests || []).map((m: any) => ({
+      ...m,
+      submitted_report_count: usageCounts[m.id] || 0,
+    }));
 
     let jobs: any[] = [];
     if (jobIds.length > 0) {
@@ -473,7 +520,8 @@ export async function GET(req: NextRequest) {
         product_keyword_rules: productKeywordRules || [],
         products: products || [],
         catalog_reports: catalogReports || [],
-        manifests: manifests || [],
+        manifests: enrichedManifests,
+        trashed_manifests: enrichedTrashed,
         manifest_items: manifestItems || [],
         workers,
         default_target_worker: sysSettings?.default_target_worker || 'AUTO',
@@ -513,8 +561,9 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { action, masterPassword, payload } = body || {};
     const supabase = getGdtAdminSupabase();
+    const operatorLabel = auth.userName || auth.userEmail || 'Admin';
 
-    // কেন্দ্রীয় Supabase Common Master Password যাচাই
+    // Verify Common Master Password
     if (action === 'verify_master_password') {
       const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
@@ -697,7 +746,8 @@ export async function POST(req: NextRequest) {
           supabase
             .from('manifests')
             .select('portal_manifest_name, title, distribution_point_id, camp_id')
-            .eq('portal_site_id', site_id),
+            .eq('portal_site_id', site_id)
+            .is('deleted_at', null),
         ]);
 
         const dpCamps = (campsData || []).filter((c) => c.distribution_point_id === filter_dp_id);
@@ -788,7 +838,7 @@ export async function POST(req: NextRequest) {
 
     // 2. Save Universal Camp -> DP Routing Rule
     if (action === 'save_camp_routing') {
-      const { id, distribution_point_id, keywords_text } = payload || {};
+      const { id, camp_name, distribution_point_id, keywords_text } = payload || {};
       if (!id) {
         return NextResponse.json({ error: 'Camp ID is required.' }, { status: 400 });
       }
@@ -797,19 +847,141 @@ export async function POST(req: NextRequest) {
         .map((k) => k.trim())
         .filter(Boolean);
 
-      const { error } = await supabase
-        .from('gdt_camps')
-        .update({
-          distribution_point_id: distribution_point_id || null,
-          match_keywords,
-        })
-        .eq('id', id);
+      const updatePayload: Record<string, any> = {
+        distribution_point_id: distribution_point_id || null,
+        match_keywords,
+      };
 
+      const cleanCampName = String(camp_name || '').trim();
+      if (cleanCampName) {
+        const { data: dup } = await supabase
+          .from('gdt_camps')
+          .select('id')
+          .ilike('camp_name', cleanCampName)
+          .neq('id', id)
+          .eq('is_active', true)
+          .maybeSingle();
+        if (dup) {
+          return NextResponse.json(
+            { error: `Another active camp named "${cleanCampName}" already exists.` },
+            { status: 400 }
+          );
+        }
+        updatePayload.camp_name = cleanCampName;
+      }
+
+      const { error } = await supabase.from('gdt_camps').update(updatePayload).eq('id', id);
       if (error) throw error;
       return NextResponse.json({ ok: true, message: 'Universal Camp -> DP routing rule saved.' });
     }
 
-    // 3. Save or Create Manifest Type Routing Rule + HH Rule + Default Products (Auto-Cascade Rename)
+    // 2B. Create New Camp + Routing Keywords + DP Assignment Dynamically
+    if (action === 'create_camp_routing') {
+      const { camp_name, distribution_point_id, keywords_text } = payload || {};
+      const cleanCampName = String(camp_name || '').trim();
+      if (!cleanCampName) {
+        return NextResponse.json({ error: 'Camp Name is required.' }, { status: 400 });
+      }
+
+      const parsedKeywords = String(keywords_text || '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+      const match_keywords = parsedKeywords.length > 0 ? parsedKeywords : [cleanCampName];
+
+      const { data: existing } = await supabase
+        .from('gdt_camps')
+        .select('id, is_active')
+        .ilike('camp_name', cleanCampName)
+        .maybeSingle();
+
+      if (existing) {
+        if (existing.is_active) {
+          return NextResponse.json(
+            { error: `Camp "${cleanCampName}" already exists in the routing list.` },
+            { status: 400 }
+          );
+        }
+        const { error: reactivateErr } = await supabase
+          .from('gdt_camps')
+          .update({
+            camp_name: cleanCampName,
+            distribution_point_id: distribution_point_id || null,
+            match_keywords,
+            is_active: true,
+          })
+          .eq('id', existing.id);
+        if (reactivateErr) throw reactivateErr;
+
+        return NextResponse.json({
+          ok: true,
+          camp_id: existing.id,
+          message: `Camp "${cleanCampName}" restored and linked successfully.`,
+        });
+      }
+
+      const { data: maxRow } = await supabase
+        .from('gdt_camps')
+        .select('sort_order')
+        .order('sort_order', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextSortOrder = (Number(maxRow?.sort_order) || 0) + 1;
+
+      const { data: created, error: insertErr } = await supabase
+        .from('gdt_camps')
+        .insert({
+          camp_name: cleanCampName,
+          distribution_point_id: distribution_point_id || null,
+          match_keywords,
+          is_active: true,
+          sort_order: nextSortOrder,
+        })
+        .select('id')
+        .single();
+
+      if (insertErr) throw insertErr;
+
+      return NextResponse.json({
+        ok: true,
+        camp_id: created?.id || null,
+        message: `New camp "${cleanCampName}" added to Universal Routing!`,
+      });
+    }
+
+    // 2C. Delete Camp Rule (Common Master Password Protected)
+    if (action === 'delete_camp') {
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Invalid Common Master Password. Delete blocked.' },
+          { status: 403 }
+        );
+      }
+      const { id } = payload || {};
+      if (!id) {
+        return NextResponse.json({ error: 'Camp ID is required.' }, { status: 400 });
+      }
+
+      await Promise.all([
+        supabase.from('manifests').update({ camp_id: null }).eq('camp_id', id),
+        supabase.from('gdt_report_manifests').update({ camp_id: null }).eq('camp_id', id),
+      ]);
+
+      const { error: delErr } = await supabase.from('gdt_camps').delete().eq('id', id);
+      if (delErr) {
+        const { error: softErr } = await supabase
+          .from('gdt_camps')
+          .update({ is_active: false })
+          .eq('id', id);
+        if (softErr) throw softErr;
+      }
+
+      return NextResponse.json({ ok: true, message: 'Camp removed from routing rules.' });
+    }
+
+    // 3. Save or Create Manifest Type Routing Rule + HH Rule + Default Products
     if (action === 'save_manifest_type_rule') {
       const {
         id,
@@ -846,7 +1018,6 @@ export async function POST(req: NextRequest) {
       let cascadedManifests = false;
 
       if (typeId) {
-        // নাম পরিবর্তন হলে পুরোনো সব ম্যানিফেস্ট ও কি-ওয়ার্ড রুলে স্বয়ংক্রিয়ভাবে নতুন নাম আপডেট করা
         const { data: prevType } = await supabase
           .from('manifest_types')
           .select('name')
@@ -1147,7 +1318,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4F. Quick Add Product to Manifest (Tab 3 Collapsible Panel)
+    // 4F. Quick Add Product to Manifest (Tab 3)
     if (action === 'quick_add_manifest_product') {
       const { manifest_id, product_id } = payload || {};
       if (!manifest_id || !product_id) {
@@ -1190,7 +1361,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Product added to manifest.' });
     }
 
-    // 4G. Quick Remove Product from Manifest (Tab 3 Collapsible Panel)
+    // 4G. Quick Remove Product from Manifest (Tab 3)
     if (action === 'quick_remove_manifest_product') {
       const { item_id } = payload || {};
       if (!item_id) {
@@ -1201,7 +1372,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Product removed from manifest.' });
     }
 
-    // 5. Apply Universal Routing Rules across ALL functionalities
+    // 5. Apply Universal Routing Rules across ALL non-deleted manifests & live catalog
     if (action === 'apply_universal_rules') {
       const mode: 'fill_missing' | 'resync_pending' =
         payload?.mode === 'resync_pending' ? 'resync_pending' : 'fill_missing';
@@ -1231,7 +1402,7 @@ export async function POST(req: NextRequest) {
           .from('manifest_type_default_products')
           .select('*')
           .order('sort_order', { ascending: true }),
-        supabase.from('manifests').select('*'),
+        supabase.from('manifests').select('*').is('deleted_at', null),
         supabase.from('manifest_items').select('id, manifest_id'),
         supabase.from('gdt_report_manifests').select('id, manifest_name, camp_id'),
       ]);
@@ -1486,7 +1657,8 @@ export async function POST(req: NextRequest) {
       } else {
         const { count } = await supabase
           .from('manifests')
-          .select('*', { count: 'exact', head: true });
+          .select('*', { count: 'exact', head: true })
+          .is('deleted_at', null);
         record.sort_order = (count || 0) + 1;
         const { data: inserted, error: insErr } = await supabase
           .from('manifests')
@@ -1603,7 +1775,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Manifest status updated.' });
     }
 
-    // 9. Common Master Password Protected Permanent Delete
+    // 9A. Soft Delete Manifest -> Move to Recycle Bin (Common Master Password Protected)
     if (action === 'delete_manifest') {
       const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
@@ -1612,14 +1784,142 @@ export async function POST(req: NextRequest) {
           { status: 403 }
         );
       }
-      const { id } = payload || {};
+      const id = String(payload?.id || '').trim();
       if (!id) {
         return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
       }
+
+      const { data: existing } = await supabase
+        .from('manifests')
+        .select('id, title')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!existing) {
+        return NextResponse.json({ error: 'Manifest not found.' }, { status: 404 });
+      }
+
+      const { count: submittedLines } = await supabase
+        .from('distribution_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('manifest_id', id);
+
+      const { error: softErr } = await supabase
+        .from('manifests')
+        .update({
+          deleted_at: new Date().toISOString(),
+          deleted_by: operatorLabel,
+          is_active: false,
+          status: 'inactive',
+          status_override: 'force_inactive',
+        })
+        .eq('id', id);
+
+      if (softErr) throw softErr;
+
+      const reportCount = submittedLines || 0;
+      return NextResponse.json({
+        ok: true,
+        submitted_report_count: reportCount,
+        message:
+          reportCount > 0
+            ? `"${existing.title}" moved to Recycle Bin safely. All ${reportCount} submitted report line(s) remain 100% intact.`
+            : `"${existing.title}" moved to Recycle Bin. Restore anytime or permanently delete from Recycle Bin.`,
+      });
+    }
+
+    // 9B. Restore Manifest from Recycle Bin (1-Click Recovery)
+    if (action === 'restore_manifest') {
+      const id = String(payload?.id || '').trim();
+      if (!id) {
+        return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
+      }
+
+      const { data: existing } = await supabase
+        .from('manifests')
+        .select('id, title, valid_from, valid_to')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!existing) {
+        return NextResponse.json({ error: 'Manifest not found.' }, { status: 404 });
+      }
+
+      const effectiveActive = computeIsActive(
+        existing.valid_from || null,
+        existing.valid_to || null,
+        'auto',
+        true
+      );
+
+      const { error: resErr } = await supabase
+        .from('manifests')
+        .update({
+          deleted_at: null,
+          deleted_by: null,
+          status_override: 'auto',
+          is_active: effectiveActive,
+          status: effectiveActive ? 'active' : 'inactive',
+        })
+        .eq('id', id);
+
+      if (resErr) throw resErr;
+
+      return NextResponse.json({
+        ok: true,
+        message: `Manifest "${existing.title}" restored from Recycle Bin!`,
+      });
+    }
+
+    // 9C. Permanent Delete Manifest from Recycle Bin (Master Password + Usage Guard)
+    if (action === 'permanent_delete_manifest') {
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Invalid Common Master Password. Permanent delete blocked.' },
+          { status: 403 }
+        );
+      }
+      const id = String(payload?.id || '').trim();
+      if (!id) {
+        return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
+      }
+
+      const { data: existing } = await supabase
+        .from('manifests')
+        .select('id, title')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!existing) {
+        return NextResponse.json({ error: 'Manifest not found.' }, { status: 404 });
+      }
+
+      // Usage Guard: ১টিও সাবমিট করা রিপোর্ট থাকলে হার্ড-ডিলিট সম্পূর্ণ ব্লক
+      const { count: submittedLines, error: cntErr } = await supabase
+        .from('distribution_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('manifest_id', id);
+
+      if (cntErr) throw cntErr;
+
+      if ((submittedLines || 0) > 0) {
+        return NextResponse.json(
+          {
+            error: `Permanent delete blocked! "${existing.title}" has ${submittedLines} submitted distribution report line(s). Keep it in Recycle Bin or Restore it so historical reports and stock totals stay 100% accurate.`,
+          },
+          { status: 409 }
+        );
+      }
+
       await supabase.from('manifest_items').delete().eq('manifest_id', id);
-      const { error } = await supabase.from('manifests').delete().eq('id', id);
-      if (error) throw error;
-      return NextResponse.json({ ok: true, message: 'Manifest deleted permanently.' });
+      const { error: delErr } = await supabase.from('manifests').delete().eq('id', id);
+      if (delErr) throw delErr;
+
+      return NextResponse.json({
+        ok: true,
+        message: `Manifest "${existing.title}" permanently deleted (0 submitted reports).`,
+      });
     }
 
     return NextResponse.json({ error: 'Unknown action.' }, { status: 400 });

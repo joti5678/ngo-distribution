@@ -1233,7 +1233,7 @@ export default function DynamicPivotReportPage() {
             </span>
           </div>
         ) : (
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-clip flex flex-col">
             {/* Multi-Tab Header Bar */}
             <div className="flex items-center bg-slate-100 border-b border-slate-200 px-2 pt-2 gap-1 overflow-x-auto custom-scrollbar">
               {tabs.map((tab, idx) => {

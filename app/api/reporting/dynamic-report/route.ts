@@ -14,6 +14,7 @@ import {
   NormalizedWhStockRow,
   NormalizedWhTransaction,
   PivotTableResult,
+  QueryRuleDef,
   SEVEN_COL_METRICS,
   WH_DIMENSION_META,
   WH_METRIC_META,
@@ -271,6 +272,8 @@ function getDefaultTabs(): DynamicReportTab[] {
       dimSortModes: {},
       customDimOrder: {},
       dimFilters: {},
+      queryMatchMode: 'AND',
+      queryRules: [],
       showRowGroupTotals: true,
       showColGroupTotals: false,
       showRowTotal: false,
@@ -306,6 +309,17 @@ function normalizeTabConfig(raw: any, fallbackIdx: number): DynamicReportTab {
       }))
     : [];
 
+  const queryRules: QueryRuleDef[] = Array.isArray(raw?.queryRules)
+    ? raw.queryRules.map((qr: any, idx: number) => ({
+        id: String(qr?.id || `qr_${idx}`),
+        fieldKind: qr?.fieldKind === 'dimension' ? 'dimension' : 'metric',
+        fieldKey: String(qr?.fieldKey || ''),
+        operator: qr?.operator || 'gt',
+        value: String(qr?.value ?? ''),
+        value2: qr?.value2 !== undefined ? String(qr.value2) : undefined,
+      }))
+    : [];
+
   return {
     id: String(raw?.id || `dyn-tab-${fallbackIdx + 1}`),
     title: String(raw?.title || `Report Sheet ${fallbackIdx + 1}`),
@@ -328,6 +342,8 @@ function normalizeTabConfig(raw: any, fallbackIdx: number): DynamicReportTab {
     customDimOrder:
       raw?.customDimOrder && typeof raw.customDimOrder === 'object' ? raw.customDimOrder : {},
     dimFilters,
+    queryMatchMode: raw?.queryMatchMode === 'OR' ? 'OR' : 'AND',
+    queryRules,
     showRowGroupTotals: raw?.showRowGroupTotals !== false,
     showColGroupTotals: raw?.showColGroupTotals !== false,
     showRowTotal: Boolean(raw?.showRowTotal),
@@ -336,7 +352,6 @@ function normalizeTabConfig(raw: any, fallbackIdx: number): DynamicReportTab {
   };
 }
 
-// Inspect all tabs to know exactly which data domains & DB tables to fetch
 function detectNeededSources(tabs: DynamicReportTab[]) {
   let needsDist = false;
   let needsWh = false;
@@ -347,10 +362,23 @@ function detectNeededSources(tabs: DynamicReportTab[]) {
   );
 
   for (const tab of tabs) {
-    const allDims = [...(tab.rows || []), ...(tab.columns || []), ...Object.keys(tab.dimFilters || {})];
+    const queryDims = (tab.queryRules || [])
+      .filter((r) => r.fieldKind === 'dimension')
+      .map((r) => r.fieldKey);
+    const queryMetrics = (tab.queryRules || [])
+      .filter((r) => r.fieldKind === 'metric')
+      .map((r) => r.fieldKey);
+
+    const allDims = [
+      ...(tab.rows || []),
+      ...(tab.columns || []),
+      ...Object.keys(tab.dimFilters || {}),
+      ...queryDims,
+    ];
     const allMetrics = [
       ...(tab.values || []),
       ...(tab.summaryMetrics || []),
+      ...queryMetrics,
       ...(tab.calculatedFields || []).flatMap((cf) => extractExpressionMetricKeys(cf.expression)),
     ];
 
@@ -492,10 +520,6 @@ function sanitizeDbRow(row: any): Record<string, any> {
   }
   return clean;
 }
-
-// ============================================================================
-// GET HANDLER
-// ============================================================================
 
 export async function GET(req: NextRequest) {
   try {
@@ -683,10 +707,6 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// ============================================================================
-// POST HANDLER
-// ============================================================================
-
 export async function POST(req: NextRequest) {
   try {
     const auth = await resolveWarehouseAuth(req);
@@ -704,7 +724,6 @@ export async function POST(req: NextRequest) {
     const operatorName = auth.userName || auth.userEmail || 'User';
     const safeUserUuid = UUID_REGEX.test(String(auth.userId || '')) ? String(auth.userId) : null;
 
-    // ১. ওয়ার্কস্পেস ডিফল্ট ট্যাব সেভ
     if (action === 'save_workspace') {
       const tabs = Array.isArray(payload?.tabs)
         ? payload.tabs.map((t: any, idx: number) => normalizeTabConfig(t, idx))
@@ -726,7 +745,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Default workspace saved globally!' });
     }
 
-    // ২. Reusable Format সেভ / আপডেট
     if (action === 'save_format') {
       const formatId = String(payload?.id || '').trim();
       const formatName = String(payload?.format_name || '').trim();
@@ -798,7 +816,6 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৩. Reusable Format ডিলিট (Common Master Password Protected)
     if (action === 'delete_format') {
       const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
@@ -816,7 +833,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Report format deleted permanently.' });
     }
 
-    // ৪. মাসিক / পিরিয়ড ফাইনাল রিপোর্ট আর্কাইভ সেভ
     if (action === 'save_final_report') {
       const reportTitle = String(payload?.report_title || '').trim();
       const fromDate = String(payload?.from_date || '').split('T')[0].trim();
@@ -876,7 +892,6 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৫. সেভড ফাইনাল রিপোর্ট ডিলিট (Common Master Password Protected)
     if (action === 'delete_saved_report') {
       const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
       if (!valid) {
@@ -894,7 +909,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Archived report deleted permanently.' });
     }
 
-    // ৬. UNIFIED CROSS-DOMAIN PIVOT GENERATE (ALL 3 SOURCES IN 1 FORMAT)
     if (action === 'generate') {
       const fromDate = String(payload?.from_date || '').split('T')[0].trim();
       const toDate = String(payload?.to_date || '').split('T')[0].trim();
@@ -920,7 +934,6 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // মাস্টার রেফারেন্স টেবিল (DP-র lpg_warehouse_id ও nfi_warehouse_id সহ রিলেশনাল জয়েনের জন্য)
       const [dpRes, typeRes, prodRes, whRes, partnerRes] = await Promise.all([
         supabase
           .from('distribution_points')
@@ -994,7 +1007,6 @@ export async function POST(req: NextRequest) {
       }));
       const partnerMap = new Map(partners.map((p) => [p.id, p]));
 
-      // --- Parallel Load Needed Sources ---
       let normalizedManifests: NormalizedManifest[] = [];
       let rangeLines: NormalizedDistLine[] = [];
       let pastLines: NormalizedDistLine[] = [];
@@ -1006,7 +1018,6 @@ export async function POST(req: NextRequest) {
       const dbTableDateCols: Record<string, string> = {};
 
       await Promise.all([
-        // A. Distribution Loader
         (async () => {
           if (!needsDist) return;
           const [sitesRes, rawManifests, rawRangeDists, rawPastDists, rawRefillTargets, backlogRes] =
@@ -1158,7 +1169,6 @@ export async function POST(req: NextRequest) {
           }
         })(),
 
-        // B. Warehouse & Stock Loader
         (async () => {
           if (!needsWh) return;
           const [invRes, invTxRaw, transfersRaw, transferItemsRaw, donorStockRaw] =
@@ -1419,7 +1429,6 @@ export async function POST(req: NextRequest) {
           whStocks.push(...stockMergedMap.values());
         })(),
 
-        // C. Direct Database Tables Loader (supports multiple DB tables simultaneously)
         (async () => {
           if (dbTables.length === 0) return;
           await Promise.all(

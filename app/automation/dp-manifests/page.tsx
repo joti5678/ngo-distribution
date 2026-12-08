@@ -102,6 +102,9 @@ interface MasterManifest {
   reviewed_by: string | null;
   reviewed_at: string | null;
   sort_order: number;
+  submitted_report_count?: number;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
 }
 
 interface ManifestProductRule {
@@ -191,7 +194,7 @@ function getMonthBounds(ym: string): { start: string; end: string; label: string
   return { start, end, label };
 }
 
-function formatDhakaTime(iso: string | null): string {
+function formatDhakaTime(iso: string | null | undefined): string {
   if (!iso) return 'Not synced';
   try {
     return (
@@ -334,7 +337,7 @@ export default function DpMasterManifestsPage() {
 
   const [loading, setLoading] = useState(true);
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<
-    'registry' | 'routing' | 'category_board' | 'alignment'
+    'registry' | 'routing' | 'category_board' | 'alignment' | 'recycle_bin'
   >('registry');
   const [todayDhaka, setTodayDhaka] = useState<string>('');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
@@ -356,7 +359,13 @@ export default function DpMasterManifestsPage() {
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [catalogReports, setCatalogReports] = useState<CatalogReportItem[]>([]);
   const [manifests, setManifests] = useState<MasterManifest[]>([]);
+  const [trashedManifests, setTrashedManifests] = useState<MasterManifest[]>([]);
   const [manifestItems, setManifestItems] = useState<ManifestProductRule[]>([]);
+
+  // Recycle Bin Filters & Restore State (Tab 5)
+  const [trashSearch, setTrashSearch] = useState<string>('');
+  const [trashDpFilter, setTrashDpFilter] = useState<string>('ALL');
+  const [restoringId, setRestoringId] = useState<string | null>(null);
 
   // Integrated Sync Hub State
   const [syncModeTab, setSyncModeTab] = useState<'smart' | 'validity_only' | 'catalog_only'>(
@@ -391,9 +400,14 @@ export default function DpMasterManifestsPage() {
 
   // Universal Auto-Routing State (Tab 2)
   const [campRoutingEdits, setCampRoutingEdits] = useState<
-    Record<string, { dpId: string; keywords: string }>
+    Record<string, { campName: string; dpId: string; keywords: string }>
   >({});
   const [savingCampId, setSavingCampId] = useState<string | null>(null);
+  const [showAddCampForm, setShowAddCampForm] = useState<boolean>(false);
+  const [newCampName, setNewCampName] = useState<string>('');
+  const [newCampDpId, setNewCampDpId] = useState<string>('');
+  const [newCampKeywords, setNewCampKeywords] = useState<string>('');
+  const [addingCamp, setAddingCamp] = useState<boolean>(false);
 
   const [editingTypeId, setEditingTypeId] = useState<string | null>(null);
   const [typeNameInput, setTypeNameInput] = useState<string>('');
@@ -446,13 +460,14 @@ export default function DpMasterManifestsPage() {
   // Bulk Approve Modal
   const [bulkApproveIds, setBulkApproveIds] = useState<string[] | null>(null);
 
-  // Common Master Password Protected Delete Modal
+  // Common Master Password Protected Delete Modal (Soft Trash & Permanent Delete)
   const [deletePasswordSession, setDeletePasswordSession] = useState<string>('');
   const [deleteUnlocked, setDeleteUnlocked] = useState<boolean>(false);
   const [deleteTarget, setDeleteTarget] = useState<{
-    kind: 'manifest' | 'manifest_type' | 'product_keyword_rule';
+    kind: 'manifest' | 'permanent_manifest' | 'manifest_type' | 'product_keyword_rule' | 'camp';
     id: string;
     label: string;
+    submittedReportCount?: number;
   } | null>(null);
   const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
   const [deletePassInput, setDeletePassInput] = useState<string>('');
@@ -501,6 +516,7 @@ export default function DpMasterManifestsPage() {
       setProducts(data.products || []);
       setCatalogReports(data.catalog_reports || []);
       setManifests(data.manifests || []);
+      setTrashedManifests(data.trashed_manifests || []);
       setManifestItems(data.manifest_items || []);
       setWorkers(data.workers || []);
 
@@ -514,9 +530,10 @@ export default function DpMasterManifestsPage() {
         setTargetWorkerId(data.default_target_worker);
       }
 
-      const nextCampMap: Record<string, { dpId: string; keywords: string }> = {};
+      const nextCampMap: Record<string, { campName: string; dpId: string; keywords: string }> = {};
       for (const c of data.camps || []) {
         nextCampMap[c.id] = {
+          campName: c.camp_name || '',
           dpId: c.distribution_point_id || '',
           keywords: (c.match_keywords || []).join(', '),
         };
@@ -710,6 +727,28 @@ export default function DpMasterManifestsPage() {
         dpNameById(m.distribution_point_id).toLowerCase().includes(q) ||
         campNameById(m.camp_id).toLowerCase().includes(q);
       if (!hit) return false;
+    }
+    return true;
+  });
+
+  const filteredTrashedManifests = trashedManifests.filter((m) => {
+    if (trashDpFilter === 'UNASSIGNED' && m.distribution_point_id) return false;
+    if (
+      trashDpFilter !== 'ALL' &&
+      trashDpFilter !== 'UNASSIGNED' &&
+      m.distribution_point_id !== trashDpFilter
+    ) {
+      return false;
+    }
+    if (trashSearch.trim()) {
+      const q = trashSearch.trim().toLowerCase();
+      return (
+        (m.title || '').toLowerCase().includes(q) ||
+        (m.portal_manifest_name || '').toLowerCase().includes(q) ||
+        (m.manifest_type || '').toLowerCase().includes(q) ||
+        (m.deleted_by || '').toLowerCase().includes(q) ||
+        dpNameById(m.distribution_point_id).toLowerCase().includes(q)
+      );
     }
     return true;
   });
@@ -939,6 +978,7 @@ export default function DpMasterManifestsPage() {
     try {
       const res = await callApi('save_camp_routing', {
         id: campId,
+        camp_name: edit.campName,
         distribution_point_id: edit.dpId || null,
         keywords_text: edit.keywords,
       });
@@ -948,6 +988,32 @@ export default function DpMasterManifestsPage() {
       showNotice('err', err.message);
     } finally {
       setSavingCampId(null);
+    }
+  };
+
+  const handleCreateCamp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCampName.trim()) {
+      showNotice('err', 'Please enter a Camp Name.');
+      return;
+    }
+    setAddingCamp(true);
+    try {
+      const res = await callApi('create_camp_routing', {
+        camp_name: newCampName.trim(),
+        distribution_point_id: newCampDpId || null,
+        keywords_text: newCampKeywords,
+      });
+      await fetchData();
+      setNewCampName('');
+      setNewCampDpId('');
+      setNewCampKeywords('');
+      setShowAddCampForm(false);
+      showNotice('ok', res.message);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    } finally {
+      setAddingCamp(false);
     }
   };
 
@@ -1105,6 +1171,20 @@ export default function DpMasterManifestsPage() {
     }
   };
 
+  // Restore Manifest from Recycle Bin (1-Click Recovery)
+  const handleRestoreManifest = async (m: MasterManifest) => {
+    setRestoringId(m.id);
+    try {
+      const res = await callApi('restore_manifest', { id: m.id });
+      await fetchData();
+      showNotice('ok', res.message || `Manifest "${m.title}" restored!`);
+    } catch (err: any) {
+      showNotice('err', err.message || 'Restore failed.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
   // Manifest Review Modal Handlers
   const openEditModal = (m: MasterManifest | null) => {
     setProductSearchFilter('');
@@ -1251,9 +1331,10 @@ export default function DpMasterManifestsPage() {
 
   // Protected Delete Modal Handlers (Common Master Password)
   const openDeleteModal = (target: {
-    kind: 'manifest' | 'manifest_type' | 'product_keyword_rule';
+    kind: 'manifest' | 'permanent_manifest' | 'manifest_type' | 'product_keyword_rule' | 'camp';
     id: string;
     label: string;
+    submittedReportCount?: number;
   }) => {
     setDeleteTarget(target);
     setDeleteError('');
@@ -1285,10 +1366,14 @@ export default function DpMasterManifestsPage() {
     setDeleteSubmitting(true);
     try {
       const actionName =
-        deleteTarget.kind === 'manifest_type'
+        deleteTarget.kind === 'camp'
+          ? 'delete_camp'
+          : deleteTarget.kind === 'manifest_type'
           ? 'delete_manifest_type'
           : deleteTarget.kind === 'product_keyword_rule'
           ? 'delete_product_keyword_rule'
+          : deleteTarget.kind === 'permanent_manifest'
+          ? 'permanent_delete_manifest'
           : 'delete_manifest';
       const res = await callApi(
         actionName,
@@ -1434,6 +1519,8 @@ export default function DpMasterManifestsPage() {
       ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
       : 'bg-rose-500/20 text-rose-200 border-rose-400/40';
 
+  const isSoftManifestDelete = deleteTarget?.kind === 'manifest';
+
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
       {/* Sporty Dark Header */}
@@ -1444,7 +1531,7 @@ export default function DpMasterManifestsPage() {
               DP Master Manifest Registry &amp; Integrated Sync Hub
             </h1>
             <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-              Smart Sync, Universal Auto-Routing, Dynamic HH Rules, Product Auto-Attach &amp;
+              Smart Sync, Universal Auto-Routing, Dynamic HH Rules, Safe Recycle Bin &amp;
               Manual-to-Auto Alignment
             </p>
           </div>
@@ -1518,7 +1605,7 @@ export default function DpMasterManifestsPage() {
           </div>
         )}
 
-        {/* Workspace 4-Tab Navigation */}
+        {/* Workspace 5-Tab Navigation */}
         <div className="flex flex-wrap gap-2 border-b border-slate-300 pb-2.5">
           <button
             type="button"
@@ -1574,6 +1661,28 @@ export default function DpMasterManifestsPage() {
               }`}
             >
               {unlinkedManualCount}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveWorkspaceTab('recycle_bin')}
+            className={`px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition inline-flex items-center gap-2 cursor-pointer ${
+              activeWorkspaceTab === 'recycle_bin'
+                ? 'bg-rose-600 text-white shadow-sm'
+                : 'bg-white border border-rose-200 text-rose-900 hover:bg-rose-50'
+            }`}
+          >
+            <span>5. 🗑️ Recycle Bin</span>
+            <span
+              className={`text-[11px] font-black px-2 py-0.5 rounded-full ${
+                activeWorkspaceTab === 'recycle_bin'
+                  ? 'bg-white text-rose-700'
+                  : trashedManifests.length > 0
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {trashedManifests.length}
             </span>
           </button>
         </div>
@@ -2227,6 +2336,7 @@ export default function DpMasterManifestsPage() {
                             const catInfo =
                               CATEGORY_LABELS[m.report_category] || CATEGORY_LABELS.manual_only;
                             const hhInfo = resolveEffectiveHhMode(m);
+                            const submittedCount = Number(m.submitted_report_count) || 0;
                             const pct =
                               m.target_total > 0
                                 ? Math.min(
@@ -2313,6 +2423,12 @@ export default function DpMasterManifestsPage() {
                                           {hhInfo.meta.short}
                                           {hhInfo.isOverride ? ' ★' : ''}
                                         </span>
+                                        {submittedCount > 0 && (
+                                          <span className="text-[10px] font-extrabold px-2 py-0.5 rounded border bg-teal-50 text-teal-900 border-teal-200">
+                                            📊 {submittedCount} report line
+                                            {submittedCount === 1 ? '' : 's'}
+                                          </span>
+                                        )}
                                       </div>
 
                                       <h3 className="text-sm font-bold text-slate-900 [overflow-wrap:anywhere]">
@@ -2459,9 +2575,11 @@ export default function DpMasterManifestsPage() {
                                             kind: 'manifest',
                                             id: m.id,
                                             label: m.title,
+                                            submittedReportCount: submittedCount,
                                           })
                                         }
                                         className="text-xs font-semibold px-2 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer"
+                                        title="Move to Recycle Bin (Master Password protected)"
                                       >
                                         Del
                                       </button>
@@ -2503,20 +2621,31 @@ export default function DpMasterManifestsPage() {
               </button>
             </div>
 
-            {/* Section A: Universal Camp -> DP Routing */}
+            {/* Section A: Universal Camp -> DP Routing (Dynamic Add / Edit / Delete) */}
             <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-              <div className="px-4 py-3 bg-slate-100 border-b border-slate-200">
-                <h3 className="text-sm font-black text-slate-900">
-                  A. Universal Camp → Distribution Point (DP) Routing
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Any manifest matching a camp&apos;s keywords automatically inherits its assigned
-                  Distribution Point across all portals (LPG &amp; NFI).
-                </p>
+              <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-black text-slate-900">
+                    A. Universal Camp → Distribution Point (DP) Routing ({camps.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Any manifest matching a camp&apos;s keywords automatically inherits its assigned
+                    Distribution Point across all portals (LPG &amp; NFI).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAddCampForm((v) => !v)}
+                  className="text-xs font-extrabold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+                >
+                  {showAddCampForm ? '✕ Close Add Form' : '+ Add New Camp'}
+                </button>
               </div>
+
               <div className="divide-y divide-slate-100">
                 {camps.map((camp) => {
                   const edit = campRoutingEdits[camp.id] || {
+                    campName: camp.camp_name || '',
                     dpId: camp.distribution_point_id || '',
                     keywords: (camp.match_keywords || []).join(', '),
                   };
@@ -2525,8 +2654,18 @@ export default function DpMasterManifestsPage() {
                       key={camp.id}
                       className="p-3 grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center text-xs"
                     >
-                      <div className="lg:col-span-2 font-bold text-sm text-slate-900">
-                        {camp.camp_name}
+                      <div className="lg:col-span-2">
+                        <input
+                          type="text"
+                          value={edit.campName}
+                          onChange={(e) =>
+                            setCampRoutingEdits((prev) => ({
+                              ...prev,
+                              [camp.id]: { ...edit, campName: e.target.value },
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 border border-slate-200 hover:border-slate-300 focus:border-indigo-500 rounded-lg font-bold text-slate-900 bg-slate-50/50 focus:bg-white outline-none"
+                        />
                       </div>
                       <div className="lg:col-span-3">
                         <select
@@ -2561,7 +2700,7 @@ export default function DpMasterManifestsPage() {
                           className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg"
                         />
                       </div>
-                      <div className="lg:col-span-2 flex justify-end">
+                      <div className="lg:col-span-2 flex justify-end gap-1.5">
                         <button
                           type="button"
                           onClick={() => handleSaveCampRouting(camp.id)}
@@ -2570,10 +2709,111 @@ export default function DpMasterManifestsPage() {
                         >
                           {savingCampId === camp.id ? 'Saving...' : 'Save Rule'}
                         </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openDeleteModal({
+                              kind: 'camp',
+                              id: camp.id,
+                              label: camp.camp_name,
+                            })
+                          }
+                          className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer"
+                          title="Delete Camp"
+                        >
+                          Del
+                        </button>
                       </div>
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Dynamic Bottom "+ Add New Camp" Bar & Inline Form */}
+              <div className="p-3 bg-slate-50 border-t border-slate-200">
+                {!showAddCampForm ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddCampForm(true)}
+                    className="w-full py-2.5 rounded-xl border-2 border-dashed border-indigo-300 bg-indigo-50/50 hover:bg-indigo-100/70 text-indigo-800 text-xs font-black transition cursor-pointer"
+                  >
+                    + Add New Camp &amp; Routing Logic
+                  </button>
+                ) : (
+                  <form
+                    onSubmit={handleCreateCamp}
+                    className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-black text-indigo-950">
+                        + Add New Camp → Distribution Point Routing Rule
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddCampForm(false)}
+                        className="text-indigo-700 font-bold cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center">
+                      <div className="lg:col-span-2">
+                        <input
+                          type="text"
+                          value={newCampName}
+                          onChange={(e) => setNewCampName(e.target.value)}
+                          placeholder="Camp Name * (e.g. Camp 03)"
+                          required
+                          autoFocus
+                          className="w-full px-2.5 py-2 border border-indigo-300 rounded-lg bg-white font-bold text-slate-900 outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="lg:col-span-3">
+                        <select
+                          value={newCampDpId}
+                          onChange={(e) => setNewCampDpId(e.target.value)}
+                          className="w-full px-2.5 py-2 border border-indigo-300 rounded-lg bg-white font-semibold cursor-pointer"
+                        >
+                          <option value="">-- Assign Distribution Point --</option>
+                          {dps.map((dp) => (
+                            <option key={dp.id} value={dp.id}>
+                              {dp.name} {dp.code ? `(${dp.code})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="lg:col-span-5">
+                        <input
+                          type="text"
+                          value={newCampKeywords}
+                          onChange={(e) => setNewCampKeywords(e.target.value)}
+                          placeholder="Matching Keywords (e.g. Camp 03, Camp-03, Camp 3, C03)"
+                          className="w-full px-2.5 py-2 border border-indigo-300 rounded-lg bg-white outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="lg:col-span-2 flex justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddCampForm(false)}
+                          className="px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={addingCamp || !newCampName.trim()}
+                          className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black disabled:opacity-50 cursor-pointer"
+                        >
+                          {addingCamp ? 'Adding...' : 'Add Camp'}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
               </div>
             </div>
 
@@ -3102,9 +3342,15 @@ export default function DpMasterManifestsPage() {
               const found = manifests.find((x) => x.id === manifestId) || null;
               if (found) openEditModal(found);
             }}
-            onOpenDeleteModal={(manifestId, title) =>
-              openDeleteModal({ kind: 'manifest', id: manifestId, label: title })
-            }
+            onOpenDeleteModal={(manifestId, title) => {
+              const found = manifests.find((x) => x.id === manifestId);
+              openDeleteModal({
+                kind: 'manifest',
+                id: manifestId,
+                label: title,
+                submittedReportCount: Number(found?.submitted_report_count || 0),
+              });
+            }}
             onQuickApprove={(manifestId) => handleQuickApprove([manifestId])}
           />
         )}
@@ -3122,6 +3368,177 @@ export default function DpMasterManifestsPage() {
               await fetchData();
             }}
           />
+        )}
+
+        {/* TAB 5: RECYCLE BIN (SOFT-DELETED MANIFESTS + 1-CLICK RESTORE + USAGE GUARD) */}
+        {activeWorkspaceTab === 'recycle_bin' && (
+          <div className="space-y-4">
+            <div className="bg-gradient-to-r from-rose-50 via-red-50 to-amber-50 border-2 border-rose-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+              <div className="space-y-1 max-w-3xl">
+                <h2 className="text-sm sm:text-base font-black text-rose-950">
+                  🗑️ Manifest Recycle Bin &amp; Safe Recovery Vault ({trashedManifests.length})
+                </h2>
+                <p className="text-xs text-rose-900 leading-relaxed">
+                  Soft-deleted manifests from both the Admin Registry and User Manifest pages appear
+                  here. All previously submitted distribution reports remain 100% intact. Click{' '}
+                  <strong>Restore</strong> to recover anytime. Permanent delete is automatically{' '}
+                  <strong>locked</strong> for any manifest that has submitted distribution reports.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => fetchData()}
+                className="text-xs font-extrabold px-3.5 py-2 rounded-xl bg-white border border-rose-300 text-rose-900 hover:bg-rose-100 cursor-pointer"
+              >
+                ↻ Refresh Bin
+              </button>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+              <div className="md:col-span-5">
+                <input
+                  type="text"
+                  value={trashSearch}
+                  onChange={(e) => setTrashSearch(e.target.value)}
+                  placeholder="Search deleted manifest title, type, DP, or deleted by..."
+                  className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-xl outline-none focus:border-rose-500"
+                />
+              </div>
+              <div className="md:col-span-4">
+                <select
+                  value={trashDpFilter}
+                  onChange={(e) => setTrashDpFilter(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-bold border border-slate-300 rounded-xl bg-white cursor-pointer"
+                >
+                  <option value="ALL">All DPs ({trashedManifests.length} Deleted)</option>
+                  <option value="UNASSIGNED">Unassigned DP Only</option>
+                  {dps.map((dp) => {
+                    const cnt = trashedManifests.filter(
+                      (m) => m.distribution_point_id === dp.id
+                    ).length;
+                    return (
+                      <option key={dp.id} value={dp.id}>
+                        {dp.name} ({cnt})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div className="md:col-span-3 text-right text-xs font-semibold text-slate-500">
+                Showing <strong className="text-slate-800">{filteredTrashedManifests.length}</strong>{' '}
+                item(s) in Recycle Bin
+              </div>
+            </div>
+
+            {filteredTrashedManifests.length === 0 ? (
+              <div className="bg-white border-2 border-dashed border-slate-200 rounded-2xl p-12 text-center space-y-2 shadow-sm">
+                <p className="text-3xl">✨</p>
+                <h3 className="text-sm font-black text-slate-800">Recycle Bin is Empty</h3>
+                <p className="text-xs text-slate-500">
+                  No deleted manifests match your current filter.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {filteredTrashedManifests.map((m) => {
+                  const submittedCount = Number(m.submitted_report_count) || 0;
+                  const mappedItems = itemsForManifest(m.id);
+                  const isRestoring = restoringId === m.id;
+
+                  return (
+                    <div
+                      key={m.id}
+                      className="bg-white rounded-2xl border-2 border-rose-200 p-4 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      <div className="space-y-1.5 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-rose-600 text-white">
+                            IN RECYCLE BIN
+                          </span>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-white">
+                            {siteNameById(m.portal_site_id)}
+                          </span>
+                          {m.manifest_type && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-sky-50 text-sky-900 border-sky-200">
+                              {m.manifest_type}
+                            </span>
+                          )}
+                          {submittedCount > 0 ? (
+                            <span className="text-[10px] font-black px-2 py-0.5 rounded border bg-emerald-50 text-emerald-800 border-emerald-300">
+                              🔒 Protected: {submittedCount} submitted report line
+                              {submittedCount === 1 ? '' : 's'}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-slate-100 text-slate-600 border-slate-200">
+                              0 submitted reports
+                            </span>
+                          )}
+                        </div>
+
+                        <h3 className="text-sm font-black text-slate-900 [overflow-wrap:anywhere]">
+                          {m.title}
+                        </h3>
+
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                          <span>
+                            DP:{' '}
+                            <strong className="text-slate-800">
+                              {dpNameById(m.distribution_point_id)}
+                            </strong>
+                          </span>
+                          <span>
+                            Validity:{' '}
+                            <strong className="text-slate-800">
+                              {m.valid_from || '?'} → {m.valid_to || '?'}
+                            </strong>
+                          </span>
+                          <span>
+                            Products: <strong>{mappedItems.length}</strong>
+                          </span>
+                          <span className="text-rose-700">
+                            Deleted by <strong>{m.deleted_by || 'User'}</strong> at{' '}
+                            <strong>{formatDhakaTime(m.deleted_at)}</strong>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isRestoring}
+                          onClick={() => handleRestoreManifest(m)}
+                          className="text-xs font-black px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs disabled:opacity-50 cursor-pointer"
+                        >
+                          {isRestoring ? 'Restoring...' : '↺ Restore Manifest'}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={submittedCount > 0}
+                          onClick={() =>
+                            openDeleteModal({
+                              kind: 'permanent_manifest',
+                              id: m.id,
+                              label: m.title,
+                              submittedReportCount: submittedCount,
+                            })
+                          }
+                          title={
+                            submittedCount > 0
+                              ? 'Permanent delete blocked because submitted distribution reports exist.'
+                              : 'Permanently delete this unused manifest (Common Master Password required)'
+                          }
+                          className="text-xs font-extrabold px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                        >
+                          {submittedCount > 0 ? '🔒 Locked (Has Reports)' : 'Delete Forever'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         )}
       </div>
 
@@ -3239,7 +3656,7 @@ export default function DpMasterManifestsPage() {
         </div>
       )}
 
-      {/* Modal 2: Review & Edit Manifest (Spacious SportyDatePickers + Optional HH Override) */}
+      {/* Modal 2: Review & Edit Manifest */}
       {editModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-4"
@@ -3393,7 +3810,6 @@ export default function DpMasterManifestsPage() {
                     </div>
                   )}
 
-                  {/* Spacious 50/50 Row for Valid From & Valid To */}
                   <div className="md:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <SportyDatePicker
                       label="Valid From (Begin Date)"
@@ -3440,7 +3856,6 @@ export default function DpMasterManifestsPage() {
                     />
                   </div>
 
-                  {/* Optional Per-Manifest Total HH Override */}
                   <div className="md:col-span-2 p-3 rounded-xl bg-teal-50/60 border border-teal-200 space-y-1">
                     <label className="block font-extrabold text-teal-950">
                       Manifest Total HH Calculation Rule (Optional Override)
@@ -3725,7 +4140,7 @@ export default function DpMasterManifestsPage() {
         </div>
       )}
 
-      {/* Modal 4: Common Master Password Protected Permanent Delete */}
+      {/* Modal 4: Common Master Password Protected Delete (Soft Trash / Permanent Delete) */}
       {deleteTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
@@ -3740,16 +4155,20 @@ export default function DpMasterManifestsPage() {
                 <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-rose-600 text-white">
                   {deleteStep === 1
                     ? 'Step 1: Common Master Password'
+                    : isSoftManifestDelete
+                    ? 'Step 2: Confirm Move to Recycle Bin'
                     : 'Step 2: Final Confirmation'}
                 </span>
                 <h3 className="text-base font-bold text-rose-950 mt-1">
-                  Delete{' '}
-                  {deleteTarget.kind === 'manifest_type'
-                    ? 'Manifest Type'
-                    : deleteTarget.kind === 'product_keyword_rule'
-                    ? 'Product Keyword Rule'
-                    : 'Manifest'}{' '}
-                  Permanently
+                  {isSoftManifestDelete
+                    ? 'Move Manifest to Recycle Bin'
+                    : deleteTarget.kind === 'permanent_manifest'
+                    ? 'Delete Manifest Permanently'
+                    : deleteTarget.kind === 'camp'
+                    ? 'Delete Camp Permanently'
+                    : deleteTarget.kind === 'manifest_type'
+                    ? 'Delete Manifest Type Permanently'
+                    : 'Delete Product Keyword Rule Permanently'}
                 </h3>
                 <p className="text-xs text-rose-800 mt-0.5 [overflow-wrap:anywhere]">
                   {deleteTarget.label}
@@ -3766,6 +4185,19 @@ export default function DpMasterManifestsPage() {
 
             {deleteStep === 1 ? (
               <form onSubmit={handleVerifyDeletePass} className="p-5 space-y-3">
+                {isSoftManifestDelete && (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold">
+                    🔒 Safe Soft-Delete: This manifest will move to{' '}
+                    <strong>Tab 5 (Recycle Bin)</strong>.
+                    {Number(deleteTarget.submittedReportCount || 0) > 0 && (
+                      <span>
+                        {' '}
+                        All <strong>{deleteTarget.submittedReportCount}</strong> submitted report
+                        line(s) stay 100% intact and you can restore anytime.
+                      </span>
+                    )}
+                  </div>
+                )}
                 <input
                   type="password"
                   value={deletePassInput}
@@ -3793,6 +4225,39 @@ export default function DpMasterManifestsPage() {
                   </button>
                 </div>
               </form>
+            ) : isSoftManifestDelete ? (
+              <div className="p-5 space-y-3">
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1.5">
+                  <p className="font-bold">
+                    Are you sure you want to move this manifest to the Recycle Bin?
+                  </p>
+                  <p>
+                    It will be hidden from active lists and daily report entry, while all previously
+                    submitted reports ({deleteTarget.submittedReportCount || 0} line(s)) stay safe
+                    and intact. You can restore it with 1 click from{' '}
+                    <strong>Tab 5: Recycle Bin</strong>.
+                  </p>
+                </div>
+                {deleteError && <p className="text-xs text-rose-600 font-semibold">{deleteError}</p>}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(null)}
+                    disabled={deleteSubmitting}
+                    className="text-xs font-semibold px-4 py-2 rounded-xl border border-slate-300 bg-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmDelete}
+                    disabled={deleteSubmitting}
+                    className="text-xs font-bold px-4 py-2 rounded-xl bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    {deleteSubmitting ? 'Moving...' : 'Move to Recycle Bin'}
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="p-5 space-y-3">
                 <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-2">

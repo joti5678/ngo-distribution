@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
+import { verifyGlobalMasterPassword } from '@/lib/masterPassword';
 import {
   getProductCatalogOrder,
   getTodayGmt6,
@@ -46,6 +47,36 @@ function sortManifests(list: any[]) {
     }
     return String(b.created_at || '').localeCompare(String(a.created_at || ''));
   });
+}
+
+async function getSubmittedReportCountsByManifest(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  manifestIds: string[]
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  if (manifestIds.length === 0) return counts;
+
+  for (let i = 0; i < manifestIds.length; i += 100) {
+    const chunk = manifestIds.slice(i, i + 100);
+    let offset = 0;
+    const batchSize = 1000;
+    while (offset < 50000) {
+      const { data, error } = await supabase
+        .from('distribution_items')
+        .select('manifest_id')
+        .in('manifest_id', chunk)
+        .range(offset, offset + batchSize - 1);
+      if (error || !data || data.length === 0) break;
+      for (const row of data) {
+        const mid = String(row.manifest_id || '');
+        if (mid) counts[mid] = (counts[mid] || 0) + 1;
+      }
+      if (data.length < batchSize) break;
+      offset += batchSize;
+    }
+  }
+
+  return counts;
 }
 
 async function fetchBagItemsForManifest(
@@ -161,7 +192,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // মোড ২: মূল পেজের সম্পূর্ণ ডেটা লোড
+    // মোড ২: মূল পেজের সম্পূর্ণ ডেটা + Recycle Bin (Trashed Manifests) লোড
     const noDpAssigned = !auth.isSuperAdmin && auth.assignedDpIds.length === 0;
     const authUserPayload = {
       id: auth.userId,
@@ -181,6 +212,7 @@ export async function GET(req: NextRequest) {
           distribution_points: [],
           manifest_types: [],
           manifests: [],
+          trashed_manifests: [],
         },
         { headers: { 'Cache-Control': 'no-store, max-age=0' } }
       );
@@ -192,39 +224,64 @@ export async function GET(req: NextRequest) {
       .order('sort_order', { ascending: true })
       .order('name', { ascending: true });
 
-    let mnfQuery = supabase
+    let activeMnfQuery = supabase
       .from('manifests')
       .select(
         `*, distribution_points (id, name, code), manifest_items (id, target_qty, distributed_qty, sort_order, products (name))`
       )
+      .is('deleted_at', null)
       .order('sort_order', { ascending: true })
       .order('created_at', { ascending: false });
 
+    let trashedMnfQuery = supabase
+      .from('manifests')
+      .select(
+        `*, distribution_points (id, name, code), manifest_items (id, target_qty, distributed_qty, sort_order, products (name))`
+      )
+      .not('deleted_at', 'is', null)
+      .order('deleted_at', { ascending: false });
+
     if (!auth.isSuperAdmin) {
       dpQuery = dpQuery.in('id', auth.assignedDpIds);
-      mnfQuery = mnfQuery.in('distribution_point_id', auth.assignedDpIds);
+      activeMnfQuery = activeMnfQuery.in('distribution_point_id', auth.assignedDpIds);
+      trashedMnfQuery = trashedMnfQuery.in('distribution_point_id', auth.assignedDpIds);
     }
 
     const [
       { data: dps, error: dpErr },
       { data: types, error: typeErr },
       { data: mnfData, error: mnfErr },
+      { data: trashedData, error: trashErr },
     ] = await Promise.all([
       dpQuery,
       supabase.from('manifest_types').select('*').order('sort_order', { ascending: true }),
-      mnfQuery,
+      activeMnfQuery,
+      trashedMnfQuery,
     ]);
 
     if (dpErr) throw dpErr;
     if (typeErr) throw typeErr;
     if (mnfErr) throw mnfErr;
+    if (trashErr) throw trashErr;
+
+    const allIds = [...(mnfData || []), ...(trashedData || [])]
+      .map((m: any) => String(m.id || ''))
+      .filter(Boolean);
+    const usageCounts = await getSubmittedReportCountsByManifest(supabase, allIds);
 
     const normalizedManifests = sortManifests(
       (mnfData || []).map((m: any) => ({
         ...m,
+        submitted_report_count: usageCounts[m.id] || 0,
         manifest_items: sortBagItems(m.manifest_items || []),
       }))
     );
+
+    const normalizedTrashed = (trashedData || []).map((m: any) => ({
+      ...m,
+      submitted_report_count: usageCounts[m.id] || 0,
+      manifest_items: sortBagItems(m.manifest_items || []),
+    }));
 
     return NextResponse.json(
       {
@@ -234,6 +291,7 @@ export async function GET(req: NextRequest) {
         distribution_points: dps || [],
         manifest_types: types || [],
         manifests: normalizedManifests,
+        trashed_manifests: normalizedTrashed,
       },
       { headers: { 'Cache-Control': 'no-store, max-age=0' } }
     );
@@ -256,8 +314,9 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { action, payload } = body || {};
+    const { action, payload, masterPassword } = body || {};
     const supabase = getGdtAdminSupabase();
+    const operatorLabel = auth.userName || auth.userEmail || 'User';
 
     // ১. নতুন Manifest তৈরি
     if (action === 'create_manifest') {
@@ -293,6 +352,7 @@ export async function POST(req: NextRequest) {
         .from('manifests')
         .select('id')
         .ilike('title', rawTitle)
+        .is('deleted_at', null)
         .limit(1)
         .maybeSingle();
 
@@ -306,7 +366,8 @@ export async function POST(req: NextRequest) {
       const { data: dpMnfs } = await supabase
         .from('manifests')
         .select('sort_order')
-        .eq('distribution_point_id', dpId);
+        .eq('distribution_point_id', dpId)
+        .is('deleted_at', null);
       const maxOrder = (dpMnfs || []).reduce(
         (max: number, m: any) => Math.max(max, Number(m.sort_order) || 0),
         0
@@ -340,7 +401,6 @@ export async function POST(req: NextRequest) {
 
       if (insErr) throw insErr;
 
-      // এই Manifest Type-এর ডিফল্ট প্রোডাক্ট থাকলে স্বয়ংক্রিয়ভাবে যুক্ত করা
       let autoAttachedCount = 0;
       if (created?.id) {
         const { data: matchedType } = await supabase
@@ -402,11 +462,11 @@ export async function POST(req: NextRequest) {
 
       const { data: existing } = await supabase
         .from('manifests')
-        .select('id, distribution_point_id')
+        .select('id, distribution_point_id, deleted_at')
         .eq('id', id)
         .maybeSingle();
 
-      if (!existing) {
+      if (!existing || existing.deleted_at) {
         return NextResponse.json({ error: 'Manifest not found.' }, { status: 404 });
       }
       if (!isDpPermitted(auth, existing.distribution_point_id) || !isDpPermitted(auth, newDpId)) {
@@ -421,6 +481,7 @@ export async function POST(req: NextRequest) {
         .select('id')
         .ilike('title', rawTitle)
         .neq('id', id)
+        .is('deleted_at', null)
         .limit(1)
         .maybeSingle();
 
@@ -458,14 +519,22 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Manifest updated successfully.' });
     }
 
-    // ৩. Manifest ডিলিট
+    // ৩ক. Manifest Soft Delete -> Move to Recycle Bin (Common Master Password Required)
     if (action === 'delete_manifest') {
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Incorrect Common Master Password! Delete blocked.' },
+          { status: 403 }
+        );
+      }
+
       const id = String(payload?.id || '').trim();
       if (!id) return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
 
       const { data: existing } = await supabase
         .from('manifests')
-        .select('id, distribution_point_id')
+        .select('id, title, distribution_point_id, deleted_at')
         .eq('id', id)
         .maybeSingle();
 
@@ -477,10 +546,125 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const { count: submittedLines } = await supabase
+        .from('distribution_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('manifest_id', id);
+
+      const { error: softErr } = await supabase
+        .from('manifests')
+        .update({
+          deleted_at: new Date().toISOString(),
+          deleted_by: operatorLabel,
+          is_active: false,
+          status: 'Inactive',
+          status_override: 'force_inactive',
+        })
+        .eq('id', id);
+
+      if (softErr) throw softErr;
+
+      const reportCount = submittedLines || 0;
+      return NextResponse.json({
+        ok: true,
+        submitted_report_count: reportCount,
+        message:
+          reportCount > 0
+            ? `Moved to Recycle Bin safely. All ${reportCount} submitted report line(s) remain 100% intact and you can restore anytime.`
+            : 'Manifest moved to Recycle Bin. You can restore it or permanently delete it from Recycle Bin.',
+      });
+    }
+
+    // ৩খ. Recycle Bin থেকে ১ ক্লিকে Restore (Recovery)
+    if (action === 'restore_manifest') {
+      const id = String(payload?.id || '').trim();
+      if (!id) return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
+
+      const { data: existing } = await supabase
+        .from('manifests')
+        .select('id, title, distribution_point_id, deleted_at')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!existing) return NextResponse.json({ error: 'Manifest not found.' }, { status: 404 });
+      if (!isDpPermitted(auth, existing.distribution_point_id)) {
+        return NextResponse.json(
+          { error: 'You are not authorized to restore this manifest.' },
+          { status: 403 }
+        );
+      }
+
+      const { error: resErr } = await supabase
+        .from('manifests')
+        .update({
+          deleted_at: null,
+          deleted_by: null,
+          status: 'Active',
+          is_active: true,
+          status_override: 'auto',
+        })
+        .eq('id', id);
+
+      if (resErr) throw resErr;
+
+      return NextResponse.json({
+        ok: true,
+        message: `Manifest "${existing.title}" restored from Recycle Bin!`,
+      });
+    }
+
+    // ৩গ. Recycle Bin থেকে Permanent Delete (Master Password + Usage Block Guard)
+    if (action === 'permanent_delete_manifest') {
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Incorrect Common Master Password! Permanent delete blocked.' },
+          { status: 403 }
+        );
+      }
+
+      const id = String(payload?.id || '').trim();
+      if (!id) return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });
+
+      const { data: existing } = await supabase
+        .from('manifests')
+        .select('id, title, distribution_point_id, deleted_at')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!existing) return NextResponse.json({ error: 'Manifest not found.' }, { status: 404 });
+      if (!isDpPermitted(auth, existing.distribution_point_id)) {
+        return NextResponse.json(
+          { error: 'You are not authorized to permanently delete this manifest.' },
+          { status: 403 }
+        );
+      }
+
+      // Usage Guard: ১টিও সাবমিট করা রিপোর্ট থাকলে হার্ড-ডিলিট সম্পূর্ণ ব্লক
+      const { count: submittedLines, error: cntErr } = await supabase
+        .from('distribution_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('manifest_id', id);
+
+      if (cntErr) throw cntErr;
+
+      if ((submittedLines || 0) > 0) {
+        return NextResponse.json(
+          {
+            error: `Permanent delete blocked! This manifest has ${submittedLines} submitted distribution report line(s). Keep it in Recycle Bin (or Restore it) so historical reports and stock totals stay 100% accurate.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      await supabase.from('manifest_items').delete().eq('manifest_id', id);
       const { error: delErr } = await supabase.from('manifests').delete().eq('id', id);
       if (delErr) throw delErr;
 
-      return NextResponse.json({ ok: true, message: 'Manifest deleted successfully.' });
+      return NextResponse.json({
+        ok: true,
+        message: `Manifest "${existing.title}" permanently deleted (0 submitted reports).`,
+      });
     }
 
     // ৪. Manifest সিকোয়েন্স সেভ
@@ -519,7 +703,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Manifest sequence updated!' });
     }
 
-    // ৫–৯. Items Builder অপারেশন (সবগুলোর আগে Manifest-এর DP পারমিশন যাচাই)
+    // ৫–৯. Items Builder অপারেশন
     const targetManifestId = String(payload?.manifest_id || '').trim();
     if (!targetManifestId) {
       return NextResponse.json({ error: 'Manifest ID is required.' }, { status: 400 });

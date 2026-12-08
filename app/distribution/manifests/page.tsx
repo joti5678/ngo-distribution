@@ -18,11 +18,14 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  KeyRound,
   Layers,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  ShieldAlert,
   Trash2,
   X,
   XCircle,
@@ -81,6 +84,23 @@ function formatPrettyGmt6Date(iso?: string | null): string {
   return `${WEEKDAYS_SHORT[dt.getUTCDay()]}, ${String(d).padStart(2, '0')} ${
     MONTHS_SHORT[m - 1] || ''
   } ${y}`;
+}
+
+function formatGmt6Timestamp(iso?: string | null): string {
+  if (!iso) return '-';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return String(iso);
+  return (
+    dt.toLocaleString('en-GB', {
+      timeZone: 'Asia/Dhaka',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }) + ' (GMT+6)'
+  );
 }
 
 function getGmt6NowDisplay(): string {
@@ -170,6 +190,10 @@ export default function UserManifestManagementPage() {
   const [todayGmt6, setTodayGmt6] = useState<string>('');
 
   const [manifests, setManifests] = useState<any[]>([]);
+  const [trashedManifests, setTrashedManifests] = useState<any[]>([]);
+  const [showRecycleBin, setShowRecycleBin] = useState<boolean>(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+
   const [distributionPoints, setDistributionPoints] = useState<any[]>([]);
   const [allProducts, setAllProducts] = useState<any[]>([]);
   const [allPackages, setAllPackages] = useState<any[]>([]);
@@ -238,8 +262,13 @@ export default function UserManifestManagementPage() {
   const [editStatus, setEditStatus] = useState<string>('Active');
   const [isSubmittingEdit, setIsSubmittingEdit] = useState<boolean>(false);
 
-  // Delete Confirmation Modal
-  const [manifestToDelete, setManifestToDelete] = useState<any>(null);
+  // Master-Password Protected Delete Modal (Soft Trash OR Permanent Delete from Recycle Bin)
+  const [deleteModalState, setDeleteModalState] = useState<{
+    mode: 'soft_trash' | 'permanent';
+    manifest: any;
+  } | null>(null);
+  const [deleteMasterPwd, setDeleteMasterPwd] = useState<string>('');
+  const [deleteError, setDeleteError] = useState<string>('');
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
   // Toast & Big Green Tick Success Popup
@@ -252,7 +281,7 @@ export default function UserManifestManagementPage() {
 
   const showNotice = (type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
-    setTimeout(() => setNotice(null), 5000);
+    setTimeout(() => setNotice(null), 5500);
   };
 
   const generateAutoCode = (dateSeed?: string) => {
@@ -261,12 +290,12 @@ export default function UserManifestManagementPage() {
     setManifestCode(`MNF-${cleanDate}-${randomStr}`);
   };
 
-  const callApi = async (action: string, payload?: any) => {
+  const callApi = async (action: string, payload?: any, masterPassword?: string) => {
     const res = await fetch('/api/dp/user-manifests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
-      body: JSON.stringify({ action, payload }),
+      body: JSON.stringify({ action, payload, masterPassword }),
     });
     if (res.status === 401) {
       window.location.replace('/login');
@@ -304,6 +333,7 @@ export default function UserManifestManagementPage() {
       const allowedDps = data.distribution_points || [];
       setDistributionPoints(allowedDps);
       setManifests(sortManifestsBySequence(data.manifests || []));
+      setTrashedManifests(data.trashed_manifests || []);
 
       if (allowedDps.length > 0) {
         setActiveDpId((prev) => {
@@ -380,6 +410,18 @@ export default function UserManifestManagementPage() {
     return matchDp && matchMonth && matchSearch && matchType;
   });
 
+  const filteredTrashed = trashedManifests.filter((m) => {
+    const matchDp = !activeDpId || activeDpId === 'ALL' ? true : m.distribution_point_id === activeDpId;
+    if (!matchDp) return false;
+    if (!searchTerm.trim()) return true;
+    const q = searchTerm.trim().toLowerCase();
+    return (
+      (m.title || '').toLowerCase().includes(q) ||
+      (m.manifest_code || '').toLowerCase().includes(q) ||
+      (m.distribution_points?.name || '').toLowerCase().includes(q)
+    );
+  });
+
   const activeSection = sortManifestsBySequence(
     filteredData.filter((m) => isManifestActiveOnGmt6Date(m, todayGmt6))
   );
@@ -404,7 +446,7 @@ export default function UserManifestManagementPage() {
   );
 
   // =========================================================================
-  // MANIFEST SEQUENCE PERSISTENCE (SECURE SERVER API)
+  // MANIFEST SEQUENCE PERSISTENCE
   // =========================================================================
   const persistManifestSequence = async (orderedList: any[], showPopup = false) => {
     if (orderedList.length === 0) return true;
@@ -531,7 +573,7 @@ export default function UserManifestManagementPage() {
   };
 
   // =========================================================================
-  // CREATE / EDIT / DELETE MANIFEST (SECURE SERVER API)
+  // CREATE / EDIT / SOFT DELETE / RESTORE / PERMANENT DELETE MANIFEST
   // =========================================================================
   const handleCreateManifest = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -655,30 +697,69 @@ export default function UserManifestManagementPage() {
     }
   };
 
-  const handleConfirmDeleteManifest = async () => {
-    if (!manifestToDelete) return;
+  const openProtectedDeleteModal = (manifest: any, mode: 'soft_trash' | 'permanent') => {
+    setDeleteModalState({ mode, manifest });
+    setDeleteMasterPwd('');
+    setDeleteError('');
+    setIsDeleting(false);
+  };
+
+  const handleConfirmProtectedDelete = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteModalState) return;
+    setDeleteError('');
+
+    if (!deleteMasterPwd.trim()) {
+      setDeleteError('Common Master Password is required.');
+      return;
+    }
+
     setIsDeleting(true);
     try {
-      const deletedTitle = manifestToDelete.title;
-      await callApi('delete_manifest', { id: manifestToDelete.id });
+      const { mode, manifest } = deleteModalState;
+      const action = mode === 'permanent' ? 'permanent_delete_manifest' : 'delete_manifest';
+      const res = await callApi(action, { id: manifest.id }, deleteMasterPwd);
 
-      setManifests((prev) => prev.filter((m) => m.id !== manifestToDelete.id));
-      setManifestToDelete(null);
+      setDeleteModalState(null);
+      setDeleteMasterPwd('');
+      await fetchInitialData(true);
 
       setSuccessPopup({
-        title: 'Manifest Deleted Successfully!',
-        subtitle: 'The manifest and its assigned item links have been permanently removed.',
-        highlight: deletedTitle,
+        title:
+          mode === 'permanent'
+            ? 'Manifest Permanently Deleted'
+            : 'Manifest Moved to Recycle Bin',
+        subtitle: res.message || 'Operation completed safely.',
+        highlight: manifest.title,
       });
     } catch (err: any) {
-      showNotice('err', err?.message || 'Delete failed.');
+      setDeleteError(err?.message || 'Verification or delete failed.');
     } finally {
       setIsDeleting(false);
     }
   };
 
+  const handleRestoreManifest = async (manifest: any) => {
+    setRestoringId(manifest.id);
+    try {
+      const res = await callApi('restore_manifest', { id: manifest.id });
+      await fetchInitialData(true);
+      setSuccessPopup({
+        title: 'Manifest Restored Successfully!',
+        subtitle:
+          res.message ||
+          'The manifest is back in your active registry with all historical reports intact.',
+        highlight: manifest.title,
+      });
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to restore manifest.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
   // =========================================================================
-  // DETAILS & ITEMS BUILDER (SECURE SERVER API)
+  // DETAILS & ITEMS BUILDER
   // =========================================================================
   const openDetailsView = async (manifest: any) => {
     setActiveManifest(manifest);
@@ -1112,7 +1193,7 @@ export default function UserManifestManagementPage() {
                 Manifest Management
               </h1>
               <p className="text-[11px] text-indigo-200/85 font-semibold truncate">
-                Create manifests, assign warehouse products &amp; set display sequence (GMT+6)
+                Create manifests, assign warehouse products &amp; safe Recycle Bin protection (GMT+6)
               </p>
             </div>
           </div>
@@ -1123,6 +1204,19 @@ export default function UserManifestManagementPage() {
                 📅 {formatPrettyGmt6Date(todayGmt6)}
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => setShowRecycleBin((v) => !v)}
+              className={`inline-flex items-center gap-1.5 text-xs font-extrabold px-3 py-1.5 rounded-xl border transition cursor-pointer ${
+                showRecycleBin
+                  ? 'bg-rose-600 text-white border-rose-500'
+                  : 'bg-white/10 hover:bg-white/20 text-rose-200 border-rose-400/30'
+              }`}
+              title="View deleted manifests and restore anytime"
+            >
+              <Trash2 size={13} />
+              <span>Recycle Bin ({filteredTrashed.length})</span>
+            </button>
             <span className="hidden md:inline-block text-xs font-bold px-3 py-1.5 rounded-full bg-white/10 text-indigo-100 border border-white/15">
               👤 {authUserName}
             </span>
@@ -1197,7 +1291,7 @@ export default function UserManifestManagementPage() {
               </div>
             </div>
 
-            {/* CREATE NEW MANIFEST CARD (DEDICATED SPACIOUS 50/50 DATE ROW) */}
+            {/* CREATE NEW MANIFEST CARD */}
             <div className="bg-gradient-to-br from-indigo-50/90 via-white to-sky-50/90 p-4 sm:p-5 rounded-2xl border-2 border-indigo-200 shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-indigo-200/70">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1221,7 +1315,6 @@ export default function UserManifestManagementPage() {
               </div>
 
               <form onSubmit={handleCreateManifest} className="space-y-4">
-                {/* Row 1: Title + Type */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
                   <div className="md:col-span-8">
                     <label className="block text-[10.5px] font-black text-indigo-950 uppercase tracking-wider mb-1.5">
@@ -1259,7 +1352,6 @@ export default function UserManifestManagementPage() {
                   </div>
                 </div>
 
-                {/* Row 2: Dedicated Spacious 50/50 Row for SportyDatePickers */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <SportyDatePicker
                     label="Valid From (Begin Date • GMT+6)"
@@ -1282,7 +1374,6 @@ export default function UserManifestManagementPage() {
                   />
                 </div>
 
-                {/* Row 3: Target HH + Create Button */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
                   <div className="md:col-span-7">
                     <label className="block text-[10.5px] font-black text-indigo-950 uppercase tracking-wider mb-1.5">
@@ -1487,6 +1578,7 @@ export default function UserManifestManagementPage() {
                     const streamLbl = detectStreamLabel(manifest);
                     const isLpg = streamLbl === 'LPG';
                     const itemCount = manifest.manifest_items?.length || 0;
+                    const submittedCount = Number(manifest.submitted_report_count) || 0;
                     const dpName = manifest.distribution_points?.name || 'Unassigned';
                     const dpCode = manifest.distribution_points?.code || '';
                     const mTarget = Number(manifest.target_total) || 0;
@@ -1565,6 +1657,11 @@ export default function UserManifestManagementPage() {
                                 <span className="font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
                                   {itemCount} product{itemCount === 1 ? '' : 's'}
                                 </span>
+                                {submittedCount > 0 && (
+                                  <span className="font-extrabold text-teal-900 bg-teal-50 px-2 py-0.5 rounded-md border border-teal-200">
+                                    📊 {submittedCount} report line{submittedCount === 1 ? '' : 's'}
+                                  </span>
+                                )}
                                 {mTarget > 0 && (
                                   <span className="inline-flex items-center gap-1 font-extrabold text-purple-900 bg-purple-50 px-2 py-0.5 rounded-md border border-purple-200">
                                     <span>🎯</span>
@@ -1622,7 +1719,7 @@ export default function UserManifestManagementPage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setManifestToDelete(manifest)}
+                              onClick={() => openProtectedDeleteModal(manifest, 'soft_trash')}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg hover:bg-rose-100 transition-colors cursor-pointer"
                             >
                               <Trash2 size={13} />
@@ -1690,6 +1787,7 @@ export default function UserManifestManagementPage() {
                     const dpName = manifest.distribution_points?.name || 'Unassigned';
                     const dpCode = manifest.distribution_points?.code || '';
                     const mTarget = Number(manifest.target_total) || 0;
+                    const submittedCount = Number(manifest.submitted_report_count) || 0;
 
                     return (
                       <div
@@ -1713,6 +1811,11 @@ export default function UserManifestManagementPage() {
                               {manifest.manifest_type && (
                                 <span className="font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
                                   {manifest.manifest_type}
+                                </span>
+                              )}
+                              {submittedCount > 0 && (
+                                <span className="font-extrabold text-teal-900 bg-teal-50 px-2 py-0.5 rounded-md border border-teal-200">
+                                  📊 {submittedCount} report line{submittedCount === 1 ? '' : 's'}
                                 </span>
                               )}
                               {mTarget > 0 && (
@@ -1758,7 +1861,7 @@ export default function UserManifestManagementPage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setManifestToDelete(manifest)}
+                              onClick={() => openProtectedDeleteModal(manifest, 'soft_trash')}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg hover:bg-rose-100 cursor-pointer"
                             >
                               <Trash2 size={13} />
@@ -1798,6 +1901,124 @@ export default function UserManifestManagementPage() {
                 </div>
               )}
             </div>
+
+            {/* SECTION 3: RECYCLE BIN (SOFT-DELETED MANIFESTS WITH 1-CLICK RECOVERY) */}
+            {(showRecycleBin || filteredTrashed.length > 0) && (
+              <div className="bg-white rounded-2xl border-2 border-rose-200 shadow-sm overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowRecycleBin((v) => !v)}
+                  className="w-full bg-gradient-to-r from-rose-50 via-red-50 to-orange-50 px-4 py-3.5 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2 text-left cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Trash2 size={16} className="text-rose-600" />
+                    <h3 className="font-black text-rose-950 text-sm uppercase tracking-wide">
+                      Recycle Bin — Deleted Manifests &amp; Recovery
+                    </h3>
+                    <span className="bg-rose-600 text-white text-xs font-black px-2.5 py-0.5 rounded-full">
+                      {filteredTrashed.length}
+                    </span>
+                  </div>
+                  <span className="text-xs font-extrabold text-rose-700">
+                    {showRecycleBin ? 'Hide ▲' : 'Open Recycle Bin ▼'}
+                  </span>
+                </button>
+
+                {showRecycleBin && (
+                  <div className="p-3 sm:p-4 space-y-2.5 bg-rose-50/20">
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-950 flex items-start gap-2">
+                      <ShieldAlert size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        Manifests in Recycle Bin are hidden from Daily Report entry, while all
+                        previously submitted reports stay 100% intact. Click{' '}
+                        <strong>Restore</strong> to recover anytime. Permanent delete is blocked
+                        if a manifest has submitted distribution reports.
+                      </span>
+                    </div>
+
+                    {filteredTrashed.length === 0 ? (
+                      <div className="p-8 text-center text-sm font-bold text-slate-400 bg-white rounded-xl border border-dashed border-rose-200">
+                        Recycle Bin is empty.
+                      </div>
+                    ) : (
+                      filteredTrashed.map((manifest) => {
+                        const submittedCount = Number(manifest.submitted_report_count) || 0;
+                        const dpName = manifest.distribution_points?.name || 'Unassigned';
+                        const isRestoring = restoringId === manifest.id;
+
+                        return (
+                          <div
+                            key={manifest.id}
+                            className="bg-white rounded-xl border border-rose-200 p-3.5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300">
+                                  IN RECYCLE BIN
+                                </span>
+                                <h4 className="font-extrabold text-slate-900 text-sm break-words">
+                                  {manifest.title}
+                                </h4>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-600">
+                                <span className="font-bold text-slate-700">📍 {dpName}</span>
+                                <span>
+                                  Deleted by: <strong>{manifest.deleted_by || 'User'}</strong> at{' '}
+                                  <strong>{formatGmt6Timestamp(manifest.deleted_at)}</strong>
+                                </span>
+                                {submittedCount > 0 ? (
+                                  <span className="font-black text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                                    🔒 Protected: {submittedCount} submitted report line(s)
+                                  </span>
+                                ) : (
+                                  <span className="font-bold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded">
+                                    0 submitted reports
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isRestoring}
+                                onClick={() => handleRestoreManifest(manifest)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs disabled:opacity-50 cursor-pointer"
+                              >
+                                {isRestoring ? (
+                                  <Loader2 size={13} className="animate-spin" />
+                                ) : (
+                                  <RotateCcw size={13} />
+                                )}
+                                <span>{isRestoring ? 'Restoring...' : 'Restore'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={submittedCount > 0}
+                                onClick={() => openProtectedDeleteModal(manifest, 'permanent')}
+                                title={
+                                  submittedCount > 0
+                                    ? 'Cannot permanently delete because submitted distribution reports exist.'
+                                    : 'Permanently delete manifest (Master Password required)'
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 text-xs font-extrabold disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                              >
+                                <Trash2 size={13} />
+                                <span>
+                                  {submittedCount > 0 ? 'Locked (Has Reports)' : 'Delete Forever'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </>
         )}
       </div>
@@ -1931,7 +2152,7 @@ export default function UserManifestManagementPage() {
         </div>
       )}
 
-      {/* EDIT MANIFEST MODAL (WITH SPORTY DATE PICKERS) */}
+      {/* EDIT MANIFEST MODAL */}
       {isEditModalOpen && manifestToEdit && (
         <div
           className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4"
@@ -2535,73 +2756,111 @@ export default function UserManifestManagementPage() {
         </div>
       )}
 
-      {/* DELETE MANIFEST CONFIRMATION MODAL */}
-      {manifestToDelete && (
+      {/* COMMON MASTER PASSWORD PROTECTED DELETE MODAL (SOFT TRASH OR PERMANENT) */}
+      {deleteModalState && (
         <div
-          className="fixed inset-0 z-[115] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4"
-          onClick={() => !isDeleting && setManifestToDelete(null)}
+          className="fixed inset-0 z-[115] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
+          onClick={() => !isDeleting && setDeleteModalState(null)}
         >
           <div
             className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden border border-rose-200"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 bg-rose-50 border-b border-rose-200 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 bg-rose-100 text-rose-600 rounded-xl flex items-center justify-center text-xl">
-                  ⚠️
-                </div>
-                <div>
-                  <h4 className="font-black text-base text-rose-950">Confirm Delete Manifest</h4>
-                  <p className="text-[11px] font-mono font-bold text-rose-700">
-                    {manifestToDelete.manifest_code || manifestToDelete.id.slice(0, 8)}
-                  </p>
-                </div>
+            <div className="p-5 bg-gradient-to-r from-rose-700 to-red-700 text-white flex items-center justify-between">
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-widest opacity-85">
+                  Common Master Password Required
+                </p>
+                <h4 className="font-black text-base mt-0.5">
+                  {deleteModalState.mode === 'permanent'
+                    ? 'Permanently Delete Manifest'
+                    : 'Move Manifest to Recycle Bin'}
+                </h4>
               </div>
               <button
                 type="button"
                 disabled={isDeleting}
-                onClick={() => setManifestToDelete(null)}
-                className="p-1.5 bg-white border border-rose-200 text-rose-600 rounded-lg cursor-pointer"
+                onClick={() => setDeleteModalState(null)}
+                className="p-1.5 bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
               >
                 <X size={15} />
               </button>
             </div>
-            <div className="p-5 space-y-3 text-xs">
+
+            <form onSubmit={handleConfirmProtectedDelete} className="p-5 space-y-4 text-xs">
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5">
-                <p className="font-black text-slate-900 text-sm">{manifestToDelete.title}</p>
+                <p className="font-black text-slate-900 text-sm">
+                  {deleteModalState.manifest.title}
+                </p>
                 <p className="text-slate-600">
-                  DP: <strong>{manifestToDelete.distribution_points?.name || 'Unassigned'}</strong>
+                  DP:{' '}
+                  <strong>
+                    {deleteModalState.manifest.distribution_points?.name || 'Unassigned'}
+                  </strong>
                 </p>
                 <p className="text-slate-600">
                   Validity:{' '}
                   <strong>
-                    {formatShortPrettyDate(manifestToDelete.valid_from)} →{' '}
-                    {formatShortPrettyDate(manifestToDelete.valid_to)}
+                    {formatShortPrettyDate(deleteModalState.manifest.valid_from)} →{' '}
+                    {formatShortPrettyDate(deleteModalState.manifest.valid_to)}
                   </strong>
                 </p>
+                {Number(deleteModalState.manifest.submitted_report_count || 0) > 0 && (
+                  <p className="text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 rounded-lg font-bold mt-1">
+                    🔒 This manifest has{' '}
+                    <strong>{deleteModalState.manifest.submitted_report_count}</strong> submitted
+                    report line(s). Moving to Recycle Bin keeps all historical reports safe and
+                    recoverable.
+                  </p>
+                )}
               </div>
-              <p className="text-slate-600 text-center">
-                This will permanently remove the manifest and its product assignments.
-              </p>
-            </div>
-            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-2">
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={handleConfirmDeleteManifest}
-                className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm shadow-sm disabled:opacity-50 cursor-pointer"
-              >
-                {isDeleting ? 'Deleting...' : 'Yes, Permanently Delete Manifest'}
-              </button>
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={() => setManifestToDelete(null)}
-                className="w-full py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-sm cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
+
+              {deleteError && (
+                <div className="p-3 rounded-xl bg-rose-100 border border-rose-300 text-rose-900 font-bold">
+                  ⚠️ {deleteError}
+                </div>
+              )}
+
+              <div>
+                <label className="flex items-center gap-1.5 text-[10.5px] font-black uppercase text-slate-600 mb-1.5">
+                  <KeyRound size={12} /> Common Master Password *
+                </label>
+                <input
+                  type="password"
+                  autoFocus
+                  required
+                  value={deleteMasterPwd}
+                  onChange={(e) => {
+                    setDeleteMasterPwd(e.target.value);
+                    setDeleteError('');
+                  }}
+                  placeholder="Enter Common Master Password"
+                  className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-300 focus:border-rose-500 text-sm font-black text-slate-900 outline-none"
+                />
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={isDeleting || !deleteMasterPwd.trim()}
+                  className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-sm shadow-sm disabled:opacity-45 cursor-pointer"
+                >
+                  {isDeleting
+                    ? 'Processing...'
+                    : deleteModalState.mode === 'permanent'
+                    ? 'Confirm Permanent Delete'
+                    : 'Verify & Move to Recycle Bin'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => setDeleteModalState(null)}
+                  className="w-full py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-sm cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
