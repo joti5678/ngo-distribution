@@ -3,6 +3,26 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
+import {
+  Bookmark,
+  CheckSquare,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Layers,
+  Loader2,
+  Pin,
+  Play,
+  RefreshCw,
+  Settings,
+  Square,
+  Star,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
 
 interface PortalItem {
   id: string;
@@ -127,6 +147,7 @@ interface LiveResultItem {
   status_summary: Record<string, number>;
   beneficiary_status?: BeneficiaryStatusMeta | null;
   pdf_saved_path: string | null;
+  word_saved_path?: string | null;
   excel_saved_path: string | null;
   is_saved: boolean;
   created_at: string;
@@ -410,6 +431,7 @@ function getResolvedBeneficiaryStatus(resItem: LiveResultItem): BeneficiaryStatu
 
 export default function DpLiveDashboardPage() {
   const resultsSectionRef = useRef<HTMLDivElement | null>(null);
+  const selectorSectionRef = useRef<HTMLDivElement | null>(null);
   const defaultWorkerInitialized = useRef(false);
 
   const [loading, setLoading] = useState(true);
@@ -428,12 +450,11 @@ export default function DpLiveDashboardPage() {
   const [presets, setPresets] = useState<PresetItem[]>([]);
   const [results, setResults] = useState<LiveResultItem[]>([]);
 
-  // View & Validity Period State (Default: ALL portals — LPG first, then NFI!)
+  // View & Validity Period State (Default: ALL portals — LPG first, then NFI)
   const [selectedSiteId, setSelectedSiteId] = useState<string>(ALL_PORTALS);
   const [browseLayout, setBrowseLayout] = useState<'by_report' | 'by_dp'>('by_report');
-  const [selectorMode, setSelectorMode] = useState<'all' | 'favorites' | 'recent' | 'presets'>(
-    'all'
-  );
+  const [selectorMode, setSelectorMode] = useState<'all' | 'favorites' | 'saved' | 'recent'>('all');
+  const [selectorCollapsed, setSelectorCollapsed] = useState<boolean>(false);
   const [validityMode, setValidityMode] = useState<'date' | 'month'>('date');
   const [selectedMonth, setSelectedMonth] = useState<string>('');
 
@@ -454,14 +475,22 @@ export default function DpLiveDashboardPage() {
     {}
   );
 
-  // Date & Execution Options
+  // Date & Execution Options (Show Browser UNCHECKED by default; Save PDF / Save Word / Save Excel)
   const [beginDate, setBeginDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [includeStatusHint, setIncludeStatusHint] = useState<boolean>(true);
   const [downloadPdf, setDownloadPdf] = useState<boolean>(false);
+  const [downloadWord, setDownloadWord] = useState<boolean>(false);
   const [downloadExcel, setDownloadExcel] = useState<boolean>(false);
-  const [showBrowser, setShowBrowser] = useState<boolean>(true);
+  const [showBrowser, setShowBrowser] = useState<boolean>(false);
   const [recordVideo, setRecordVideo] = useState<boolean>(false);
+
+  // Quick View Temporary Modal States
+  const [quickViewOpen, setQuickViewOpen] = useState<boolean>(false);
+  const [quickViewJobIds, setQuickViewJobIds] = useState<string[]>([]);
+  const [quickViewResults, setQuickViewResults] = useState<LiveResultItem[]>([]);
+  const [pinnedQuickIds, setPinnedQuickIds] = useState<string[]>([]);
+  const [closingQuickView, setClosingQuickView] = useState<boolean>(false);
 
   // Modals: Global Report Manager & Dynamic Status Source Settings
   const [manageReportsOpen, setManageReportsOpen] = useState<boolean>(false);
@@ -474,9 +503,10 @@ export default function DpLiveDashboardPage() {
     null
   );
 
-  // Preset Save Modal
+  // Saved Group Modal (beside Favorites -> Saved)
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [presetNameInput, setPresetNameInput] = useState('');
+  const [savingPreset, setSavingPreset] = useState(false);
 
   // Results Scoreboard Workspace
   const [resultsTab, setResultsTab] = useState<'live' | 'saved'>('live');
@@ -484,11 +514,12 @@ export default function DpLiveDashboardPage() {
   const [expandedTableById, setExpandedTableById] = useState<Record<string, boolean>>({});
   const [resultSearchById, setResultSearchById] = useState<Record<string, string>>({});
   const [refreshingCardId, setRefreshingCardId] = useState<string | null>(null);
+  const [syncingAllCards, setSyncingAllCards] = useState<boolean>(false);
 
   // Live Multi-Job Polling (Supports LPG -> NFI sequence)
   const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
   const [activeJobs, setActiveJobs] = useState<JobStatusItem[]>([]);
-  const [submittingJob, setSubmittingJob] = useState(false);
+  const [submittingJobMode, setSubmittingJobMode] = useState<'live' | 'quick_view' | null>(null);
 
   // Notification banner
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -512,6 +543,13 @@ export default function DpLiveDashboardPage() {
     resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  const scrollToSelector = () => {
+    setSelectorCollapsed(false);
+    setTimeout(() => {
+      selectorSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
   useEffect(() => {
     const today = getTodayDhaka();
     setTodayDhaka(today);
@@ -520,13 +558,21 @@ export default function DpLiveDashboardPage() {
     setSelectedMonth((prev) => prev || today.slice(0, 7));
   }, []);
 
-  const fetchDashboardData = async (jobIdsOverride?: string[]) => {
+  const fetchDashboardData = async (
+    jobIdsOverride?: string[],
+    quickJobIdsOverride?: string[]
+  ) => {
     try {
       const targetJobs = jobIdsOverride !== undefined ? jobIdsOverride : activeJobIds;
-      const url =
-        targetJobs.length > 0
-          ? `/api/gdt/live?jobIds=${encodeURIComponent(targetJobs.join(','))}`
-          : '/api/gdt/live';
+      const targetQuickJobs =
+        quickJobIdsOverride !== undefined ? quickJobIdsOverride : quickViewJobIds;
+
+      const params = new URLSearchParams();
+      if (targetJobs.length > 0) params.set('jobIds', targetJobs.join(','));
+      if (targetQuickJobs.length > 0) params.set('quickJobIds', targetQuickJobs.join(','));
+      const qs = params.toString();
+      const url = qs ? `/api/gdt/live?${qs}` : '/api/gdt/live';
+
       const res = await fetch(url, { cache: 'no-store' });
       if (res.status === 401) {
         window.location.replace('/login');
@@ -551,6 +597,10 @@ export default function DpLiveDashboardPage() {
       setResults(data.results || []);
       setWorkers(data.workers || []);
 
+      if (targetQuickJobs.length > 0) {
+        setQuickViewResults(data.quick_view_results || []);
+      }
+
       if (data.worker?.status) setWorkerStatus(data.worker.status);
       if (typeof data.worker?.online_count === 'number') {
         setOnlineWorkerCount(data.worker.online_count);
@@ -569,11 +619,17 @@ export default function DpLiveDashboardPage() {
         if (allFinished) {
           setActiveJobIds([]);
           setRefreshingCardId(null);
+          setSyncingAllCards(false);
           const hasErr = data.jobs.some((j: JobStatusItem) => j.status === 'error');
           if (hasErr) {
-            showNotice('err', 'Live fetch finished with warnings. Check live console below.');
+            showNotice('err', 'Fetch finished with warnings. Check live worker log.');
           } else {
-            showNotice('ok', 'Live scoreboard updated! Check the refreshed scores below.');
+            showNotice(
+              'ok',
+              targetQuickJobs.length > 0
+                ? 'Quick View ready! Pin any card to Live Board or close to keep board clean.'
+                : 'Live Scoreboard updated with fresh values!'
+            );
           }
         }
       }
@@ -591,10 +647,10 @@ export default function DpLiveDashboardPage() {
   useEffect(() => {
     const intervalMs = activeJobIds.length > 0 ? 2500 : 12000;
     const timer = setInterval(() => {
-      fetchDashboardData(activeJobIds);
+      fetchDashboardData(activeJobIds, quickViewJobIds);
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [activeJobIds, selectedSiteId]);
+  }, [activeJobIds, quickViewJobIds, selectedSiteId]);
 
   const callLiveApi = async (action: string, payload?: any, masterPassword?: string) => {
     const res = await fetch('/api/gdt/live', {
@@ -681,13 +737,7 @@ export default function DpLiveDashboardPage() {
       if (act === true) active++;
       else inactive++;
     }
-    const unscannedNames = new Set<string>();
-    for (const m of portalManifests) {
-      if (m.effective_active === null) {
-        unscannedNames.add(m.manifest_name.trim().toLowerCase());
-      }
-    }
-    return { active, inactive, unscanned: unscannedNames.size, total: portalMasters.length };
+    return { active, inactive, total: portalMasters.length };
   })();
 
   const { regularReportEntries, summaryReportEntries } = (() => {
@@ -847,15 +897,6 @@ export default function DpLiveDashboardPage() {
       }
       return next;
     });
-    if (!allVisibleActiveSelected) {
-      setExpandedReports((prev) => {
-        const next = { ...prev };
-        for (const m of visibleActiveManifestList) {
-          next[m.report_id] = true;
-        }
-        return next;
-      });
-    }
   };
 
   const selectedManifestQueue = dynamicManifests
@@ -889,12 +930,26 @@ export default function DpLiveDashboardPage() {
   };
 
   const selectAllInReport = (visibleMans: (typeof dynamicManifests)[number][]) => {
-    const allSelected =
-      visibleMans.length > 0 && visibleMans.every((m) => selectedManifestIds[m.id]);
+    if (visibleMans.length === 0) return;
+    const allSelected = visibleMans.every((m) => selectedManifestIds[m.id]);
     setSelectedManifestIds((prev) => {
       const next = { ...prev };
       for (const m of visibleMans) {
         next[m.id] = !allSelected;
+      }
+      return next;
+    });
+  };
+
+  const selectAllInDpGroup = (
+    entries: { report: ReportItem; manifest: (typeof dynamicManifests)[number] }[]
+  ) => {
+    if (entries.length === 0) return;
+    const allSelected = entries.every((e) => selectedManifestIds[e.manifest.id]);
+    setSelectedManifestIds((prev) => {
+      const next = { ...prev };
+      for (const e of entries) {
+        next[e.manifest.id] = !allSelected;
       }
       return next;
     });
@@ -926,62 +981,35 @@ export default function DpLiveDashboardPage() {
     return true;
   };
 
-  const handleFetchSelected = async () => {
+  // Core batch dispatcher (used by Fetch to Live Board, Quick View, and 1-Click Run Saved Group)
+  const executeBatchesFetch = async (
+    site_batches: { site_id: string; items: any[]; begin_date?: string; end_date?: string }[],
+    mode: 'live' | 'quick_view',
+    itemCount: number,
+    dateRangeRequired: boolean
+  ) => {
     if (!ensureWorkerReady()) return;
-    if (totalSelectedCount === 0) {
+    if (site_batches.length === 0 || itemCount === 0) {
       showNotice('err', 'Select at least one manifest or summary report first.');
       return;
     }
 
-    setSubmittingJob(true);
+    setSubmittingJobMode(mode);
     try {
       setActiveJobs([]);
 
-      const bySite = new Map<string, any[]>();
-      for (const { report, manifest } of selectedManifestQueue) {
-        const list = bySite.get(report.site_id) || [];
-        list.push({
-          report_id: report.id,
-          manifest_id: manifest.id,
-          report_name: report.report_name,
-          manifest_name: manifest.manifest_name,
-          camp_id: manifest.camp_id,
-          date_mode: report.date_mode,
-          read_mode: report.read_mode,
-          is_summary: false,
-        });
-        bySite.set(report.site_id, list);
-      }
-
-      for (const report of selectedSummaryQueue) {
-        const list = bySite.get(report.site_id) || [];
-        list.push({
-          report_id: report.id,
-          manifest_id: null,
-          report_name: report.report_name,
-          manifest_name: 'Summary Report (Direct)',
-          camp_id: null,
-          date_mode: report.date_mode,
-          read_mode: report.read_mode,
-          is_summary: true,
-        });
-        bySite.set(report.site_id, list);
-      }
-
-      const site_batches = Array.from(bySite.entries())
-        .sort(([a], [b]) => getSitePriority(a) - getSitePriority(b))
-        .map(([site_id, items]) => ({ site_id, items }));
-
       const effectiveBegin = beginDate || todayDhaka || getTodayDhaka();
-      const effectiveEnd = needsDateRange ? endDate || effectiveBegin : effectiveBegin;
+      const effectiveEnd = dateRangeRequired ? endDate || effectiveBegin : effectiveBegin;
 
       const res = await callLiveApi('fetch_reports', {
         site_batches,
         begin_date: effectiveBegin,
         end_date: effectiveEnd,
         download_pdf: downloadPdf,
+        download_word: downloadWord,
         download_excel: downloadExcel,
         include_status_hint: includeStatusHint,
+        quick_view: mode === 'quick_view',
         show_browser: showBrowser,
         record_video: recordVideo,
         target_worker_id: targetWorkerId,
@@ -989,19 +1017,76 @@ export default function DpLiveDashboardPage() {
 
       const jobIds: string[] = res.job_ids || (res.job?.id ? [res.job.id] : []);
       setActiveJobIds(jobIds);
-      setResultsTab('live');
-      showNotice(
-        'ok',
-        `Live fetch started for ${totalSelectedCount} item(s) across ${site_batches.length} server(s) (LPG → NFI).`
-      );
-      setTimeout(() => scrollToResults(), 250);
+
+      if (mode === 'quick_view') {
+        setQuickViewJobIds(jobIds);
+        setQuickViewResults([]);
+        setPinnedQuickIds([]);
+        setQuickViewOpen(true);
+        showNotice(
+          'ok',
+          `Quick View started for ${itemCount} item(s) — results will display in Quick View without cluttering Live Board.`
+        );
+      } else {
+        setResultsTab('live');
+        showNotice(
+          'ok',
+          `Live Board fetch started for ${itemCount} item(s) across ${site_batches.length} server(s) (LPG → NFI).`
+        );
+        setTimeout(() => scrollToResults(), 250);
+      }
     } catch (err: any) {
       showNotice('err', err.message);
     } finally {
-      setSubmittingJob(false);
+      setSubmittingJobMode(null);
     }
   };
 
+  const handleFetchSelected = async (mode: 'live' | 'quick_view') => {
+    if (totalSelectedCount === 0) {
+      showNotice('err', 'Select at least one manifest or summary report first.');
+      return;
+    }
+
+    const bySite = new Map<string, any[]>();
+    for (const { report, manifest } of selectedManifestQueue) {
+      const list = bySite.get(report.site_id) || [];
+      list.push({
+        report_id: report.id,
+        manifest_id: manifest.id,
+        report_name: report.report_name,
+        manifest_name: manifest.manifest_name,
+        camp_id: manifest.camp_id,
+        date_mode: report.date_mode,
+        read_mode: report.read_mode,
+        is_summary: false,
+      });
+      bySite.set(report.site_id, list);
+    }
+
+    for (const report of selectedSummaryQueue) {
+      const list = bySite.get(report.site_id) || [];
+      list.push({
+        report_id: report.id,
+        manifest_id: null,
+        report_name: report.report_name,
+        manifest_name: 'Summary Report (Direct)',
+        camp_id: null,
+        date_mode: report.date_mode,
+        read_mode: report.read_mode,
+        is_summary: true,
+      });
+      bySite.set(report.site_id, list);
+    }
+
+    const site_batches = Array.from(bySite.entries())
+      .sort(([a], [b]) => getSitePriority(a) - getSitePriority(b))
+      .map(([site_id, items]) => ({ site_id, items }));
+
+    await executeBatchesFetch(site_batches, mode, totalSelectedCount, needsDateRange);
+  };
+
+  // Single Card Refresh
   const handleRefreshSingleCard = async (resItem: LiveResultItem) => {
     if (!ensureWorkerReady()) return;
     if (!resItem.site_id) {
@@ -1021,6 +1106,8 @@ export default function DpLiveDashboardPage() {
         site_batches: [
           {
             site_id: resItem.site_id,
+            begin_date: resItem.begin_date,
+            end_date: resItem.end_date || resItem.begin_date,
             items: [
               {
                 report_id: matchedRep?.id,
@@ -1037,6 +1124,7 @@ export default function DpLiveDashboardPage() {
         begin_date: resItem.begin_date,
         end_date: resItem.end_date || resItem.begin_date,
         download_pdf: downloadPdf,
+        download_word: downloadWord,
         download_excel: downloadExcel,
         include_status_hint: includeStatusHint,
         show_browser: showBrowser,
@@ -1053,6 +1141,38 @@ export default function DpLiveDashboardPage() {
     }
   };
 
+  // Quick View Close & Clean Temporary Unpinned Results
+  const handleCloseQuickView = async (discardTemporary: boolean) => {
+    if (discardTemporary && quickViewJobIds.length > 0) {
+      const unpinnedTempIds = quickViewResults
+        .filter((r) => !r.is_saved && !pinnedQuickIds.includes(r.id))
+        .map((r) => r.id);
+
+      if (unpinnedTempIds.length > 0) {
+        setClosingQuickView(true);
+        try {
+          await callLiveApi('dismiss_quick_view_results', { result_ids: unpinnedTempIds });
+        } catch (err: any) {
+          showNotice('err', err.message || 'Could not clear temporary Quick View items.');
+        } finally {
+          setClosingQuickView(false);
+        }
+      }
+    }
+
+    setQuickViewOpen(false);
+    setQuickViewJobIds([]);
+    setQuickViewResults([]);
+    setPinnedQuickIds([]);
+    await fetchDashboardData(activeJobIds, []);
+  };
+
+  const handlePinQuickResultToBoard = (resItem: LiveResultItem) => {
+    setPinnedQuickIds((prev) => (prev.includes(resItem.id) ? prev : [...prev, resItem.id]));
+    showNotice('ok', `"${resItem.manifest_name}" pinned to Today's Live Board!`);
+  };
+
+  // Status Source Settings
   const openStatusSettingsModal = () => {
     const draft: Record<string, string> = {};
     for (const s of sites) {
@@ -1204,9 +1324,11 @@ export default function DpLiveDashboardPage() {
     }
   };
 
+  // Saved Group (Save / Select / Direct Run)
   const handleSavePreset = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!presetNameInput.trim() || totalSelectedCount === 0) return;
+    setSavingPreset(true);
     try {
       const items = [
         ...selectedManifestQueue.map(({ report, manifest }) => ({
@@ -1238,16 +1360,21 @@ export default function DpLiveDashboardPage() {
       setPresetNameInput('');
       setShowPresetModal(false);
       await fetchDashboardData();
-      showNotice('ok', 'Query preset saved.');
+      setSelectorMode('saved');
+      showNotice('ok', 'Saved group created! Use the Saved tab anytime for 1-click selection or run.');
     } catch (err: any) {
       showNotice('err', err.message);
+    } finally {
+      setSavingPreset(false);
     }
   };
 
-  const handleApplyPreset = async (preset: PresetItem) => {
+  const resolvePresetItems = (preset: PresetItem) => {
     const nextManSel: Record<string, boolean> = {};
     const nextSumSel: Record<string, boolean> = {};
-    const nextExp: Record<string, boolean> = { ...expandedReports };
+    const bySite = new Map<string, any[]>();
+    let anyRange = false;
+    let count = 0;
 
     for (const item of preset.items || []) {
       if (item.is_summary || !item.manifest_id) {
@@ -1256,9 +1383,24 @@ export default function DpLiveDashboardPage() {
           reports.find((r) => r.report_name === item.report_name);
         if (rep && isDirectSummaryReport(rep)) {
           nextSumSel[rep.id] = true;
+          if (rep.date_mode === 'range') anyRange = true;
+          const list = bySite.get(rep.site_id) || [];
+          list.push({
+            report_id: rep.id,
+            manifest_id: null,
+            report_name: rep.report_name,
+            manifest_name: 'Summary Report (Direct)',
+            camp_id: null,
+            date_mode: rep.date_mode,
+            read_mode: rep.read_mode,
+            is_summary: true,
+          });
+          bySite.set(rep.site_id, list);
+          count++;
           continue;
         }
       }
+
       const foundManifest =
         manifests.find((m) => item.manifest_id && m.id === item.manifest_id) ||
         manifests.find(
@@ -1266,24 +1408,65 @@ export default function DpLiveDashboardPage() {
             m.manifest_name === item.manifest_name &&
             reportById(m.report_id)?.report_name === item.report_name
         );
+
       if (foundManifest) {
-        nextManSel[foundManifest.id] = true;
-        nextExp[foundManifest.report_id] = true;
+        const rep = reportById(foundManifest.report_id);
+        if (rep) {
+          nextManSel[foundManifest.id] = true;
+          if (rep.date_mode === 'range') anyRange = true;
+          const list = bySite.get(rep.site_id) || [];
+          list.push({
+            report_id: rep.id,
+            manifest_id: foundManifest.id,
+            report_name: rep.report_name,
+            manifest_name: foundManifest.manifest_name,
+            camp_id: foundManifest.camp_id,
+            date_mode: rep.date_mode,
+            read_mode: rep.read_mode,
+            is_summary: false,
+          });
+          bySite.set(rep.site_id, list);
+          count++;
+        }
       }
     }
 
+    const site_batches = Array.from(bySite.entries())
+      .sort(([a], [b]) => getSitePriority(a) - getSitePriority(b))
+      .map(([site_id, items]) => ({ site_id, items }));
+
+    return { nextManSel, nextSumSel, site_batches, count, anyRange };
+  };
+
+  const handleApplyPreset = (preset: PresetItem) => {
+    const { nextManSel, nextSumSel, count } = resolvePresetItems(preset);
     setSelectedManifestIds(nextManSel);
     setSelectedSummaryReportIds(nextSumSel);
-    setExpandedReports(nextExp);
-    setSelectorMode('all');
-    const loadedCount = Object.keys(nextManSel).length + Object.keys(nextSumSel).length;
-    showNotice('ok', `Preset "${preset.preset_name}" loaded (${loadedCount} item(s)).`);
+    showNotice(
+      'ok',
+      `Selected "${preset.preset_name}" (${count} item(s)) — click Quick View or Live Board above to run.`
+    );
     callLiveApi('bump_preset_usage', { preset_id: preset.id }).catch(() => {});
+  };
+
+  const handleRunPresetDirectly = async (preset: PresetItem, mode: 'live' | 'quick_view') => {
+    const { nextManSel, nextSumSel, site_batches, count, anyRange } = resolvePresetItems(preset);
+    if (count === 0) {
+      showNotice('err', `No active matching manifests found inside "${preset.preset_name}".`);
+      return;
+    }
+    setSelectedManifestIds(nextManSel);
+    setSelectedSummaryReportIds(nextSumSel);
+    callLiveApi('bump_preset_usage', { preset_id: preset.id }).catch(() => {});
+    await executeBatchesFetch(site_batches, mode, count, anyRange);
   };
 
   const handleToggleSaveResult = async (resItem: LiveResultItem) => {
     const nextSaved = !resItem.is_saved;
     setResults((prev) =>
+      prev.map((r) => (r.id === resItem.id ? { ...r, is_saved: nextSaved } : r))
+    );
+    setQuickViewResults((prev) =>
       prev.map((r) => (r.id === resItem.id ? { ...r, is_saved: nextSaved } : r))
     );
     try {
@@ -1347,7 +1530,24 @@ export default function DpLiveDashboardPage() {
     }
   };
 
-  const scopedResultsBase = results.filter((r) => {
+  // Filter out unpinned temporary Quick View cards from Today's Live Board while Quick View is open
+  const activeQuickJobSet = new Set(quickViewJobIds);
+  const pinnedQuickSet = new Set(pinnedQuickIds);
+
+  const liveBoardEligibleResults = results.filter((r) => {
+    if (
+      quickViewOpen &&
+      !r.is_saved &&
+      r.job_id &&
+      activeQuickJobSet.has(r.job_id) &&
+      !pinnedQuickSet.has(r.id)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const scopedResultsBase = liveBoardEligibleResults.filter((r) => {
     const matchesTab = resultsTab === 'saved' ? r.is_saved : !r.is_saved;
     const matchesSite = isAllPortals || !r.site_id || r.site_id === selectedSiteId;
     return matchesTab && matchesSite;
@@ -1365,12 +1565,92 @@ export default function DpLiveDashboardPage() {
       })
     : scopedResultsBase;
 
-  const unsavedCount = results.filter(
+  const unsavedCount = liveBoardEligibleResults.filter(
     (r) => !r.is_saved && (isAllPortals || !r.site_id || r.site_id === selectedSiteId)
   ).length;
-  const savedCount = results.filter(
+  const savedCount = liveBoardEligibleResults.filter(
     (r) => r.is_saved && (isAllPortals || !r.site_id || r.site_id === selectedSiteId)
   ).length;
+
+  // Sync View = Re-trigger ALL loaded reports on the current Live Scoreboard to fetch fresh values!
+  const handleSyncAllLoadedCards = async () => {
+    if (!ensureWorkerReady()) return;
+    const targets = visibleResults.filter((r) => Boolean(r.site_id));
+    if (targets.length === 0) {
+      await fetchDashboardData();
+      showNotice('ok', 'No loaded cards to re-trigger — dashboard view refreshed.');
+      return;
+    }
+
+    setSyncingAllCards(true);
+    try {
+      setActiveJobs([]);
+
+      const batchMap = new Map<
+        string,
+        { site_id: string; begin_date: string; end_date: string; items: any[] }
+      >();
+
+      for (const card of targets) {
+        const sId = card.site_id!;
+        const bDate = card.begin_date || beginDate || todayDhaka || getTodayDhaka();
+        const eDate = card.end_date || bDate;
+        const batchKey = `${sId}__${bDate}__${eDate}`;
+        const isSummary = card.manifest_name === 'Summary Report (Direct)';
+        const matchedRep = reports.find(
+          (r) => r.site_id === sId && r.report_name === card.report_name
+        );
+
+        let batch = batchMap.get(batchKey);
+        if (!batch) {
+          batch = { site_id: sId, begin_date: bDate, end_date: eDate, items: [] };
+          batchMap.set(batchKey, batch);
+        }
+
+        const dup = batch.items.some(
+          (i) => i.report_name === card.report_name && i.manifest_name === card.manifest_name
+        );
+        if (!dup) {
+          batch.items.push({
+            report_id: matchedRep?.id,
+            report_name: card.report_name,
+            manifest_name: card.manifest_name,
+            camp_id: card.camp_id,
+            date_mode: matchedRep?.date_mode || (card.end_date ? 'range' : 'single'),
+            read_mode: matchedRep?.read_mode || 'html',
+            is_summary: isSummary,
+          });
+        }
+      }
+
+      const site_batches = Array.from(batchMap.values()).sort(
+        (a, b) => getSitePriority(a.site_id) - getSitePriority(b.site_id)
+      );
+
+      const res = await callLiveApi('fetch_reports', {
+        site_batches,
+        begin_date: beginDate || todayDhaka || getTodayDhaka(),
+        end_date: endDate || beginDate || todayDhaka || getTodayDhaka(),
+        download_pdf: downloadPdf,
+        download_word: downloadWord,
+        download_excel: downloadExcel,
+        include_status_hint: includeStatusHint,
+        show_browser: showBrowser,
+        record_video: false,
+        target_worker_id: targetWorkerId,
+      });
+
+      const jobIds: string[] = res.job_ids || (res.job?.id ? [res.job.id] : []);
+      setActiveJobIds(jobIds);
+      showNotice(
+        'ok',
+        `Sync View triggered! Re-fetching all ${targets.length} loaded report(s) for fresh live values...`
+      );
+    } catch (err: any) {
+      setSyncingAllCards(false);
+      showNotice('err', err.message || 'Failed to sync loaded reports.');
+    }
+  };
 
   const allConsoleLogs = activeJobs.flatMap((j) =>
     (j.logs || []).map((l) => ({
@@ -1384,6 +1664,7 @@ export default function DpLiveDashboardPage() {
   ).join(', ');
 
   const refDateForRemaining = validityMode === 'date' ? beginDate : todayDhaka;
+  const isQuickViewRunning = quickViewJobIds.some((id) => activeJobIds.includes(id));
 
   const workerBadgeColor =
     workerStatus === 'online'
@@ -1392,23 +1673,484 @@ export default function DpLiveDashboardPage() {
       ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
       : 'bg-rose-500/20 text-rose-200 border-rose-400/40';
 
-  return (
-    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
-      {/* SPORTY DARK TOP HEADER BAR */}
-      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="text-base md:text-xl font-black tracking-tight truncate">
-              DP Live Scoreboard &amp; Distribution Status
-            </h1>
-            <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-              Interactive live scoring • Auto LPG → NFI sequence • Replace-on-refresh • Verified
-              beneficiary warnings
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
+  // =========================================================================
+  // REUSABLE 1-COLUMN COMPACT HORIZONTAL SCOREBOARD CARD RENDERER
+  // =========================================================================
+  const renderScoreboardCard = (resItem: LiveResultItem, isInsideQuickView = false) => {
+    const isLpg = isLpgSite(resItem.site_id);
+    const dpLabel =
+      dpNameById(resItem.distribution_point_id) ||
+      (resItem.camp_id ? campNameById(resItem.camp_id) : 'Portal Summary');
+    const isBeneficiaryOnly = resItem.report_name.toLowerCase().includes('beneficiary');
+    const benStatus = getResolvedBeneficiaryStatus(resItem);
+    const hasVerifiedWarning = Boolean(benStatus && benStatus.verified > 0);
+    const scoreboard = extractScoreboardMetrics(resItem.headers || [], resItem.rows || []);
+    const hasTableRows =
+      !isBeneficiaryOnly &&
+      Array.isArray(resItem.headers) &&
+      resItem.headers.length > 0 &&
+      Array.isArray(resItem.rows) &&
+      resItem.rows.length > 0;
+    const isTableOpen = Boolean(expandedTableById[resItem.id]);
+    const rowSearch = (resultSearchById[resItem.id] || '').trim().toLowerCase();
+    const filteredRows = rowSearch
+      ? (resItem.rows || []).filter((row) =>
+          row.some((cell) => String(cell).toLowerCase().includes(rowSearch))
+        )
+      : resItem.rows || [];
+
+    const deliveredPct =
+      benStatus && benStatus.total > 0
+        ? Math.min(100, Math.round((benStatus.delivered / benStatus.total) * 100))
+        : 0;
+
+    const validFromText =
+      benStatus?.begin_date_raw || benStatus?.begin_date || resItem.valid_from || '';
+    const validToText =
+      benStatus?.end_date_raw || benStatus?.end_date || resItem.valid_to || '';
+    const isPinned = pinnedQuickIds.includes(resItem.id);
+
+    return (
+      <div
+        key={resItem.id}
+        className={`bg-white rounded-2xl overflow-hidden shadow-sm hover:shadow-md border-2 transition ${
+          hasVerifiedWarning
+            ? 'border-amber-400 ring-2 ring-amber-200/70'
+            : isLpg
+            ? 'border-indigo-200/90'
+            : 'border-emerald-200/90'
+        }`}
+      >
+        {/* Slim Sporty Header Strip */}
+        <div
+          className={`px-3.5 py-2 text-white flex flex-wrap items-center justify-between gap-2 ${
+            isLpg
+              ? 'bg-gradient-to-r from-slate-900 via-indigo-950 to-indigo-800'
+              : 'bg-gradient-to-r from-slate-900 via-emerald-950 to-emerald-800'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span
-              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${workerBadgeColor}`}
+              className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full tracking-wider ${
+                isLpg ? 'bg-indigo-500 text-white' : 'bg-emerald-500 text-white'
+              }`}
+            >
+              {siteNameById(resItem.site_id)}
+            </span>
+            <span className="text-xs sm:text-sm font-black tracking-tight text-white truncate">
+              {dpLabel}
+            </span>
+            {resItem.camp_id && (
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/15 text-slate-100">
+                {campNameById(resItem.camp_id)}
+              </span>
+            )}
+            <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-white/10 text-cyan-200 border border-white/15">
+              {resItem.report_name}
+            </span>
+            {resItem.manifest_type && (
+              <span className="hidden sm:inline-block text-[10px] font-bold px-2 py-0.5 rounded bg-sky-500/25 text-sky-100">
+                {resItem.manifest_type}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-black/30 text-emerald-300">
+              {resItem.begin_date}
+              {resItem.end_date && resItem.end_date !== resItem.begin_date
+                ? ` → ${resItem.end_date}`
+                : ''}
+            </span>
+
+            {isInsideQuickView && (
+              <button
+                type="button"
+                onClick={() => handlePinQuickResultToBoard(resItem)}
+                disabled={isPinned}
+                className={`inline-flex items-center gap-1 text-[11px] font-extrabold px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                  isPinned
+                    ? 'bg-cyan-400 text-slate-950 border-cyan-300'
+                    : 'bg-white/15 hover:bg-white/25 text-cyan-200 border-cyan-400/40'
+                }`}
+              >
+                <Pin size={11} />
+                <span>{isPinned ? 'Pinned' : 'Pin to Board'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={activeJobIds.length > 0}
+              onClick={() => handleRefreshSingleCard(resItem)}
+              title="Re-fetch and replace this scorecard with latest portal data"
+              className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white border border-white/20 disabled:opacity-40 cursor-pointer"
+            >
+              <RefreshCw size={11} className={refreshingCardId === resItem.id ? 'animate-spin' : ''} />
+              <span>{refreshingCardId === resItem.id ? 'Updating...' : 'Refresh'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleToggleSaveResult(resItem)}
+              className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer ${
+                resItem.is_saved
+                  ? 'bg-emerald-400 text-slate-950 border-emerald-300'
+                  : 'bg-white/10 text-white border-white/20 hover:bg-white/20'
+              }`}
+            >
+              <Star size={11} className={resItem.is_saved ? 'fill-slate-950' : ''} />
+              <span>{resItem.is_saved ? 'Saved' : 'Archive'}</span>
+            </button>
+
+            {!isInsideQuickView && (
+              <button
+                type="button"
+                onClick={() =>
+                  openProtectedDelete({
+                    title: 'Delete Fetched Scorecard',
+                    description: `Permanently delete "${resItem.manifest_name}" (${resItem.begin_date}).`,
+                    confirmLabel: 'Delete',
+                    requireTypedDelete: false,
+                    previewLines: [
+                      `${resItem.report_name} -> ${resItem.manifest_name} (${resItem.begin_date})`,
+                    ],
+                    action: 'delete_single_result',
+                    payload: { result_id: resItem.id },
+                  })
+                }
+                className="text-[11px] font-bold px-2 py-1 rounded-lg bg-rose-500/80 hover:bg-rose-600 text-white cursor-pointer"
+                title="Delete card"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Compact Horizontal Body (1 Column Full Width on Desktop, Responsive on Mobile) */}
+        <div className="p-3.5 space-y-2.5">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            {/* Left Info Zone */}
+            <div className="min-w-0 flex-1 space-y-1">
+              <h3 className="text-sm sm:text-base font-black text-slate-900 leading-snug [overflow-wrap:anywhere]">
+                {resItem.manifest_name}
+              </h3>
+
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                {(validFromText || validToText) && (
+                  <span>
+                    Validity: <strong className="text-slate-700">{validFromText || '?'}</strong> →{' '}
+                    <strong className="text-slate-700">{validToText || '?'}</strong>
+                  </span>
+                )}
+                <span>Updated: {formatDhakaTime(resItem.updated_at || resItem.created_at)}</span>
+                {benStatus?.source_report && (
+                  <span className="text-[10px] text-slate-400">
+                    Source: {benStatus.source_report}
+                  </span>
+                )}
+              </div>
+
+              {/* Multi-Metric Mini Pills (if report has multiple numeric columns) */}
+              {!isBeneficiaryOnly && scoreboard.metrics.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {scoreboard.metrics.map((metric, mi) => (
+                    <span
+                      key={mi}
+                      className={`inline-flex items-baseline gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] tabular-nums ${
+                        metric.isTotal
+                          ? 'bg-slate-900 text-white border-slate-800 font-black'
+                          : 'bg-slate-50 text-slate-800 border-slate-200 font-bold'
+                      }`}
+                    >
+                      <span
+                        className={`text-[9.5px] uppercase ${
+                          metric.isTotal ? 'text-emerald-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {metric.label}:
+                      </span>
+                      <span className="text-sm font-black">{metric.value.toLocaleString()}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Right Score & Compact Status Matrix Zone */}
+            <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2.5 shrink-0">
+              {!isBeneficiaryOnly && scoreboard.primaryScore !== null && (
+                <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-xl px-4 py-2 text-right shadow-xs border border-slate-700 flex md:flex-col items-center md:items-end justify-between gap-2 min-w-[130px]">
+                  <span className="text-[9.5px] font-extrabold uppercase tracking-wider text-emerald-400">
+                    {scoreboard.primaryLabel}
+                  </span>
+                  <span className="text-2xl sm:text-3xl font-black tabular-nums leading-none">
+                    {scoreboard.primaryScore.toLocaleString()}
+                  </span>
+                </div>
+              )}
+
+              {benStatus && (
+                <div className="p-2 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 min-w-0 md:min-w-[430px]">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-black text-slate-700 whitespace-nowrap">
+                      Progress {deliveredPct}%
+                    </span>
+                    <div className="flex-1 h-2 rounded-full bg-slate-200 overflow-hidden flex">
+                      <div
+                        className="bg-emerald-500 h-full transition-all"
+                        style={{ width: `${deliveredPct}%` }}
+                        title={`Delivered: ${benStatus.delivered}`}
+                      />
+                      {benStatus.verified > 0 && benStatus.total > 0 && (
+                        <div
+                          className="bg-amber-400 h-full"
+                          style={{
+                            width: `${Math.max(
+                              2,
+                              Math.round((benStatus.verified / benStatus.total) * 100)
+                            )}%`,
+                          }}
+                          title={`Verified: ${benStatus.verified}`}
+                        />
+                      )}
+                      {benStatus.litigation > 0 && benStatus.total > 0 && (
+                        <div
+                          className="bg-rose-500 h-full"
+                          style={{
+                            width: `${Math.max(
+                              1,
+                              Math.round((benStatus.litigation / benStatus.total) * 100)
+                            )}%`,
+                          }}
+                          title={`Litigation: ${benStatus.litigation}`}
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-1.5 text-center tabular-nums">
+                    <div className="px-1.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200">
+                      <span className="block text-[8.5px] font-extrabold uppercase text-emerald-700 truncate">
+                        Delivered
+                      </span>
+                      <span className="text-xs sm:text-sm font-black text-emerald-950">
+                        {benStatus.delivered.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="px-1.5 py-1 rounded-lg bg-indigo-50 border border-indigo-200">
+                      <span className="block text-[8.5px] font-extrabold uppercase text-indigo-700 truncate">
+                        Pending
+                      </span>
+                      <span className="text-xs sm:text-sm font-black text-indigo-950">
+                        {benStatus.pending_delivery.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="px-1.5 py-1 rounded-lg bg-rose-50 border border-rose-200">
+                      <span className="block text-[8.5px] font-extrabold uppercase text-rose-700 truncate">
+                        Litig.
+                      </span>
+                      <span className="text-xs sm:text-sm font-black text-rose-950">
+                        {benStatus.litigation.toLocaleString()}
+                      </span>
+                    </div>
+                    <div
+                      className={`px-1.5 py-1 rounded-lg border ${
+                        benStatus.verified > 0
+                          ? 'bg-amber-100 border-amber-400 ring-1 ring-amber-400'
+                          : 'bg-white border-slate-200'
+                      }`}
+                    >
+                      <span
+                        className={`block text-[8.5px] font-extrabold uppercase truncate ${
+                          benStatus.verified > 0 ? 'text-amber-900' : 'text-slate-500'
+                        }`}
+                      >
+                        {benStatus.verified > 0 ? '⚠ Verif.' : 'Verified'}
+                      </span>
+                      <span
+                        className={`text-xs sm:text-sm font-black ${
+                          benStatus.verified > 0 ? 'text-amber-950' : 'text-slate-400'
+                        }`}
+                      >
+                        {benStatus.verified.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="px-1.5 py-1 rounded-lg bg-slate-900 text-white border border-slate-800">
+                      <span className="block text-[8.5px] font-extrabold uppercase text-slate-300 truncate">
+                        Total
+                      </span>
+                      <span className="text-xs sm:text-sm font-black">
+                        {benStatus.total.toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Verified Alert Strip (Compact) */}
+          {hasVerifiedWarning && benStatus && (
+            <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-400 text-amber-950 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span>⚠️</span>
+                <span className="font-extrabold">
+                  ACTION REQUIRED: {benStatus.verified.toLocaleString()} Verified Beneficiar
+                  {benStatus.verified > 1 ? 'ies' : 'y'} Remaining (not yet delivered).
+                </span>
+              </div>
+              <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-amber-500 text-white">
+                VERIFIED: {benStatus.verified}
+              </span>
+            </div>
+          )}
+
+          {/* Compact Footer Strip: Saved File Paths + Detailed Table Toggle */}
+          {(resItem.pdf_saved_path ||
+            resItem.word_saved_path ||
+            resItem.excel_saved_path ||
+            hasTableRows) && (
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              {hasTableRows ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedTableById((prev) => ({
+                      ...prev,
+                      [resItem.id]: !prev[resItem.id],
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 font-extrabold text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                >
+                  {isTableOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  <span>
+                    {isTableOpen
+                      ? 'Hide Detailed Report Table'
+                      : `View Detailed Report Table (${resItem.rows.length} rows, ${resItem.headers.length} cols)`}
+                  </span>
+                </button>
+              ) : (
+                <span />
+              )}
+
+              {(resItem.pdf_saved_path || resItem.word_saved_path || resItem.excel_saved_path) && (
+                <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-500">
+                  {resItem.pdf_saved_path && (
+                    <span
+                      className="px-2 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200 max-w-[260px] truncate"
+                      title={resItem.pdf_saved_path}
+                    >
+                      PDF: {resItem.pdf_saved_path.split('\\').pop()}
+                    </span>
+                  )}
+                  {resItem.word_saved_path && (
+                    <span
+                      className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 max-w-[260px] truncate"
+                      title={resItem.word_saved_path}
+                    >
+                      Word: {resItem.word_saved_path.split('\\').pop()}
+                    </span>
+                  )}
+                  {resItem.excel_saved_path && (
+                    <span
+                      className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 max-w-[260px] truncate"
+                      title={resItem.excel_saved_path}
+                    >
+                      Excel: {resItem.excel_saved_path.split('\\').pop()}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Collapsible Detailed Report Table */}
+          {hasTableRows && isTableOpen && (
+            <div className="mt-2 border border-slate-200 rounded-xl overflow-hidden">
+              {resItem.rows.length > 6 && (
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500">
+                    Showing {Math.min(filteredRows.length, 200)} of {filteredRows.length} rows
+                  </span>
+                  <input
+                    type="text"
+                    value={resultSearchById[resItem.id] || ''}
+                    onChange={(e) =>
+                      setResultSearchById((prev) => ({
+                        ...prev,
+                        [resItem.id]: e.target.value,
+                      }))
+                    }
+                    placeholder="Filter rows..."
+                    className="text-xs px-2.5 py-1 border border-slate-300 rounded-lg w-48 bg-white"
+                  />
+                </div>
+              )}
+              <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead className="bg-slate-100 text-slate-700 sticky top-0">
+                    <tr>
+                      {resItem.headers.map((h, hi) => (
+                        <th
+                          key={hi}
+                          className="px-3 py-2 border-b border-slate-200 font-bold whitespace-nowrap"
+                        >
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredRows.slice(0, 200).map((row, ri) => (
+                      <tr
+                        key={ri}
+                        className={
+                          isTotalSummaryRow(row)
+                            ? 'bg-indigo-50/80 font-extrabold text-slate-900'
+                            : 'hover:bg-slate-50'
+                        }
+                      >
+                        {row.map((cell, ci) => (
+                          <td key={ci} className="px-3 py-1.5 whitespace-nowrap text-slate-800">
+                            {cell}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-100/85 text-slate-800 pb-12">
+      {/* SPORTY DARK TOP HEADER BAR */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1620px] mx-auto flex flex-wrap items-center justify-between gap-2.5">
+          <div className="min-w-0 flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-cyan-500 flex items-center justify-center shadow-sm shrink-0">
+              <Zap size={17} className="text-white" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base md:text-lg font-black tracking-tight truncate">
+                DP Live Scoreboard &amp; Distribution Status
+              </h1>
+              <p className="text-[11px] font-semibold text-indigo-200/85 hidden sm:block truncate">
+                Quick View or Live Board • Auto LPG → NFI sequence • Verified beneficiary alerts
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <span
+              className={`text-[11px] font-extrabold px-2.5 py-1.5 rounded-full border ${workerBadgeColor}`}
             >
               {onlineWorkerCount > 0
                 ? `Workers: ${onlineWorkerCount} Online${
@@ -1420,50 +2162,43 @@ export default function DpLiveDashboardPage() {
                 ? 'Worker: Running...'
                 : 'Workers: Offline'}
             </span>
-            {(unsavedCount > 0 || savedCount > 0 || allConsoleLogs.length > 0) && (
-              <button
-                type="button"
-                onClick={scrollToResults}
-                className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 text-cyan-200 border border-white/20 hover:bg-white/25 cursor-pointer"
-              >
-                ↓ Live Scoreboard ({unsavedCount})
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={scrollToSelector}
+              className="text-xs font-bold px-2.5 py-1.5 rounded-xl bg-white/10 text-indigo-100 border border-white/15 hover:bg-white/20 cursor-pointer"
+            >
+              ↑ Selector ({totalSelectedCount})
+            </button>
+            <button
+              type="button"
+              onClick={scrollToResults}
+              className="text-xs font-bold px-2.5 py-1.5 rounded-xl bg-white/15 text-cyan-200 border border-white/20 hover:bg-white/25 cursor-pointer"
+            >
+              ↓ Live Board ({unsavedCount})
+            </button>
             <button
               type="button"
               onClick={openStatusSettingsModal}
-              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 hover:bg-amber-300 cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1.5 rounded-xl bg-amber-400 text-slate-950 hover:bg-amber-300 cursor-pointer"
             >
-              ⚙ Status Source
+              <Settings size={13} />
+              <span>Status Source</span>
             </button>
-            {deleteUnlocked && (
-              <button
-                type="button"
-                onClick={() => {
-                  setDeleteUnlocked(false);
-                  setDeletePasswordSession('');
-                  showNotice('ok', 'Delete controls locked.');
-                }}
-                className="text-xs font-semibold px-3 py-1.5 rounded-xl bg-white/10 text-white border border-white/20 hover:bg-white/20 cursor-pointer"
-              >
-                Lock Delete
-              </button>
-            )}
             <Link
               href="/automation/dp-manifests"
-              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500"
+              className="text-xs font-bold px-2.5 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500"
             >
-              Master Manifests
+              Manifests
             </Link>
             <Link
               href="/automation/dp-daily-report"
-              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-sky-600 text-white hover:bg-sky-500"
+              className="text-xs font-bold px-2.5 py-1.5 rounded-xl bg-sky-600 text-white hover:bg-sky-500"
             >
               Daily Report
             </Link>
             <Link
               href="/automation/gdt-setup"
-              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25"
+              className="text-xs font-bold px-2.5 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25"
             >
               DP Setup
             </Link>
@@ -1471,10 +2206,10 @@ export default function DpLiveDashboardPage() {
         </div>
       </header>
 
-      <div className="w-full max-w-7xl mx-auto p-3 sm:p-4 md:p-6 space-y-4">
+      <div className="w-full max-w-[1620px] mx-auto p-3 sm:p-4 md:p-5 space-y-4">
         {notice && (
           <div
-            className={`px-4 py-3 rounded-2xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
+            className={`px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
               notice.type === 'ok'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -1491,22 +2226,26 @@ export default function DpLiveDashboardPage() {
           </div>
         )}
 
-        {/* SECTION 1: PORTAL SWITCHER + SPACIOUS SPORTY DATE PICKER EXECUTION BAR */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
-          {/* Row 1: Server Switcher + Counts */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-extrabold text-slate-400 uppercase mr-1">Server:</span>
+        {/* ================================================================= */}
+        {/* SECTION 1: COMPACT, IDENTIFIABLE TOP EXECUTION CONTROL BAR        */}
+        {/* ================================================================= */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 shadow-sm space-y-3">
+          {/* Top Row: Server Switcher + Status Mode + Target PC + Manage Reports */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2.5 border-b border-slate-100">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-black text-slate-400 uppercase mr-0.5">
+                Server:
+              </span>
               <button
                 type="button"
                 onClick={() => setSelectedSiteId(ALL_PORTALS)}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
                   isAllPortals
-                    ? 'bg-slate-900 text-white shadow-sm'
+                    ? 'bg-slate-900 text-white shadow-xs'
                     : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                 }`}
               >
-                ★ All Portals (LPG → NFI)
+                ★ All (LPG → NFI)
               </button>
               {sites.map((site) => {
                 const lpg = isLpgSite(site.id);
@@ -1516,11 +2255,11 @@ export default function DpLiveDashboardPage() {
                     key={site.id}
                     type="button"
                     onClick={() => setSelectedSiteId(site.id)}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
                       active
                         ? lpg
-                          ? 'bg-indigo-600 text-white shadow-sm'
-                          : 'bg-emerald-600 text-white shadow-sm'
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'bg-emerald-600 text-white shadow-xs'
                         : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                     }`}
                   >
@@ -1529,38 +2268,22 @@ export default function DpLiveDashboardPage() {
                 );
               })}
 
-              <div className="flex flex-wrap items-center gap-1.5 ml-1 text-[11px]">
-                <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                  Active ({periodLabel}): {portalMasterCounts.active}
-                </span>
-                <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-semibold border border-slate-200">
-                  Inactive: {portalMasterCounts.inactive}
-                </span>
-              </div>
+              <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-extrabold ml-1">
+                Active: {portalMasterCounts.active}
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 text-[11px] font-bold border border-slate-200">
+                Inactive: {portalMasterCounts.inactive}
+              </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setManageReportsOpen(true)}
-              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 cursor-pointer"
-            >
-              ⚙ Manage Reports ({hiddenReportsCount} Hidden)
-            </button>
-          </div>
-
-          {/* Row 2: Active Status Mode + Target PC */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="text-[11px] font-black text-emerald-800 uppercase">
-                Active Status Mode:
-              </span>
-              <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200">
                 <button
                   type="button"
                   onClick={() => setValidityMode('date')}
-                  className={`px-3 py-1.5 rounded-lg font-extrabold cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-lg font-extrabold cursor-pointer ${
                     validityMode === 'date'
-                      ? 'bg-emerald-600 text-white shadow-xs'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
@@ -1569,15 +2292,16 @@ export default function DpLiveDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setValidityMode('month')}
-                  className={`px-3 py-1.5 rounded-lg font-extrabold cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-lg font-extrabold cursor-pointer ${
                     validityMode === 'month'
-                      ? 'bg-emerald-600 text-white shadow-xs'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  Whole Month
+                  Month
                 </button>
               </div>
+
               {validityMode === 'month' && (
                 <input
                   type="month"
@@ -1589,80 +2313,66 @@ export default function DpLiveDashboardPage() {
                     if (start) setBeginDate(start);
                     if (end) setEndDate(end);
                   }}
-                  className="text-xs font-bold px-3 py-2 rounded-xl border-2 border-emerald-300 bg-emerald-50/40"
+                  className="text-xs font-bold px-2.5 py-1.5 rounded-xl border border-emerald-300 bg-emerald-50/40"
                 />
               )}
-            </div>
 
-            <div className="flex items-center gap-2 text-xs">
-              <span className="font-bold text-slate-600">Target PC:</span>
               <select
                 value={targetWorkerId}
                 onChange={(e) => setTargetWorkerId(e.target.value)}
-                className="text-xs font-bold px-3 py-2 rounded-xl border border-indigo-300 bg-indigo-50/40 text-slate-900 cursor-pointer"
+                title="Target Worker PC"
+                className="text-xs font-bold px-2.5 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50/50 text-slate-900 cursor-pointer"
               >
-                <option value="AUTO">Auto (Any Free PC)</option>
+                <option value="AUTO">PC: Auto (Free)</option>
                 {workers.map((w) => (
                   <option key={w.worker_id} value={w.worker_id}>
-                    {w.worker_name} ({w.status.toUpperCase()})
+                    PC: {w.worker_name} ({w.status.toUpperCase()})
                   </option>
                 ))}
               </select>
+
+              <button
+                type="button"
+                onClick={() => setManageReportsOpen(true)}
+                className="text-xs font-bold px-2.5 py-1.5 rounded-xl bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 cursor-pointer"
+              >
+                ⚙ Manage ({hiddenReportsCount})
+              </button>
             </div>
           </div>
 
-          {/* Row 3: Dedicated Spacious Row for SportyDatePicker(s) + Fetch Actions */}
-          {needsDateRange ? (
-            <div className="space-y-3 pt-1">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <SportyDatePicker
-                  label="Begin Date (GMT+6)"
-                  value={beginDate}
-                  onChange={(d) => setBeginDate(d)}
-                  required
-                />
-                <SportyDatePicker
-                  label="End Date (Range • GMT+6)"
-                  value={endDate}
-                  onChange={(d) => setEndDate(d)}
-                  align="right"
-                  required
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={handleFetchSelected}
-                  disabled={submittingJob || activeJobIds.length > 0 || totalSelectedCount === 0}
-                  className="flex-1 sm:flex-none min-w-[230px] py-2.5 px-5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs sm:text-sm font-black disabled:opacity-45 shadow-md cursor-pointer"
-                >
-                  {activeJobIds.length > 0
-                    ? 'Fetching Live Scores...'
-                    : `⚡ Fetch / Update Live Score (${totalSelectedCount})`}
-                </button>
-                {totalSelectedCount > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setShowPresetModal(true)}
-                      className="py-2.5 px-3.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold hover:bg-amber-100 cursor-pointer"
-                    >
-                      ★ Save Preset
-                    </button>
-                    <button
-                      type="button"
-                      onClick={clearSelection}
-                      className="py-2.5 px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold hover:bg-slate-100 cursor-pointer"
-                    >
-                      Clear ({totalSelectedCount})
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end pt-1">
-              <div className="lg:col-span-5">
+          {/* Middle Row: Spacious Date Picker(s) + Dual Mode Run Buttons (Quick View vs Live Board) */}
+          <div
+            className={`grid grid-cols-1 gap-3 items-end ${
+              needsDateRange
+                ? 'xl:grid-cols-[minmax(260px,1fr)_minmax(260px,1fr)_auto]'
+                : 'lg:grid-cols-[minmax(280px,360px)_1fr]'
+            }`}
+          >
+            {needsDateRange ? (
+              <>
+                <div className="min-w-0">
+                  <SportyDatePicker
+                    label="Begin Date (GMT+6)"
+                    value={beginDate}
+                    onChange={(d) => setBeginDate(d)}
+                    compact
+                    required
+                  />
+                </div>
+                <div className="min-w-0">
+                  <SportyDatePicker
+                    label="End Date (Range • GMT+6)"
+                    value={endDate}
+                    onChange={(d) => setEndDate(d)}
+                    compact
+                    align="right"
+                    required
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="min-w-0">
                 <SportyDatePicker
                   label="Report Date (GMT+6)"
                   value={beginDate}
@@ -1670,94 +2380,147 @@ export default function DpLiveDashboardPage() {
                     setBeginDate(d);
                     setEndDate(d);
                   }}
+                  compact
                   required
                 />
               </div>
+            )}
 
-              <div className="lg:col-span-7 flex flex-wrap items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={handleFetchSelected}
-                  disabled={submittingJob || activeJobIds.length > 0 || totalSelectedCount === 0}
-                  className="flex-1 sm:flex-none min-w-[230px] py-3 px-5 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs sm:text-sm font-black disabled:opacity-45 shadow-md cursor-pointer"
-                >
-                  {activeJobIds.length > 0
-                    ? 'Fetching Live Scores...'
-                    : `⚡ Fetch / Update Live Score (${totalSelectedCount})`}
-                </button>
-                {totalSelectedCount > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setShowPresetModal(true)}
-                      className="py-3 px-3.5 rounded-2xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold hover:bg-amber-100 cursor-pointer"
-                    >
-                      ★ Save Preset
-                    </button>
-                    <button
-                      type="button"
-                      onClick={clearSelection}
-                      className="py-3 px-3.5 rounded-2xl border border-slate-300 bg-white text-xs font-semibold hover:bg-slate-100 cursor-pointer"
-                    >
-                      Clear ({totalSelectedCount})
-                    </button>
-                  </>
+            {/* Action Buttons: Quick View + Live Board + Save Group + Clear */}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => handleFetchSelected('quick_view')}
+                disabled={
+                  submittingJobMode !== null || activeJobIds.length > 0 || totalSelectedCount === 0
+                }
+                title="View fetched report(s) in a clean popup without cluttering Live Board"
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-sky-600 hover:brightness-110 text-white text-xs sm:text-sm font-black disabled:opacity-45 shadow-sm transition active:scale-95 cursor-pointer h-[44px]"
+              >
+                {submittingJobMode === 'quick_view' ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : (
+                  <Eye size={15} />
                 )}
-              </div>
-            </div>
-          )}
+                <span>Quick View ({totalSelectedCount})</span>
+              </button>
 
-          {/* Row 4: Execution Toggles */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
-            <div className="flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                onClick={() => handleFetchSelected('live')}
+                disabled={
+                  submittingJobMode !== null || activeJobIds.length > 0 || totalSelectedCount === 0
+                }
+                title="Fetch and store scorecards on Today's Live Board"
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 py-2.5 px-5 rounded-xl bg-gradient-to-r from-indigo-600 via-blue-600 to-violet-600 hover:brightness-110 text-white text-xs sm:text-sm font-black disabled:opacity-45 shadow-md transition active:scale-95 cursor-pointer h-[44px]"
+              >
+                {submittingJobMode === 'live' || activeJobIds.length > 0 ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : (
+                  <Zap size={15} />
+                )}
+                <span>
+                  {activeJobIds.length > 0 && !quickViewOpen
+                    ? 'Fetching...'
+                    : `Live Board (${totalSelectedCount})`}
+                </span>
+              </button>
+
+              {totalSelectedCount > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowPresetModal(true)}
+                    className="inline-flex items-center gap-1.5 py-2.5 px-3.5 rounded-xl bg-amber-50 text-amber-900 border border-amber-300 text-xs font-extrabold hover:bg-amber-100 transition cursor-pointer h-[44px]"
+                    title="Save these selected manifests under a name in the Saved tab"
+                  >
+                    <Bookmark size={14} />
+                    <span>Save Group</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearSelection}
+                    className="py-2.5 px-3 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer h-[44px]"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom Row: Clean Toggles (NO "to PC" text, Added Save Word, Show Browser OFF by default) */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100 text-xs">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
               <label
-                className="flex items-center gap-1.5 cursor-pointer font-bold text-indigo-800"
+                className="inline-flex items-center gap-1.5 cursor-pointer font-bold text-indigo-800"
                 title="Automatically pulls Delivered/Pending/Litigation/Verified summary from each server's configured Details Beneficiary Report"
               >
                 <input
                   type="checkbox"
                   checked={includeStatusHint}
                   onChange={(e) => setIncludeStatusHint(e.target.checked)}
+                  className="accent-indigo-600"
                 />
-                Include Status Hints &amp; Verified Alert
+                <span>Status Hints &amp; Verified Alert</span>
               </label>
 
-              <label className="flex items-center gap-1.5 cursor-pointer text-slate-700">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-rose-800">
                 <input
                   type="checkbox"
                   checked={downloadPdf}
                   onChange={(e) => setDownloadPdf(e.target.checked)}
+                  className="accent-rose-600"
                 />
-                Save PDF to PC
+                <FileText size={13} />
+                <span>Save PDF</span>
               </label>
 
-              <label className="flex items-center gap-1.5 cursor-pointer text-slate-700">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-blue-800">
+                <input
+                  type="checkbox"
+                  checked={downloadWord}
+                  onChange={(e) => setDownloadWord(e.target.checked)}
+                  className="accent-blue-600"
+                />
+                <FileText size={13} />
+                <span>Save Word</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-emerald-800">
                 <input
                   type="checkbox"
                   checked={downloadExcel}
                   onChange={(e) => setDownloadExcel(e.target.checked)}
+                  className="accent-emerald-600"
                 />
-                Save Full Excel to PC
+                <FileSpreadsheet size={13} />
+                <span>Save Excel</span>
               </label>
 
-              <label className="flex items-center gap-1.5 cursor-pointer text-slate-600">
+              <span className="hidden sm:inline text-slate-300">|</span>
+
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-600">
                 <input
                   type="checkbox"
                   checked={showBrowser}
                   onChange={(e) => setShowBrowser(e.target.checked)}
+                  className="accent-slate-700"
                 />
-                Show Browser
+                <span>Show Browser</span>
               </label>
 
-              <label className="flex items-center gap-1.5 cursor-pointer text-slate-600">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-600">
                 <input
                   type="checkbox"
                   checked={recordVideo}
                   onChange={(e) => setRecordVideo(e.target.checked)}
+                  className="accent-slate-700"
                 />
-                Record Video
+                <span>Record Video</span>
               </label>
             </div>
+
             {totalSelectedCount > 0 && !needsAnyDate && (
               <span className="text-[11px] text-slate-400">
                 Selected report(s) do not require a date filter.
@@ -1767,12 +2530,853 @@ export default function DpLiveDashboardPage() {
         </div>
 
         {/* ================================================================= */}
-        {/* SECTION 2: LIVE SPORTS SCOREBOARD OUTPUT                          */}
+        {/* SECTION 2 (MOVED TO TOP): REPORT & MANIFEST SELECTOR              */}
         {/* ================================================================= */}
-        <div ref={resultsSectionRef} className="space-y-4">
-          {allConsoleLogs.length > 0 && (
-            <div className="bg-slate-900 text-slate-100 rounded-2xl p-4 text-xs font-mono shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <div
+          ref={selectorSectionRef}
+          className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm"
+        >
+          {/* Selector Top Navigation Bar */}
+          <div className="px-3.5 py-2.5 bg-slate-100/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectorCollapsed(false);
+                  setSelectorMode('all');
+                }}
+                className={`px-3 py-1.5 rounded-xl font-extrabold transition cursor-pointer ${
+                  selectorMode === 'all' && !selectorCollapsed
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                All Reports ({regularReportEntries.length + summaryReportEntries.length})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectorCollapsed(false);
+                  setSelectorMode('favorites');
+                }}
+                className={`px-3 py-1.5 rounded-xl font-extrabold transition cursor-pointer ${
+                  selectorMode === 'favorites' && !selectorCollapsed
+                    ? 'bg-amber-500 text-white shadow-2xs'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                ★ Favorites
+              </button>
+
+              {/* NEW "Saved" TAB BESIDE FAVORITES */}
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectorCollapsed(false);
+                  setSelectorMode('saved');
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-extrabold transition cursor-pointer ${
+                  selectorMode === 'saved' && !selectorCollapsed
+                    ? 'bg-emerald-600 text-white shadow-2xs'
+                    : 'bg-emerald-50/70 border border-emerald-200 text-emerald-900 hover:bg-emerald-100'
+                }`}
+              >
+                <Bookmark size={12} />
+                <span>Saved ({portalPresets.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectorCollapsed(false);
+                  setSelectorMode('recent');
+                }}
+                className={`px-3 py-1.5 rounded-xl font-extrabold transition cursor-pointer ${
+                  selectorMode === 'recent' && !selectorCollapsed
+                    ? 'bg-indigo-600 text-white shadow-2xs'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Recent
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {selectorMode !== 'saved' && !selectorCollapsed && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleToggleSelectAllActive}
+                    disabled={visibleActiveManifestList.length === 0}
+                    className={`text-xs font-extrabold px-3 py-1.5 rounded-xl border transition disabled:opacity-40 cursor-pointer ${
+                      allVisibleActiveSelected
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                    }`}
+                  >
+                    {allVisibleActiveSelected
+                      ? `✓ Unselect All Active (${visibleActiveManifestList.length})`
+                      : `Select All Active (${visibleActiveManifestList.length})`}
+                  </button>
+
+                  <div className="inline-flex rounded-xl bg-white p-0.5 border border-slate-300 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setBrowseLayout('by_report')}
+                      className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                        browseLayout === 'by_report'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      By Report
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBrowseLayout('by_dp')}
+                      className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                        browseLayout === 'by_dp'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      By DP / Camp
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setSelectorCollapsed((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-extrabold px-2.5 py-1.5 rounded-xl bg-white border border-slate-300 text-slate-700 hover:bg-slate-200 cursor-pointer"
+                title={selectorCollapsed ? 'Expand report & manifest list' : 'Collapse selector to focus on Live Scoreboard'}
+              >
+                {selectorCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+                <span>{selectorCollapsed ? 'Expand List' : 'Collapse'}</span>
+              </button>
+            </div>
+          </div>
+
+          {!selectorCollapsed && (
+            <>
+              {loading ? (
+                <div className="p-8 text-center text-xs font-bold text-slate-500 flex items-center justify-center gap-2">
+                  <Loader2 size={16} className="animate-spin text-indigo-600" />
+                  <span>Loading DP Live Catalog...</span>
+                </div>
+              ) : selectorMode === 'saved' ? (
+                /* SAVED GROUPS TAB: Quick Select OR Instant Quick View / Live Board Run */
+                <div className="divide-y divide-slate-100">
+                  <div className="px-4 py-2.5 bg-emerald-50/60 border-b border-emerald-200/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-emerald-950">
+                      Save any combination of manifests under a custom name for 1-click selection or
+                      instant execution.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={totalSelectedCount === 0}
+                      onClick={() => setShowPresetModal(true)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold disabled:opacity-40 cursor-pointer"
+                    >
+                      <Bookmark size={12} />
+                      <span>+ Save Current Selection ({totalSelectedCount})</span>
+                    </button>
+                  </div>
+
+                  {portalPresets.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500">
+                      No saved manifest groups yet. Check manifests from &ldquo;All Reports&rdquo;
+                      and click <strong>Save Group</strong>.
+                    </div>
+                  ) : (
+                    portalPresets.map((preset) => (
+                      <div
+                        key={preset.id}
+                        className="p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-50/80 transition"
+                      >
+                        <div className="space-y-1.5 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1 text-xs font-black text-emerald-950">
+                              <Bookmark size={13} className="text-emerald-600" />
+                              {preset.preset_name}
+                            </span>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200">
+                              {preset.items?.length || 0} item(s)
+                            </span>
+                            <span className="text-[10px] text-slate-400 font-semibold">
+                              Used {preset.usage_count || 0}×
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {(preset.items || []).slice(0, 10).map((item, idx) => (
+                              <span
+                                key={idx}
+                                className="text-[10.5px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200/80 [overflow-wrap:anywhere]"
+                              >
+                                {item.is_summary
+                                  ? `[Summary] ${item.report_name}`
+                                  : item.manifest_name}
+                              </span>
+                            ))}
+                            {(preset.items?.length || 0) > 10 && (
+                              <span className="text-[10px] text-slate-400 font-bold px-1.5 py-0.5">
+                                +{(preset.items?.length || 0) - 10} more
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleApplyPreset(preset)}
+                            className="inline-flex items-center gap-1 text-xs font-extrabold px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 cursor-pointer"
+                          >
+                            <CheckSquare size={12} />
+                            <span>Select</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={activeJobIds.length > 0}
+                            onClick={() => handleRunPresetDirectly(preset, 'quick_view')}
+                            className="inline-flex items-center gap-1 text-xs font-extrabold px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white disabled:opacity-45 cursor-pointer"
+                          >
+                            <Eye size={12} />
+                            <span>Quick View</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={activeJobIds.length > 0}
+                            onClick={() => handleRunPresetDirectly(preset, 'live')}
+                            className="inline-flex items-center gap-1 text-xs font-extrabold px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-45 cursor-pointer"
+                          >
+                            <Play size={12} />
+                            <span>Run</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openProtectedDelete({
+                                title: `Delete Saved Group: ${preset.preset_name}`,
+                                description: 'Permanently delete this saved manifest group.',
+                                confirmLabel: 'Delete Saved Group',
+                                requireTypedDelete: false,
+                                previewLines: (preset.items || []).map(
+                                  (i) => `${i.report_name} -> ${i.manifest_name}`
+                                ),
+                                action: 'delete_preset',
+                                payload: { preset_id: preset.id },
+                              })
+                            }
+                            className="text-xs font-bold px-2.5 py-1.5 rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 cursor-pointer"
+                            title="Delete saved group"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : (
+                <>
+                  {/* Filter Strip */}
+                  <div className="p-3 bg-slate-50/70 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 items-center text-xs">
+                    <input
+                      type="text"
+                      value={searchText}
+                      onChange={(e) => setSearchText(e.target.value)}
+                      placeholder="Search report, manifest, DP, or type..."
+                      className="lg:col-span-3 px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold"
+                    />
+
+                    <select
+                      value={dpFilter}
+                      onChange={(e) => setDpFilter(e.target.value)}
+                      className="lg:col-span-3 px-3 py-2 border border-indigo-200 rounded-xl bg-white font-semibold text-slate-800 cursor-pointer"
+                    >
+                      <option value="ALL">All Distribution Points (DP)</option>
+                      {dps.map((dp) => (
+                        <option key={dp.id} value={dp.id}>
+                          DP: {dp.name}
+                        </option>
+                      ))}
+                      <option value="UNASSIGNED">⚠ Unassigned DP</option>
+                    </select>
+
+                    <select
+                      value={campFilter}
+                      onChange={(e) => setCampFilter(e.target.value)}
+                      className="lg:col-span-2 px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold text-slate-800 cursor-pointer"
+                    >
+                      <option value="ALL">All Camps</option>
+                      {camps.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          Camp: {c.camp_name}
+                        </option>
+                      ))}
+                      <option value="UNMAPPED">⚠ Unmapped Camp</option>
+                    </select>
+
+                    <div className="lg:col-span-4 flex flex-wrap items-center justify-end gap-1.5">
+                      <label
+                        className={`flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-xl border cursor-pointer select-none ${
+                          showInactive
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={showInactive}
+                          onChange={(e) => setShowInactive(e.target.checked)}
+                        />
+                        Show Inactive ({portalMasterCounts.inactive})
+                      </label>
+
+                      {visibleSummaryReportsCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSummaryOnlyFilter((p) => !p)}
+                          className={`text-xs font-bold px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
+                            summaryOnlyFilter
+                              ? 'bg-purple-600 text-white border-purple-600'
+                              : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
+                          }`}
+                        >
+                          Summary ({visibleSummaryReportsCount})
+                        </button>
+                      )}
+
+                      {(dpFilter !== 'ALL' ||
+                        campFilter !== 'ALL' ||
+                        searchText.trim() ||
+                        summaryOnlyFilter) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDpFilter('ALL');
+                            setCampFilter('ALL');
+                            setSearchText('');
+                            setSummaryOnlyFilter(false);
+                          }}
+                          className="text-xs font-bold px-2.5 py-1.5 rounded-xl text-rose-600 hover:bg-rose-50 cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {browseLayout === 'by_report' ? (
+                    <div className="divide-y divide-slate-100">
+                      {regularReportEntries.length === 0 && summaryReportEntries.length === 0 ? (
+                        <div className="p-8 text-center text-xs text-slate-500">
+                          No active reports match {periodLabel} and your current filters.
+                        </div>
+                      ) : (
+                        <>
+                          {regularReportEntries.map(
+                            ({ report, manifests: repMans, activeCount, inactiveHiddenCount }) => {
+                              const isOpen = Boolean(expandedReports[report.id]);
+                              const selectedCountInRep = repMans.filter(
+                                (m) => selectedManifestIds[m.id]
+                              ).length;
+                              const allInRepSelected =
+                                repMans.length > 0 &&
+                                repMans.every((m) => selectedManifestIds[m.id]);
+                              const lpg = isLpgSite(report.site_id);
+
+                              return (
+                                <div
+                                  key={report.id}
+                                  draggable={selectorMode === 'all'}
+                                  onDragStart={() => setDragReportId(report.id)}
+                                  onDragOver={(e) => e.preventDefault()}
+                                  onDrop={() => handleReportDrop(report.id)}
+                                  className="px-3.5 py-2.5 hover:bg-slate-50/70 transition"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                                      <span
+                                        className="text-xs text-slate-300 hover:text-slate-600 cursor-move select-none mt-0.5"
+                                        title="Drag to reorder report globally"
+                                      >
+                                        ☰
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleFavoriteReport(report)}
+                                        className={`text-sm leading-none mt-0.5 shrink-0 cursor-pointer ${
+                                          report.is_favorite
+                                            ? 'text-amber-500'
+                                            : 'text-slate-300 hover:text-amber-400'
+                                        }`}
+                                      >
+                                        ★
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedReports((prev) => ({
+                                            ...prev,
+                                            [report.id]: !prev[report.id],
+                                          }))
+                                        }
+                                        className="text-left min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1 cursor-pointer"
+                                      >
+                                        <span className="text-[11px] text-slate-400 shrink-0">
+                                          {isOpen ? '▼' : '▶'}
+                                        </span>
+                                        <span
+                                          className={`text-[9px] font-extrabold uppercase px-2 py-0.5 rounded text-white ${
+                                            lpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                          }`}
+                                        >
+                                          {siteNameById(report.site_id)}
+                                        </span>
+                                        <span className="text-sm font-bold text-slate-900">
+                                          {report.report_name}
+                                        </span>
+                                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                          {activeCount > 0 && (
+                                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
+                                              {activeCount} Active
+                                            </span>
+                                          )}
+                                          <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
+                                            {repMans.length} shown
+                                          </span>
+                                          {inactiveHiddenCount > 0 && (
+                                            <span className="text-slate-400">
+                                              +{inactiveHiddenCount} inactive hidden
+                                            </span>
+                                          )}
+                                          {selectedCountInRep > 0 && (
+                                            <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-bold">
+                                              {selectedCountInRep} checked
+                                            </span>
+                                          )}
+                                        </div>
+                                      </button>
+                                    </div>
+
+                                    {/* Right Actions: Select All / Unselect All + Hide + Del */}
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={repMans.length === 0}
+                                        onClick={() => selectAllInReport(repMans)}
+                                        className={`inline-flex items-center gap-1 text-[10.5px] font-extrabold px-2.5 py-1 rounded-lg border transition disabled:opacity-40 cursor-pointer ${
+                                          allInRepSelected
+                                            ? 'bg-indigo-600 text-white border-indigo-600'
+                                            : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                                        }`}
+                                        title="Select or Unselect all shown manifests under this report"
+                                      >
+                                        {allInRepSelected ? (
+                                          <CheckSquare size={11} />
+                                        ) : (
+                                          <Square size={11} />
+                                        )}
+                                        <span>
+                                          {allInRepSelected
+                                            ? 'Unselect All'
+                                            : `Select All (${repMans.length})`}
+                                        </span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleHideReport(report)}
+                                        className="text-[10.5px] font-semibold px-2 py-1 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+                                      >
+                                        Hide
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          openProtectedDelete({
+                                            title: `Delete Report: ${report.report_name}`,
+                                            description:
+                                              'Deletes this report and its linked manifests from catalog.',
+                                            confirmLabel: 'Delete Report',
+                                            requireTypedDelete: false,
+                                            previewLines: repMans.map(
+                                              (m) =>
+                                                `${m.manifest_name} [${campNameById(m.camp_id)}]`
+                                            ),
+                                            action: 'delete_single_report',
+                                            payload: { report_id: report.id },
+                                          })
+                                        }
+                                        className="text-[10.5px] px-2 py-1 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
+                                      >
+                                        Del
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {isOpen && (
+                                    <div className="mt-2.5 ml-5 pl-3 border-l-2 border-indigo-100">
+                                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                        {repMans.map((m) => {
+                                          const isActive = m.effective_active === true;
+                                          const isInactive = m.effective_active === false;
+                                          const isChecked = Boolean(selectedManifestIds[m.id]);
+                                          const validityBadge = getValidityBadge(
+                                            m.valid_to,
+                                            refDateForRemaining
+                                          );
+                                          const dpLabel = dpNameById(m.distribution_point_id);
+
+                                          return (
+                                            <div
+                                              key={m.id}
+                                              draggable={selectorMode === 'all'}
+                                              onDragStart={(e) => {
+                                                e.stopPropagation();
+                                                setDragManifest({
+                                                  reportId: report.id,
+                                                  manifestId: m.id,
+                                                });
+                                              }}
+                                              onDragOver={(e) => e.preventDefault()}
+                                              onDrop={(e) => {
+                                                e.stopPropagation();
+                                                handleManifestDrop(report.id, m.id);
+                                              }}
+                                              className={`flex items-start justify-between gap-2 px-3 py-2 rounded-xl border text-xs transition ${
+                                                isChecked
+                                                  ? 'bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-300'
+                                                  : isActive
+                                                  ? 'bg-emerald-50/35 border-emerald-300 border-l-4 border-l-emerald-500 hover:bg-emerald-50/65'
+                                                  : isInactive
+                                                  ? 'bg-slate-50 border-slate-200 opacity-70 hover:opacity-95'
+                                                  : 'bg-white border-slate-200 hover:border-slate-300'
+                                              }`}
+                                            >
+                                              <label className="flex items-start gap-2 cursor-pointer min-w-0 flex-1">
+                                                <input
+                                                  type="checkbox"
+                                                  checked={isChecked}
+                                                  onChange={() => toggleManifestSelection(m.id)}
+                                                  className="mt-0.5 shrink-0 w-4 h-4 accent-indigo-600"
+                                                />
+                                                <div className="min-w-0 flex-1 space-y-0.5">
+                                                  {dpLabel && (
+                                                    <div className="text-[11px] font-extrabold text-indigo-800">
+                                                      {dpLabel}
+                                                    </div>
+                                                  )}
+                                                  <div className="flex flex-wrap items-center gap-1.5">
+                                                    {isActive && (
+                                                      <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                                                        ACTIVE
+                                                      </span>
+                                                    )}
+                                                    {isInactive && (
+                                                      <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-slate-400 text-white">
+                                                        INACTIVE
+                                                      </span>
+                                                    )}
+                                                    {(m.verified_count || 0) > 0 && (
+                                                      <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-500 text-white">
+                                                        ⚠ {m.verified_count} Verified
+                                                      </span>
+                                                    )}
+                                                    <span
+                                                      className={`font-semibold whitespace-normal [overflow-wrap:anywhere] leading-snug ${
+                                                        isInactive
+                                                          ? 'text-slate-500'
+                                                          : 'text-slate-900'
+                                                      }`}
+                                                    >
+                                                      {m.manifest_name}
+                                                    </span>
+                                                  </div>
+
+                                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-slate-500">
+                                                    <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-semibold">
+                                                      {campNameById(m.camp_id)}
+                                                    </span>
+                                                    {(m.valid_from || m.valid_to) && (
+                                                      <span>
+                                                        {m.valid_from || '?'} → {m.valid_to || '?'}
+                                                      </span>
+                                                    )}
+                                                    {validityBadge && (
+                                                      <span
+                                                        className={`px-1.5 rounded border font-semibold ${validityBadge.cls}`}
+                                                      >
+                                                        {validityBadge.text}
+                                                      </span>
+                                                    )}
+                                                    {m.target_total > 0 && (
+                                                      <span className="text-emerald-800 font-semibold">
+                                                        {m.delivered_count}/{m.target_total} del
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                </div>
+                                              </label>
+
+                                              <div className="flex items-center gap-1 shrink-0">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleToggleFavoriteManifest(m)}
+                                                  className={`text-sm leading-none px-0.5 cursor-pointer ${
+                                                    m.is_favorite
+                                                      ? 'text-amber-500'
+                                                      : 'text-slate-300 hover:text-amber-400'
+                                                  }`}
+                                                >
+                                                  ★
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    openProtectedDelete({
+                                                      title: 'Delete Single Manifest',
+                                                      description: `Remove "${m.manifest_name}" from "${report.report_name}".`,
+                                                      confirmLabel: 'Delete Manifest',
+                                                      requireTypedDelete: false,
+                                                      previewLines: [
+                                                        `${report.report_name} -> ${m.manifest_name}`,
+                                                      ],
+                                                      action: 'delete_single_manifest',
+                                                      payload: { manifest_id: m.id },
+                                                    })
+                                                  }
+                                                  className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
+                                                >
+                                                  ✕
+                                                </button>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            }
+                          )}
+
+                          {summaryReportEntries.length > 0 && (
+                            <div className="bg-purple-50/35 p-3.5 space-y-2 border-t-2 border-purple-200">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-purple-600 text-white">
+                                  Direct Summary Reports ({summaryReportEntries.length})
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                                {summaryReportEntries.map(({ report }) => {
+                                  const isSummaryChecked = Boolean(
+                                    selectedSummaryReportIds[report.id]
+                                  );
+                                  const lpg = isLpgSite(report.site_id);
+                                  return (
+                                    <div
+                                      key={report.id}
+                                      className={`p-2.5 rounded-xl border transition flex items-start justify-between gap-2 ${
+                                        isSummaryChecked
+                                          ? 'bg-purple-100/80 border-purple-500 ring-1 ring-purple-300'
+                                          : 'bg-white border-purple-200 hover:border-purple-300'
+                                      }`}
+                                    >
+                                      <label className="flex items-start gap-2 cursor-pointer min-w-0 flex-1">
+                                        <input
+                                          type="checkbox"
+                                          checked={isSummaryChecked}
+                                          onChange={() => toggleSummaryReportSelection(report.id)}
+                                          className="mt-0.5 shrink-0 w-4 h-4 accent-purple-600"
+                                        />
+                                        <div className="min-w-0 flex-1">
+                                          <span
+                                            className={`inline-block text-[9px] font-extrabold uppercase px-1.5 py-0.2 rounded text-white mr-1.5 ${
+                                              lpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                            }`}
+                                          >
+                                            {siteNameById(report.site_id)}
+                                          </span>
+                                          <span className="text-xs font-bold text-slate-900 break-words">
+                                            {report.report_name}
+                                          </span>
+                                        </div>
+                                      </label>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleFavoriteReport(report)}
+                                        className={`text-sm leading-none cursor-pointer ${
+                                          report.is_favorite
+                                            ? 'text-amber-500'
+                                            : 'text-slate-300 hover:text-amber-400'
+                                        }`}
+                                      >
+                                        ★
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    /* BY DP / CAMP VIEW */
+                    <div className="divide-y divide-slate-200">
+                      {dpGroupedSections.length === 0 ? (
+                        <div className="p-8 text-center text-xs text-slate-500">
+                          No DP manifests match {periodLabel} and your current filters.
+                        </div>
+                      ) : (
+                        dpGroupedSections.map((sec) => {
+                          const isCollapsed = Boolean(collapsedDpGroups[sec.dpKey]);
+                          const activeInSec = sec.entries.filter(
+                            (e) => e.manifest.effective_active === true
+                          ).length;
+                          const allSecSelected =
+                            sec.entries.length > 0 &&
+                            sec.entries.every((e) => selectedManifestIds[e.manifest.id]);
+
+                          return (
+                            <div key={sec.dpKey}>
+                              <div
+                                className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                                  sec.isUnassigned
+                                    ? 'bg-rose-50 text-rose-900'
+                                    : 'bg-slate-900 text-white'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCollapsedDpGroups((prev) => ({
+                                      ...prev,
+                                      [sec.dpKey]: !prev[sec.dpKey],
+                                    }))
+                                  }
+                                  className="flex items-center gap-2 text-left flex-1 min-w-0 cursor-pointer"
+                                >
+                                  <span className="text-[11px] font-bold opacity-70">
+                                    {isCollapsed ? '▶' : '▼'}
+                                  </span>
+                                  <span className="text-sm font-extrabold truncate">
+                                    {sec.dpName}
+                                  </span>
+                                </button>
+                                <div className="flex items-center gap-1.5 text-[11px] shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => selectAllInDpGroup(sec.entries)}
+                                    className={`px-2.5 py-0.5 rounded-lg font-extrabold border cursor-pointer ${
+                                      allSecSelected
+                                        ? 'bg-indigo-500 text-white border-indigo-400'
+                                        : 'bg-white/15 text-white border-white/25 hover:bg-white/25'
+                                    }`}
+                                  >
+                                    {allSecSelected ? 'Unselect All' : 'Select All'}
+                                  </button>
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 font-bold">
+                                    {activeInSec} Active
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full bg-white/15 text-slate-100 font-semibold">
+                                    {sec.entries.length}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {!isCollapsed && (
+                                <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2 bg-white">
+                                  {sec.entries.map(({ report, manifest: m }) => {
+                                    const isActive = m.effective_active === true;
+                                    const isChecked = Boolean(selectedManifestIds[m.id]);
+                                    const lpg = isLpgSite(report.site_id);
+
+                                    return (
+                                      <label
+                                        key={m.id}
+                                        className={`flex items-start justify-between gap-2 px-3 py-2 rounded-xl border text-xs cursor-pointer transition ${
+                                          isChecked
+                                            ? 'bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-300'
+                                            : isActive
+                                            ? 'bg-emerald-50/35 border-emerald-200 border-l-4 border-l-emerald-500 hover:bg-emerald-50/60'
+                                            : 'bg-slate-50 border-slate-200 opacity-75'
+                                        }`}
+                                      >
+                                        <div className="flex items-start gap-2 min-w-0 flex-1">
+                                          <input
+                                            type="checkbox"
+                                            checked={isChecked}
+                                            onChange={() => toggleManifestSelection(m.id)}
+                                            className="mt-0.5 shrink-0 w-4 h-4 accent-indigo-600"
+                                          />
+                                          <div className="min-w-0 flex-1 space-y-0.5">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <span
+                                                className={`text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded text-white ${
+                                                  lpg ? 'bg-indigo-600' : 'bg-emerald-600'
+                                                }`}
+                                              >
+                                                {siteNameById(report.site_id)}
+                                              </span>
+                                              {isActive && (
+                                                <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                                                  ACTIVE
+                                                </span>
+                                              )}
+                                              <span className="font-bold text-slate-900 [overflow-wrap:anywhere]">
+                                                {m.manifest_name}
+                                              </span>
+                                            </div>
+                                            <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-2.5">
+                                              <span className="text-indigo-700 font-semibold">
+                                                Report: {report.report_name}
+                                              </span>
+                                              {(m.valid_from || m.valid_to) && (
+                                                <span>
+                                                  {m.valid_from || '?'} → {m.valid_to || '?'}
+                                                </span>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold shrink-0">
+                                          {campNameById(m.camp_id)}
+                                        </span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* ================================================================= */}
+        {/* SECTION 3: LIVE SCOREBOARD OUTPUT (1-COLUMN COMPACT HORIZONTAL)   */}
+        {/* ================================================================= */}
+        <div ref={resultsSectionRef} className="space-y-3.5">
+          {allConsoleLogs.length > 0 && !quickViewOpen && (
+            <div className="bg-slate-900 text-slate-100 rounded-2xl p-3.5 text-xs font-mono shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <span className="font-bold text-emerald-400">
                   Live Worker Console ({activeJobIds.length > 0 ? 'Running LPG → NFI' : 'Completed'}
                   {claimedWorkerNames ? ` • PC: ${claimedWorkerNames}` : ''})
@@ -1787,7 +3391,7 @@ export default function DpLiveDashboardPage() {
                   </button>
                 )}
               </div>
-              <div className="max-h-44 overflow-y-auto space-y-1">
+              <div className="max-h-40 overflow-y-auto space-y-1">
                 {allConsoleLogs.map((l, i) => (
                   <div key={i} className="[overflow-wrap:anywhere]">
                     <span className="text-slate-400">[{l.time}]</span>{' '}
@@ -1799,7 +3403,7 @@ export default function DpLiveDashboardPage() {
           )}
 
           {/* Scoreboard Control Strip */}
-          <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-md">
+          <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-md">
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-emerald-400 mr-1">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
@@ -1808,7 +3412,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setResultsTab('live')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
                   resultsTab === 'live'
                     ? 'bg-white text-slate-900'
                     : 'bg-white/10 text-slate-200 hover:bg-white/20'
@@ -1819,7 +3423,7 @@ export default function DpLiveDashboardPage() {
               <button
                 type="button"
                 onClick={() => setResultsTab('saved')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
                   resultsTab === 'saved'
                     ? 'bg-emerald-500 text-white'
                     : 'bg-white/10 text-slate-200 hover:bg-white/20'
@@ -1844,14 +3448,25 @@ export default function DpLiveDashboardPage() {
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => fetchDashboardData()}
-                className="text-xs px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold border border-white/15 cursor-pointer"
+                disabled={activeJobIds.length > 0 || syncingAllCards}
+                onClick={handleSyncAllLoadedCards}
+                title="Re-trigger all currently loaded reports in this view to fetch updated live values from the portal"
+                className="inline-flex items-center gap-1.5 text-xs px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:brightness-110 text-slate-950 font-black shadow-xs disabled:opacity-45 transition active:scale-95 cursor-pointer"
               >
-                ↻ Sync View
+                <RefreshCw
+                  size={13}
+                  className={syncingAllCards || activeJobIds.length > 0 ? 'animate-spin' : ''}
+                />
+                <span>
+                  {syncingAllCards
+                    ? 'Re-Triggering All...'
+                    : `Sync View (${visibleResults.length})`}
+                </span>
               </button>
+
               {resultsTab === 'live' && unsavedCount > 0 && (
                 <button
                   type="button"
@@ -1871,7 +3486,7 @@ export default function DpLiveDashboardPage() {
                       payload: { site_id: selectedSiteId },
                     })
                   }
-                  className="text-xs px-3 py-1.5 rounded-xl bg-rose-600 text-white hover:bg-rose-700 font-semibold cursor-pointer"
+                  className="text-xs px-3 py-1.5 rounded-xl bg-rose-600 text-white hover:bg-rose-700 font-bold cursor-pointer"
                 >
                   Clear All Unsaved
                 </button>
@@ -1879,1155 +3494,154 @@ export default function DpLiveDashboardPage() {
             </div>
           </div>
 
-          {/* SPORTS SCOREBOARD CARDS */}
+          {/* 1-COLUMN FULL-WIDTH COMPACT CARDS */}
           {visibleResults.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-1.5 shadow-sm">
               <p className="text-sm font-bold text-slate-700">
                 {resultsTab === 'live'
-                  ? 'No live scorecards fetched yet'
-                  : 'No permanently saved reports yet'}
+                  ? 'No live scorecards on the board yet'
+                  : 'No permanently saved archives yet'}
               </p>
               <p className="text-xs text-slate-500">
-                Select active manifests below and click &ldquo;Fetch / Update Live Score&rdquo; —
-                live scoreboards and Verified status hints will appear right here.
+                Select manifests above and click <strong>Quick View</strong> (temporary view) or{' '}
+                <strong>Live Board</strong> (keep on dashboard).
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {visibleResults.map((resItem) => {
-                const isLpg = isLpgSite(resItem.site_id);
-                const dpLabel =
-                  dpNameById(resItem.distribution_point_id) ||
-                  (resItem.camp_id ? campNameById(resItem.camp_id) : 'Portal Summary');
-                const isBeneficiaryOnly = resItem.report_name.toLowerCase().includes('beneficiary');
-                const benStatus = getResolvedBeneficiaryStatus(resItem);
-                const hasVerifiedWarning = Boolean(benStatus && benStatus.verified > 0);
-                const scoreboard = extractScoreboardMetrics(
-                  resItem.headers || [],
-                  resItem.rows || []
-                );
-                const hasTableRows =
-                  !isBeneficiaryOnly &&
-                  Array.isArray(resItem.headers) &&
-                  resItem.headers.length > 0 &&
-                  Array.isArray(resItem.rows) &&
-                  resItem.rows.length > 0;
-                const isWideCard =
-                  scoreboard.metrics.length > 3 || Boolean(expandedTableById[resItem.id]);
-                const isTableOpen = Boolean(expandedTableById[resItem.id]);
-                const rowSearch = (resultSearchById[resItem.id] || '').trim().toLowerCase();
-                const filteredRows = rowSearch
-                  ? (resItem.rows || []).filter((row) =>
-                      row.some((cell) => String(cell).toLowerCase().includes(rowSearch))
-                    )
-                  : resItem.rows || [];
-
-                const deliveredPct =
-                  benStatus && benStatus.total > 0
-                    ? Math.min(100, Math.round((benStatus.delivered / benStatus.total) * 100))
-                    : 0;
-
-                const validFromText =
-                  benStatus?.begin_date_raw || benStatus?.begin_date || resItem.valid_from || '';
-                const validToText =
-                  benStatus?.end_date_raw || benStatus?.end_date || resItem.valid_to || '';
-
-                return (
-                  <div
-                    key={resItem.id}
-                    className={`${
-                      isWideCard ? 'lg:col-span-2' : ''
-                    } bg-white rounded-2xl overflow-hidden shadow-md border-2 transition ${
-                      hasVerifiedWarning
-                        ? 'border-amber-400 ring-2 ring-amber-200/70'
-                        : isLpg
-                        ? 'border-indigo-200'
-                        : 'border-emerald-200'
-                    }`}
-                  >
-                    <div
-                      className={`px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2 ${
-                        isLpg
-                          ? 'bg-gradient-to-r from-slate-900 via-indigo-950 to-indigo-800'
-                          : 'bg-gradient-to-r from-slate-900 via-emerald-950 to-emerald-800'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <span
-                          className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full tracking-wider ${
-                            isLpg ? 'bg-indigo-500 text-white' : 'bg-emerald-500 text-white'
-                          }`}
-                        >
-                          {siteNameById(resItem.site_id)}
-                        </span>
-                        <span className="text-sm font-black tracking-tight text-white truncate">
-                          {dpLabel}
-                        </span>
-                        {resItem.camp_id && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/15 text-slate-100">
-                            {campNameById(resItem.camp_id)}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-black/30 text-emerald-300">
-                          {resItem.begin_date}
-                          {resItem.end_date && resItem.end_date !== resItem.begin_date
-                            ? ` → ${resItem.end_date}`
-                            : ''}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={activeJobIds.length > 0}
-                          onClick={() => handleRefreshSingleCard(resItem)}
-                          title="Re-fetch and replace this scorecard with latest portal data"
-                          className="text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white border border-white/20 disabled:opacity-40 cursor-pointer"
-                        >
-                          {refreshingCardId === resItem.id ? 'Updating...' : '↻ Refresh'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleSaveResult(resItem)}
-                          className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer ${
-                            resItem.is_saved
-                              ? 'bg-emerald-400 text-slate-950 border-emerald-300'
-                              : 'bg-white/10 text-white border-white/20 hover:bg-white/20'
-                          }`}
-                        >
-                          {resItem.is_saved ? '★ Saved' : 'Save'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openProtectedDelete({
-                              title: 'Delete Fetched Scorecard',
-                              description: `Permanently delete "${resItem.manifest_name}" (${resItem.begin_date}).`,
-                              confirmLabel: 'Delete',
-                              requireTypedDelete: false,
-                              previewLines: [
-                                `${resItem.report_name} -> ${resItem.manifest_name} (${resItem.begin_date})`,
-                              ],
-                              action: 'delete_single_result',
-                              payload: { result_id: resItem.id },
-                            })
-                          }
-                          className="text-[11px] font-bold px-2 py-1 rounded-lg bg-rose-500/80 hover:bg-rose-600 text-white cursor-pointer"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="p-4 space-y-3.5">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
-                              {resItem.report_name}
-                            </span>
-                            {resItem.manifest_type && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
-                                {resItem.manifest_type}
-                              </span>
-                            )}
-                            {(validFromText || validToText) && (
-                              <span className="text-[10px] font-semibold text-slate-500">
-                                Validity: <strong>{validFromText || '?'}</strong> →{' '}
-                                <strong>{validToText || '?'}</strong>
-                              </span>
-                            )}
-                          </div>
-                          <h3 className="text-base font-extrabold text-slate-900 leading-snug [overflow-wrap:anywhere]">
-                            {resItem.manifest_name}
-                          </h3>
-                          <p className="text-[10px] text-slate-400">
-                            Updated: {formatDhakaTime(resItem.updated_at || resItem.created_at)}
-                          </p>
-                        </div>
-
-                        {!isBeneficiaryOnly && scoreboard.primaryScore !== null && (
-                          <div className="shrink-0 bg-slate-900 text-white rounded-xl px-4 py-2 text-right shadow-sm border border-slate-700">
-                            <span className="block text-[9px] font-extrabold uppercase tracking-wider text-emerald-400">
-                              {resItem.begin_date} • {scoreboard.primaryLabel}
-                            </span>
-                            <span className="text-3xl font-black tabular-nums leading-none">
-                              {scoreboard.primaryScore.toLocaleString()}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
-                      {!isBeneficiaryOnly && scoreboard.metrics.length > 1 && (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2">
-                          {scoreboard.metrics.map((metric, mi) => (
-                            <div
-                              key={mi}
-                              className={`p-2.5 rounded-xl border text-center ${
-                                metric.isTotal
-                                  ? 'bg-slate-900 text-white border-slate-800'
-                                  : 'bg-slate-50 text-slate-900 border-slate-200'
-                              }`}
-                            >
-                              <span
-                                className={`block text-[10px] font-bold uppercase truncate ${
-                                  metric.isTotal ? 'text-emerald-300' : 'text-slate-500'
-                                }`}
-                                title={metric.label}
-                              >
-                                {metric.label}
-                              </span>
-                              <span className="text-xl font-black tabular-nums block mt-0.5">
-                                {metric.value.toLocaleString()}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {hasVerifiedWarning && benStatus && (
-                        <div className="p-3 rounded-xl bg-amber-50 border-2 border-amber-400 text-amber-950 flex flex-wrap items-center justify-between gap-2 animate-pulse">
-                          <div className="flex items-center gap-2 text-xs">
-                            <span className="text-lg leading-none">⚠️</span>
-                            <div>
-                              <p className="font-extrabold text-amber-950">
-                                ACTION REQUIRED: {benStatus.verified.toLocaleString()} Verified
-                                Beneficiar{benStatus.verified > 1 ? 'ies' : 'y'} Remaining!
-                              </p>
-                              <p className="text-[11px] text-amber-900">
-                                Verified beneficiaries are not yet delivered. Deliver them before
-                                finalizing today&apos;s report.
-                              </p>
-                            </div>
-                          </div>
-                          <span className="text-xs font-black px-3 py-1 rounded-full bg-amber-500 text-white">
-                            VERIFIED: {benStatus.verified}
-                          </span>
-                        </div>
-                      )}
-
-                      {benStatus && (
-                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <span className="font-extrabold uppercase tracking-wide text-slate-700">
-                              Manifest Progress Scoreboard ({deliveredPct}%)
-                            </span>
-                            {benStatus.source_report && (
-                              <span className="text-[10px] text-slate-400">
-                                Source: {benStatus.source_report}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden flex">
-                            <div
-                              className="bg-emerald-500 h-full transition-all"
-                              style={{ width: `${deliveredPct}%` }}
-                              title={`Delivered: ${benStatus.delivered}`}
-                            />
-                            {benStatus.verified > 0 && benStatus.total > 0 && (
-                              <div
-                                className="bg-amber-400 h-full"
-                                style={{
-                                  width: `${Math.max(
-                                    2,
-                                    Math.round((benStatus.verified / benStatus.total) * 100)
-                                  )}%`,
-                                }}
-                                title={`Verified (Not Delivered): ${benStatus.verified}`}
-                              />
-                            )}
-                            {benStatus.litigation > 0 && benStatus.total > 0 && (
-                              <div
-                                className="bg-rose-500 h-full"
-                                style={{
-                                  width: `${Math.max(
-                                    1,
-                                    Math.round((benStatus.litigation / benStatus.total) * 100)
-                                  )}%`,
-                                }}
-                                title={`Litigation: ${benStatus.litigation}`}
-                              />
-                            )}
-                          </div>
-
-                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
-                            <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200">
-                              <span className="block text-[9px] font-extrabold uppercase text-emerald-700">
-                                Delivered
-                              </span>
-                              <span className="text-base font-black text-emerald-950 tabular-nums">
-                                {benStatus.delivered.toLocaleString()}
-                              </span>
-                            </div>
-                            <div className="p-2 rounded-lg bg-indigo-50 border border-indigo-200">
-                              <span className="block text-[9px] font-extrabold uppercase text-indigo-700">
-                                Pending Delivery
-                              </span>
-                              <span className="text-base font-black text-indigo-950 tabular-nums">
-                                {benStatus.pending_delivery.toLocaleString()}
-                              </span>
-                            </div>
-                            <div className="p-2 rounded-lg bg-rose-50 border border-rose-200">
-                              <span className="block text-[9px] font-extrabold uppercase text-rose-700">
-                                Litigation
-                              </span>
-                              <span className="text-base font-black text-rose-950 tabular-nums">
-                                {benStatus.litigation.toLocaleString()}
-                              </span>
-                            </div>
-                            <div
-                              className={`p-2 rounded-lg border ${
-                                benStatus.verified > 0
-                                  ? 'bg-amber-100 border-amber-400 ring-1 ring-amber-400'
-                                  : 'bg-white border-slate-200'
-                              }`}
-                            >
-                              <span
-                                className={`block text-[9px] font-extrabold uppercase ${
-                                  benStatus.verified > 0 ? 'text-amber-900' : 'text-slate-500'
-                                }`}
-                              >
-                                {benStatus.verified > 0 ? '⚠ Verified' : 'Verified'}
-                              </span>
-                              <span
-                                className={`text-base font-black tabular-nums ${
-                                  benStatus.verified > 0 ? 'text-amber-950' : 'text-slate-400'
-                                }`}
-                              >
-                                {benStatus.verified.toLocaleString()}
-                              </span>
-                            </div>
-                            <div className="p-2 rounded-lg bg-slate-900 text-white border border-slate-800">
-                              <span className="block text-[9px] font-extrabold uppercase text-slate-300">
-                                Total
-                              </span>
-                              <span className="text-base font-black tabular-nums">
-                                {benStatus.total.toLocaleString()}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {(resItem.pdf_saved_path || resItem.excel_saved_path) && (
-                        <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[10px] font-mono text-slate-600 space-y-0.5">
-                          {resItem.pdf_saved_path && (
-                            <div className="[overflow-wrap:anywhere]">
-                              PDF Saved: {resItem.pdf_saved_path}
-                            </div>
-                          )}
-                          {resItem.excel_saved_path && (
-                            <div className="[overflow-wrap:anywhere]">
-                              Full Excel Saved: {resItem.excel_saved_path}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {hasTableRows && (
-                        <div className="pt-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedTableById((prev) => ({
-                                ...prev,
-                                [resItem.id]: !prev[resItem.id],
-                              }))
-                            }
-                            className="text-[11px] font-bold text-indigo-700 hover:underline flex items-center gap-1 cursor-pointer"
-                          >
-                            {isTableOpen
-                              ? '▲ Hide Detailed Report Table'
-                              : `▼ View Detailed Report Table (${resItem.rows.length} rows, ${resItem.headers.length} cols)`}
-                          </button>
-
-                          {isTableOpen && (
-                            <div className="mt-2.5 border border-slate-200 rounded-xl overflow-hidden">
-                              {resItem.rows.length > 6 && (
-                                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
-                                  <span className="text-[11px] text-slate-500">
-                                    Showing {Math.min(filteredRows.length, 200)} of{' '}
-                                    {filteredRows.length} rows
-                                  </span>
-                                  <input
-                                    type="text"
-                                    value={resultSearchById[resItem.id] || ''}
-                                    onChange={(e) =>
-                                      setResultSearchById((prev) => ({
-                                        ...prev,
-                                        [resItem.id]: e.target.value,
-                                      }))
-                                    }
-                                    placeholder="Filter rows..."
-                                    className="text-xs px-2.5 py-1 border border-slate-300 rounded-lg w-48 bg-white"
-                                  />
-                                </div>
-                              )}
-                              <div className="overflow-x-auto max-h-80 overflow-y-auto">
-                                <table className="w-full text-xs text-left border-collapse">
-                                  <thead className="bg-slate-100 text-slate-700 sticky top-0">
-                                    <tr>
-                                      {resItem.headers.map((h, hi) => (
-                                        <th
-                                          key={hi}
-                                          className="px-3 py-2 border-b border-slate-200 font-bold whitespace-nowrap"
-                                        >
-                                          {h}
-                                        </th>
-                                      ))}
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-slate-100">
-                                    {filteredRows.slice(0, 200).map((row, ri) => (
-                                      <tr
-                                        key={ri}
-                                        className={
-                                          isTotalSummaryRow(row)
-                                            ? 'bg-indigo-50/80 font-extrabold text-slate-900'
-                                            : 'hover:bg-slate-50'
-                                        }
-                                      >
-                                        {row.map((cell, ci) => (
-                                          <td
-                                            key={ci}
-                                            className="px-3 py-1.5 whitespace-nowrap text-slate-800"
-                                          >
-                                            {cell}
-                                          </td>
-                                        ))}
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="grid grid-cols-1 gap-3">
+              {visibleResults.map((resItem) => renderScoreboardCard(resItem, false))}
             </div>
           )}
         </div>
+      </div>
 
-        {/* ================================================================= */}
-        {/* SECTION 3: REPORT & MANIFEST SELECTOR (ALL PORTALS LPG -> NFI)    */}
-        {/* ================================================================= */}
-        {loading ? (
-          <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
-            Loading DP Live Catalog...
-          </div>
-        ) : (
-          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-            <div className="px-4 py-3 bg-slate-100/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setSelectorMode('all')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
-                    selectorMode === 'all'
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  All Reports ({regularReportEntries.length + summaryReportEntries.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectorMode('favorites')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
-                    selectorMode === 'favorites'
-                      ? 'bg-amber-500 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  ★ Favorites
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectorMode('recent')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
-                    selectorMode === 'recent'
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  Recent
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectorMode('presets')}
-                  className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer ${
-                    selectorMode === 'presets'
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  Presets ({portalPresets.length})
-                </button>
+      {/* =================================================================== */}
+      {/* QUICK VIEW POPUP MODAL (TEMPORARY VIEW — ZERO BOARD CLUTTER)        */}
+      {/* =================================================================== */}
+      {quickViewOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-4"
+          onClick={() => !isQuickViewRunning && !closingQuickView && handleCloseQuickView(true)}
+        >
+          <div
+            className="bg-slate-100 w-full max-w-6xl max-h-[92vh] rounded-3xl shadow-2xl border border-slate-300 flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 bg-gradient-to-r from-slate-950 via-cyan-950 to-indigo-950 text-white flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 flex items-center justify-center">
+                  <Eye size={17} />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-black">
+                    Quick View Results ({quickViewResults.length})
+                  </h3>
+                  <p className="text-[11px] text-cyan-200/85">
+                    Temporary view — closing clears unpinned cards so your Live Board stays clean.
+                  </p>
+                </div>
               </div>
 
-              {selectorMode !== 'presets' && (
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-2">
+                {quickViewResults.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleToggleSelectAllActive}
-                    disabled={visibleActiveManifestList.length === 0}
-                    className={`text-xs font-bold px-3 py-1.5 rounded-lg border transition disabled:opacity-40 cursor-pointer ${
-                      allVisibleActiveSelected
-                        ? 'bg-emerald-700 text-white border-emerald-700'
-                        : 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                    }`}
+                    onClick={() => {
+                      setPinnedQuickIds(quickViewResults.map((r) => r.id));
+                      showNotice(
+                        'ok',
+                        `All ${quickViewResults.length} card(s) pinned to Today's Live Board!`
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 text-xs font-extrabold px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white cursor-pointer"
                   >
-                    {allVisibleActiveSelected
-                      ? `✓ Unselect All Active (${visibleActiveManifestList.length})`
-                      : `Select All Active (${visibleActiveManifestList.length})`}
+                    <Pin size={12} />
+                    <span>Pin All to Board</span>
                   </button>
+                )}
+                <button
+                  type="button"
+                  disabled={closingQuickView}
+                  onClick={() => handleCloseQuickView(true)}
+                  className="inline-flex items-center gap-1 text-xs font-black px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+                >
+                  <X size={14} />
+                  <span>{closingQuickView ? 'Clearing...' : 'Close & Clear'}</span>
+                </button>
+              </div>
+            </div>
 
-                  <div className="inline-flex rounded-lg bg-white p-0.5 border border-slate-300 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setBrowseLayout('by_report')}
-                      className={`px-3 py-1 rounded-md font-bold cursor-pointer ${
-                        browseLayout === 'by_report'
-                          ? 'bg-slate-900 text-white'
-                          : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      By Report
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBrowseLayout('by_dp')}
-                      className={`px-3 py-1 rounded-md font-bold cursor-pointer ${
-                        browseLayout === 'by_dp'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      By DP / Camp
-                    </button>
+            <div className="p-4 overflow-y-auto flex-1 space-y-3">
+              {(isQuickViewRunning || allConsoleLogs.length > 0) && (
+                <div className="bg-slate-900 text-slate-100 rounded-2xl p-3.5 text-xs font-mono">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="font-bold text-cyan-300 flex items-center gap-2">
+                      {isQuickViewRunning && <Loader2 size={13} className="animate-spin" />}
+                      <span>
+                        Quick View Worker Progress (
+                        {isQuickViewRunning ? 'Fetching Live Data...' : 'Completed'}
+                        {claimedWorkerNames ? ` • PC: ${claimedWorkerNames}` : ''})
+                      </span>
+                    </span>
                   </div>
+                  <div className="max-h-32 overflow-y-auto space-y-1">
+                    {allConsoleLogs.map((l, i) => (
+                      <div key={i} className="[overflow-wrap:anywhere]">
+                        <span className="text-slate-400">[{l.time}]</span>{' '}
+                        <span className="text-cyan-300">[{l.siteName}]</span> {l.message}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {quickViewResults.length === 0 ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-2">
+                  {isQuickViewRunning ? (
+                    <div className="inline-flex items-center gap-2 text-cyan-700 font-extrabold text-sm">
+                      <Loader2 size={20} className="animate-spin" />
+                      <span>Fetching live report(s) from portal...</span>
+                    </div>
+                  ) : (
+                    <p className="text-xs font-bold text-slate-500">
+                      No results returned yet. Check worker log above.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {quickViewResults.map((r) => renderScoreboardCard(r, true))}
                 </div>
               )}
             </div>
 
-            {selectorMode === 'presets' ? (
-              <div className="divide-y divide-slate-100">
-                {portalPresets.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-slate-500">
-                    No saved presets yet. Select reports or manifests and click &ldquo;★ Save
-                    Preset&rdquo;.
-                  </div>
-                ) : (
-                  portalPresets.map((preset) => (
-                    <div
-                      key={preset.id}
-                      className="p-4 flex flex-wrap items-start justify-between gap-3 hover:bg-slate-50"
-                    >
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <h4 className="text-sm font-bold text-slate-900">{preset.preset_name}</h4>
-                        <p className="text-[11px] text-slate-500">
-                          {preset.items?.length || 0} items • Used {preset.usage_count || 0} times
-                        </p>
-                        <div className="flex flex-wrap gap-1">
-                          {(preset.items || []).slice(0, 8).map((item, idx) => (
-                            <span
-                              key={idx}
-                              className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 [overflow-wrap:anywhere]"
-                            >
-                              {item.is_summary ? `[Summary] ${item.report_name}` : item.manifest_name}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleApplyPreset(preset)}
-                          className="text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
-                        >
-                          Load Preset
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openProtectedDelete({
-                              title: `Delete Preset: ${preset.preset_name}`,
-                              description: 'Permanently delete this saved query preset.',
-                              confirmLabel: 'Delete Preset',
-                              requireTypedDelete: false,
-                              previewLines: (preset.items || []).map(
-                                (i) => `${i.report_name} -> ${i.manifest_name}`
-                              ),
-                              action: 'delete_preset',
-                              payload: { preset_id: preset.id },
-                            })
-                          }
-                          className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 cursor-pointer"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
+            <div className="px-5 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
+              <span className="text-slate-500 font-semibold">
+                Pinned to Live Board: <strong className="text-indigo-700">{pinnedQuickIds.length}</strong>{' '}
+                / {quickViewResults.length}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={closingQuickView}
+                  onClick={() => handleCloseQuickView(false)}
+                  className="px-4 py-2 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-extrabold cursor-pointer"
+                >
+                  Keep All on Live Board &amp; Close
+                </button>
+                <button
+                  type="button"
+                  disabled={closingQuickView}
+                  onClick={() => handleCloseQuickView(true)}
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-black text-white font-black cursor-pointer"
+                >
+                  {closingQuickView ? 'Clearing...' : 'Close & Clear Unpinned'}
+                </button>
               </div>
-            ) : (
-              <>
-                <div className="p-3.5 bg-slate-50/70 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center text-xs">
-                  <input
-                    type="text"
-                    value={searchText}
-                    onChange={(e) => setSearchText(e.target.value)}
-                    placeholder="Search report, manifest, DP, or type..."
-                    className="lg:col-span-3 px-3 py-2 border border-slate-300 rounded-xl bg-white"
-                  />
-
-                  <select
-                    value={dpFilter}
-                    onChange={(e) => setDpFilter(e.target.value)}
-                    className="lg:col-span-3 px-3 py-2 border border-indigo-300 rounded-xl bg-white font-semibold text-slate-800 cursor-pointer"
-                  >
-                    <option value="ALL">All Distribution Points (DP)</option>
-                    {dps.map((dp) => (
-                      <option key={dp.id} value={dp.id}>
-                        DP: {dp.name}
-                      </option>
-                    ))}
-                    <option value="UNASSIGNED">⚠ Unassigned DP</option>
-                  </select>
-
-                  <select
-                    value={campFilter}
-                    onChange={(e) => setCampFilter(e.target.value)}
-                    className="lg:col-span-2 px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold text-slate-800 cursor-pointer"
-                  >
-                    <option value="ALL">All Camps</option>
-                    {camps.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        Camp: {c.camp_name}
-                      </option>
-                    ))}
-                    <option value="UNMAPPED">⚠ Unmapped Camp</option>
-                  </select>
-
-                  <div className="lg:col-span-4 flex flex-wrap items-center justify-end gap-2">
-                    <label
-                      className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-xl border cursor-pointer select-none ${
-                        showInactive
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={showInactive}
-                        onChange={(e) => setShowInactive(e.target.checked)}
-                      />
-                      Show Inactive ({portalMasterCounts.inactive})
-                    </label>
-
-                    {visibleSummaryReportsCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setSummaryOnlyFilter((p) => !p)}
-                        className={`text-xs font-bold px-3 py-2 rounded-xl border transition cursor-pointer ${
-                          summaryOnlyFilter
-                            ? 'bg-purple-600 text-white border-purple-600'
-                            : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
-                        }`}
-                      >
-                        Summary Only ({visibleSummaryReportsCount})
-                      </button>
-                    )}
-
-                    {(dpFilter !== 'ALL' ||
-                      campFilter !== 'ALL' ||
-                      searchText.trim() ||
-                      summaryOnlyFilter) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDpFilter('ALL');
-                          setCampFilter('ALL');
-                          setSearchText('');
-                          setSummaryOnlyFilter(false);
-                        }}
-                        className="text-xs font-semibold px-2.5 py-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-200 cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {browseLayout === 'by_report' ? (
-                  <div className="divide-y divide-slate-100">
-                    {regularReportEntries.length === 0 && summaryReportEntries.length === 0 ? (
-                      <div className="p-10 text-center text-xs text-slate-500">
-                        No active reports match {periodLabel} and your current filters.
-                      </div>
-                    ) : (
-                      <>
-                        {regularReportEntries.map(
-                          ({ report, manifests: repMans, activeCount, inactiveHiddenCount }) => {
-                            const isOpen = Boolean(expandedReports[report.id]);
-                            const selectedCountInRep = repMans.filter(
-                              (m) => selectedManifestIds[m.id]
-                            ).length;
-                            const lpg = isLpgSite(report.site_id);
-
-                            return (
-                              <div
-                                key={report.id}
-                                draggable={selectorMode === 'all'}
-                                onDragStart={() => setDragReportId(report.id)}
-                                onDragOver={(e) => e.preventDefault()}
-                                onDrop={() => handleReportDrop(report.id)}
-                                className="p-3.5 hover:bg-slate-50/60 transition"
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex items-start gap-2 min-w-0 flex-1">
-                                    <span
-                                      className="text-xs text-slate-300 hover:text-slate-600 cursor-move select-none mt-0.5"
-                                      title="Drag to reorder report globally"
-                                    >
-                                      ☰
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleToggleFavoriteReport(report)}
-                                      className={`text-sm leading-none mt-0.5 shrink-0 cursor-pointer ${
-                                        report.is_favorite
-                                          ? 'text-amber-500'
-                                          : 'text-slate-300 hover:text-amber-400'
-                                      }`}
-                                    >
-                                      ★
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setExpandedReports((prev) => ({
-                                          ...prev,
-                                          [report.id]: !prev[report.id],
-                                        }))
-                                      }
-                                      className="text-left min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1 cursor-pointer"
-                                    >
-                                      <span className="text-[11px] text-slate-400 shrink-0">
-                                        {isOpen ? '▼' : '▶'}
-                                      </span>
-                                      <span
-                                        className={`text-[9px] font-extrabold uppercase px-2 py-0.5 rounded text-white ${
-                                          lpg ? 'bg-indigo-600' : 'bg-emerald-600'
-                                        }`}
-                                      >
-                                        {siteNameById(report.site_id)}
-                                      </span>
-                                      <span className="text-sm font-bold text-slate-900">
-                                        {report.report_name}
-                                      </span>
-                                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                                        {activeCount > 0 && (
-                                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                                            {activeCount} Active
-                                          </span>
-                                        )}
-                                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
-                                          {repMans.length} shown
-                                        </span>
-                                        {inactiveHiddenCount > 0 && (
-                                          <span className="text-slate-400">
-                                            +{inactiveHiddenCount} inactive hidden
-                                          </span>
-                                        )}
-                                        {selectedCountInRep > 0 && (
-                                          <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-bold">
-                                            {selectedCountInRep} checked
-                                          </span>
-                                        )}
-                                      </div>
-                                    </button>
-                                  </div>
-
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleToggleHideReport(report)}
-                                      className="text-[10px] font-semibold px-2 py-1 rounded bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
-                                    >
-                                      Hide
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        openProtectedDelete({
-                                          title: `Delete Report: ${report.report_name}`,
-                                          description:
-                                            'Deletes this report and its linked manifests from catalog.',
-                                          confirmLabel: 'Delete Report',
-                                          requireTypedDelete: false,
-                                          previewLines: repMans.map(
-                                            (m) => `${m.manifest_name} [${campNameById(m.camp_id)}]`
-                                          ),
-                                          action: 'delete_single_report',
-                                          payload: { report_id: report.id },
-                                        })
-                                      }
-                                      className="text-[10px] px-2 py-1 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
-                                    >
-                                      Del
-                                    </button>
-                                  </div>
-                                </div>
-
-                                {isOpen && (
-                                  <div className="mt-3 ml-5 pl-3 border-l-2 border-indigo-100 space-y-2">
-                                    {repMans.length > 1 && (
-                                      <div className="flex items-center gap-3 text-[11px]">
-                                        <button
-                                          type="button"
-                                          onClick={() => selectAllInReport(repMans)}
-                                          className="font-bold text-indigo-600 hover:underline cursor-pointer"
-                                        >
-                                          {repMans.every((m) => selectedManifestIds[m.id])
-                                            ? 'Unselect all shown manifests'
-                                            : `Select all shown (${repMans.length})`}
-                                        </button>
-                                      </div>
-                                    )}
-
-                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                                      {repMans.map((m) => {
-                                        const isActive = m.effective_active === true;
-                                        const isInactive = m.effective_active === false;
-                                        const isChecked = Boolean(selectedManifestIds[m.id]);
-                                        const validityBadge = getValidityBadge(
-                                          m.valid_to,
-                                          refDateForRemaining
-                                        );
-                                        const dpLabel = dpNameById(m.distribution_point_id);
-
-                                        return (
-                                          <div
-                                            key={m.id}
-                                            draggable={selectorMode === 'all'}
-                                            onDragStart={(e) => {
-                                              e.stopPropagation();
-                                              setDragManifest({
-                                                reportId: report.id,
-                                                manifestId: m.id,
-                                              });
-                                            }}
-                                            onDragOver={(e) => e.preventDefault()}
-                                            onDrop={(e) => {
-                                              e.stopPropagation();
-                                              handleManifestDrop(report.id, m.id);
-                                            }}
-                                            className={`flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl border text-xs transition ${
-                                              isChecked
-                                                ? 'bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-300'
-                                                : isActive
-                                                ? 'bg-emerald-50/35 border-emerald-300 border-l-4 border-l-emerald-500 hover:bg-emerald-50/65'
-                                                : isInactive
-                                                ? 'bg-slate-50 border-slate-200 opacity-70 hover:opacity-95'
-                                                : 'bg-white border-slate-200 hover:border-slate-300'
-                                            }`}
-                                          >
-                                            <label className="flex items-start gap-2 cursor-pointer min-w-0 flex-1">
-                                              <input
-                                                type="checkbox"
-                                                checked={isChecked}
-                                                onChange={() => toggleManifestSelection(m.id)}
-                                                className="mt-0.5 shrink-0 w-4 h-4"
-                                              />
-                                              <div className="min-w-0 flex-1 space-y-1">
-                                                {dpLabel && (
-                                                  <div className="text-[11px] font-extrabold text-indigo-800">
-                                                    {dpLabel}
-                                                  </div>
-                                                )}
-                                                <div className="flex flex-wrap items-center gap-1.5">
-                                                  {isActive && (
-                                                    <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
-                                                      ACTIVE
-                                                    </span>
-                                                  )}
-                                                  {isInactive && (
-                                                    <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-slate-400 text-white">
-                                                      INACTIVE
-                                                    </span>
-                                                  )}
-                                                  {(m.verified_count || 0) > 0 && (
-                                                    <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-500 text-white">
-                                                      ⚠ {m.verified_count} Verified
-                                                    </span>
-                                                  )}
-                                                  <span
-                                                    className={`font-semibold whitespace-normal [overflow-wrap:anywhere] leading-snug ${
-                                                      isInactive
-                                                        ? 'text-slate-500'
-                                                        : 'text-slate-900'
-                                                    }`}
-                                                  >
-                                                    {m.manifest_name}
-                                                  </span>
-                                                </div>
-
-                                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-slate-500">
-                                                  <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-semibold">
-                                                    {campNameById(m.camp_id)}
-                                                  </span>
-                                                  {(m.valid_from || m.valid_to) && (
-                                                    <span>
-                                                      {m.valid_from || '?'} → {m.valid_to || '?'}
-                                                    </span>
-                                                  )}
-                                                  {validityBadge && (
-                                                    <span
-                                                      className={`px-1.5 rounded border font-semibold ${validityBadge.cls}`}
-                                                    >
-                                                      {validityBadge.text}
-                                                    </span>
-                                                  )}
-                                                  {m.target_total > 0 && (
-                                                    <span className="text-emerald-800 font-semibold">
-                                                      {m.delivered_count}/{m.target_total} del
-                                                    </span>
-                                                  )}
-                                                </div>
-                                              </div>
-                                            </label>
-
-                                            <div className="flex items-center gap-1 shrink-0">
-                                              <button
-                                                type="button"
-                                                onClick={() => handleToggleFavoriteManifest(m)}
-                                                className={`text-sm leading-none px-0.5 cursor-pointer ${
-                                                  m.is_favorite
-                                                    ? 'text-amber-500'
-                                                    : 'text-slate-300 hover:text-amber-400'
-                                                }`}
-                                              >
-                                                ★
-                                              </button>
-                                              <button
-                                                type="button"
-                                                onClick={() =>
-                                                  openProtectedDelete({
-                                                    title: 'Delete Single Manifest',
-                                                    description: `Remove "${m.manifest_name}" from "${report.report_name}".`,
-                                                    confirmLabel: 'Delete Manifest',
-                                                    requireTypedDelete: false,
-                                                    previewLines: [
-                                                      `${report.report_name} -> ${m.manifest_name}`,
-                                                    ],
-                                                    action: 'delete_single_manifest',
-                                                    payload: { manifest_id: m.id },
-                                                  })
-                                                }
-                                                className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
-                                              >
-                                                ✕
-                                              </button>
-                                            </div>
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          }
-                        )}
-
-                        {summaryReportEntries.length > 0 && (
-                          <div className="bg-purple-50/35 p-4 space-y-2.5 border-t-2 border-purple-200">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-purple-600 text-white">
-                                Direct Summary Reports ({summaryReportEntries.length})
-                              </span>
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                              {summaryReportEntries.map(({ report }) => {
-                                const isSummaryChecked = Boolean(
-                                  selectedSummaryReportIds[report.id]
-                                );
-                                const lpg = isLpgSite(report.site_id);
-                                return (
-                                  <div
-                                    key={report.id}
-                                    className={`p-3 rounded-xl border transition flex items-start justify-between gap-2 ${
-                                      isSummaryChecked
-                                        ? 'bg-purple-100/80 border-purple-500 ring-1 ring-purple-300'
-                                        : 'bg-white border-purple-200 hover:border-purple-300'
-                                    }`}
-                                  >
-                                    <label className="flex items-start gap-2 cursor-pointer min-w-0 flex-1">
-                                      <input
-                                        type="checkbox"
-                                        checked={isSummaryChecked}
-                                        onChange={() => toggleSummaryReportSelection(report.id)}
-                                        className="mt-0.5 shrink-0 w-4 h-4 accent-purple-600"
-                                      />
-                                      <div className="min-w-0 flex-1">
-                                        <span
-                                          className={`inline-block text-[9px] font-extrabold uppercase px-1.5 py-0.2 rounded text-white mr-1.5 ${
-                                            lpg ? 'bg-indigo-600' : 'bg-emerald-600'
-                                          }`}
-                                        >
-                                          {siteNameById(report.site_id)}
-                                        </span>
-                                        <span className="text-xs font-bold text-slate-900 break-words">
-                                          {report.report_name}
-                                        </span>
-                                      </div>
-                                    </label>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleToggleFavoriteReport(report)}
-                                      className={`text-sm leading-none cursor-pointer ${
-                                        report.is_favorite
-                                          ? 'text-amber-500'
-                                          : 'text-slate-300 hover:text-amber-400'
-                                      }`}
-                                    >
-                                      ★
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  <div className="divide-y divide-slate-200">
-                    {dpGroupedSections.length === 0 ? (
-                      <div className="p-10 text-center text-xs text-slate-500">
-                        No DP manifests match {periodLabel} and your current filters.
-                      </div>
-                    ) : (
-                      dpGroupedSections.map((sec) => {
-                        const isCollapsed = Boolean(collapsedDpGroups[sec.dpKey]);
-                        const activeInSec = sec.entries.filter(
-                          (e) => e.manifest.effective_active === true
-                        ).length;
-
-                        return (
-                          <div key={sec.dpKey}>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCollapsedDpGroups((prev) => ({
-                                  ...prev,
-                                  [sec.dpKey]: !prev[sec.dpKey],
-                                }))
-                              }
-                              className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-left cursor-pointer ${
-                                sec.isUnassigned
-                                  ? 'bg-rose-50 text-rose-900'
-                                  : 'bg-slate-900 text-white hover:bg-slate-800'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2">
-                                <span className="text-[11px] font-bold opacity-70">
-                                  {isCollapsed ? '▶' : '▼'}
-                                </span>
-                                <span className="text-sm font-extrabold">{sec.dpName}</span>
-                              </div>
-                              <div className="flex items-center gap-1.5 text-[11px]">
-                                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 font-bold">
-                                  {activeInSec} Active
-                                </span>
-                                <span className="px-2.5 py-0.5 rounded-full bg-white/15 text-slate-100 font-semibold">
-                                  {sec.entries.length} Total
-                                </span>
-                              </div>
-                            </button>
-
-                            {!isCollapsed && (
-                              <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2 bg-white">
-                                {sec.entries.map(({ report, manifest: m }) => {
-                                  const isActive = m.effective_active === true;
-                                  const isChecked = Boolean(selectedManifestIds[m.id]);
-                                  const lpg = isLpgSite(report.site_id);
-
-                                  return (
-                                    <label
-                                      key={m.id}
-                                      className={`flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl border text-xs cursor-pointer transition ${
-                                        isChecked
-                                          ? 'bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-300'
-                                          : isActive
-                                          ? 'bg-emerald-50/35 border-emerald-200 border-l-4 border-l-emerald-500 hover:bg-emerald-50/60'
-                                          : 'bg-slate-50 border-slate-200 opacity-75'
-                                      }`}
-                                    >
-                                      <div className="flex items-start gap-2 min-w-0 flex-1">
-                                        <input
-                                          type="checkbox"
-                                          checked={isChecked}
-                                          onChange={() => toggleManifestSelection(m.id)}
-                                          className="mt-0.5 shrink-0 w-4 h-4"
-                                        />
-                                        <div className="min-w-0 flex-1 space-y-0.5">
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <span
-                                              className={`text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded text-white ${
-                                                lpg ? 'bg-indigo-600' : 'bg-emerald-600'
-                                              }`}
-                                            >
-                                              {siteNameById(report.site_id)}
-                                            </span>
-                                            {isActive && (
-                                              <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
-                                                ACTIVE
-                                              </span>
-                                            )}
-                                            <span className="font-bold text-slate-900 [overflow-wrap:anywhere]">
-                                              {m.manifest_name}
-                                            </span>
-                                          </div>
-                                          <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-2.5">
-                                            <span className="text-indigo-700 font-semibold">
-                                              Report: {report.report_name}
-                                            </span>
-                                            {(m.valid_from || m.valid_to) && (
-                                              <span>
-                                                {m.valid_from || '?'} → {m.valid_to || '?'}
-                                              </span>
-                                            )}
-                                          </div>
-                                        </div>
-                                      </div>
-                                      <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold shrink-0">
-                                        {campNameById(m.camp_id)}
-                                      </span>
-                                    </label>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
-              </>
-            )}
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* DYNAMIC STATUS SOURCE SETTINGS MODAL */}
       {statusSettingsOpen && (
@@ -3043,8 +3657,8 @@ export default function DpLiveDashboardPage() {
               <div>
                 <h3 className="text-base font-bold">Dynamic Beneficiary Status Source Settings</h3>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Choose which Details Beneficiary Report provides the short status summary
-                  (Delivered, Pending, Litigation, Verified) on each portal server.
+                  Choose which Details Beneficiary Report provides the short status summary on each
+                  portal server.
                 </p>
               </div>
               <button
@@ -3126,8 +3740,7 @@ export default function DpLiveDashboardPage() {
             <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-bold">
-                  Manage Report List —{' '}
-                  {isAllPortals ? 'All Portals' : siteNameById(selectedSiteId)}
+                  Manage Report List — {isAllPortals ? 'All Portals' : siteNameById(selectedSiteId)}
                 </h3>
                 <p className="text-xs text-slate-300 mt-0.5">
                   Hide unused reports or move rows up &amp; down globally.
@@ -3229,43 +3842,49 @@ export default function DpLiveDashboardPage() {
         </div>
       )}
 
-      {/* SAVE PRESET MODAL */}
+      {/* SAVE MANIFEST GROUP MODAL (SAVED TAB) */}
       {showPresetModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
-          onClick={() => setShowPresetModal(false)}
+          onClick={() => !savingPreset && setShowPresetModal(false)}
         >
           <div
             className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">Save Query Preset</h3>
+            <div className="px-5 py-4 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Bookmark size={16} className="text-emerald-700" />
+                <h3 className="text-sm font-black text-emerald-950">Save Manifest Group</h3>
+              </div>
               <button
                 type="button"
+                disabled={savingPreset}
                 onClick={() => setShowPresetModal(false)}
-                className="text-slate-500 hover:text-slate-900 text-sm font-bold cursor-pointer"
+                className="text-emerald-700 hover:text-emerald-950 text-sm font-bold cursor-pointer"
               >
                 ✕
               </button>
             </div>
             <form onSubmit={handleSavePreset} className="p-5 space-y-4">
-              <p className="text-xs text-slate-500">
-                Save your currently selected <strong>{totalSelectedCount}</strong> item(s) for
-                1-click loading later.
+              <p className="text-xs text-slate-600">
+                Save your currently selected <strong>{totalSelectedCount}</strong> manifest /
+                report item(s) under a name in the <strong>Saved</strong> tab for instant selection
+                or 1-click run.
               </p>
               <input
                 type="text"
                 value={presetNameInput}
                 onChange={(e) => setPresetNameInput(e.target.value)}
-                placeholder="e.g., Daily All Camps LPG & NFI"
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
+                placeholder="e.g., Camp 04Ext Daily LPG + NFI"
+                className="w-full px-3.5 py-2.5 border-2 border-slate-300 focus:border-emerald-500 rounded-xl text-sm font-bold outline-none"
                 required
                 autoFocus
               />
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={savingPreset}
                   onClick={() => setShowPresetModal(false)}
                   className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold cursor-pointer"
                 >
@@ -3273,9 +3892,10 @@ export default function DpLiveDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 cursor-pointer"
+                  disabled={savingPreset}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-black hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                 >
-                  Save Preset
+                  {savingPreset ? 'Saving...' : 'Save Group'}
                 </button>
               </div>
             </form>

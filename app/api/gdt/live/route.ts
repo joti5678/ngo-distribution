@@ -54,6 +54,8 @@ export async function GET(req: NextRequest) {
     const supabase = getGdtAdminSupabase();
     const jobId = req.nextUrl.searchParams.get('jobId');
     const jobIdsParam = req.nextUrl.searchParams.get('jobIds') || '';
+    const quickJobIdsParam = req.nextUrl.searchParams.get('quickJobIds') || '';
+
     const jobIds = Array.from(
       new Set(
         [
@@ -62,6 +64,16 @@ export async function GET(req: NextRequest) {
         ].filter(Boolean)
       )
     );
+
+    const quickJobIds = Array.from(
+      new Set(
+        quickJobIdsParam
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+
     const todayDhaka = getTodayDhakaIso();
 
     const [
@@ -113,7 +125,8 @@ export async function GET(req: NextRequest) {
         .from('manifests')
         .select(
           'id, title, portal_site_id, portal_manifest_name, camp_id, distribution_point_id, manifest_type, valid_from, valid_to, is_active, status_override, review_status, target_total, delivered_count, pending_count, litigation_count, verified_count, last_status_synced_at'
-        ),
+        )
+        .is('deleted_at', null),
       supabase
         .from('gdt_query_presets')
         .select('*')
@@ -215,7 +228,7 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    const enrichedResults = (results || []).map((res: any) => {
+    const enrichResultRow = (res: any) => {
       const cleanName = (res.manifest_name || '').trim().toLowerCase();
       const matchedMaster =
         (res.site_id ? masterBySiteAndName.get(`${res.site_id}::${cleanName}`) : null) ||
@@ -234,7 +247,20 @@ export async function GET(req: NextRequest) {
         valid_from: res.beneficiary_status?.begin_date || matchedMaster?.valid_from || null,
         valid_to: res.beneficiary_status?.end_date || matchedMaster?.valid_to || null,
       };
-    });
+    };
+
+    const enrichedResults = (results || []).map(enrichResultRow);
+
+    let quickViewResults: any[] = [];
+    if (quickJobIds.length > 0) {
+      const { data: qvData } = await supabase
+        .from('gdt_live_results')
+        .select('*')
+        .in('job_id', quickJobIds)
+        .order('updated_at', { ascending: false, nullsFirst: false })
+        .order('created_at', { ascending: false });
+      quickViewResults = (qvData || []).map(enrichResultRow);
+    }
 
     let jobs: any[] = [];
     if (jobIds.length > 0) {
@@ -273,6 +299,7 @@ export async function GET(req: NextRequest) {
         master_manifests: masterManifests || [],
         presets: presets || [],
         results: enrichedResults,
+        quick_view_results: quickViewResults,
         workers,
         default_target_worker: sysSettings?.default_target_worker || 'AUTO',
         worker: {
@@ -338,6 +365,7 @@ export async function POST(req: NextRequest) {
     }
 
     // 1. Trigger Single-Site OR Multi-Site Live Fetch (Always LPG first, then NFI second!)
+    // Supports both Live Board mode and Quick View (temporary) mode, plus Save PDF / Word / Excel
     if (action === 'fetch_reports') {
       const {
         site_id,
@@ -346,18 +374,25 @@ export async function POST(req: NextRequest) {
         begin_date,
         end_date,
         download_pdf,
+        download_word,
         download_excel,
         include_status_hint,
+        quick_view,
         show_browser,
         record_video,
         target_worker_id,
       } = payload || {};
 
-      const batches: { site_id: string; items: any[] }[] =
+      const batches: {
+        site_id: string;
+        items: any[];
+        begin_date?: string;
+        end_date?: string;
+      }[] =
         Array.isArray(site_batches) && site_batches.length > 0
           ? site_batches
           : site_id && Array.isArray(items) && items.length > 0
-          ? [{ site_id, items }]
+          ? [{ site_id, items, begin_date, end_date }]
           : [];
 
       if (batches.length === 0) {
@@ -440,6 +475,8 @@ export async function POST(req: NextRequest) {
 
         const orderedTs = new Date(baseMs + i * 1000).toISOString();
         const statusReportForSite = siteMetaMap.get(b.site_id)?.statusReport || null;
+        const batchBegin = b.begin_date || begin_date;
+        const batchEnd = b.end_date || end_date || batchBegin;
 
         const { data: createdJob, error } = await supabase
           .from('gdt_jobs')
@@ -452,13 +489,15 @@ export async function POST(req: NextRequest) {
             updated_at: orderedTs,
             payload: {
               items: b.items,
-              begin_date,
-              end_date: end_date || begin_date,
+              begin_date: batchBegin,
+              end_date: batchEnd,
               download_pdf: Boolean(download_pdf),
+              download_word: Boolean(download_word),
               download_excel: Boolean(download_excel),
               include_status_hint: include_status_hint ?? true,
+              quick_view: Boolean(quick_view),
               status_source_report_name: statusReportForSite,
-              show_browser: show_browser ?? true,
+              show_browser: Boolean(show_browser),
               record_video: Boolean(record_video),
             },
             logs: [],
@@ -483,6 +522,34 @@ export async function POST(req: NextRequest) {
         jobs: createdJobs,
         job_ids: createdJobs.map((j) => j.id),
       });
+    }
+
+    // 1A. Dismiss Temporary Quick View Results (Only removes unsaved temporary Quick View cards)
+    if (action === 'dismiss_quick_view_results') {
+      const resultIds: string[] = Array.isArray(payload?.result_ids)
+        ? payload.result_ids.map((id: any) => String(id || '').trim()).filter(Boolean)
+        : [];
+      const jobIds: string[] = Array.isArray(payload?.job_ids)
+        ? payload.job_ids.map((id: any) => String(id || '').trim()).filter(Boolean)
+        : [];
+
+      if (resultIds.length > 0) {
+        const { error } = await supabase
+          .from('gdt_live_results')
+          .delete()
+          .in('id', resultIds)
+          .eq('is_saved', false);
+        if (error) throw error;
+      } else if (jobIds.length > 0) {
+        const { error } = await supabase
+          .from('gdt_live_results')
+          .delete()
+          .in('job_id', jobIds)
+          .eq('is_saved', false);
+        if (error) throw error;
+      }
+
+      return NextResponse.json({ ok: true, message: 'Quick View results cleared cleanly.' });
     }
 
     // 1B. Save Dynamic Status Source Report Settings per Portal
@@ -592,13 +659,27 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'save_preset') {
-      const { site_id, preset_name, items } = payload;
+      const { preset_id, site_id, preset_name, items } = payload || {};
       if (!site_id || !preset_name?.trim() || !Array.isArray(items) || items.length === 0) {
         return NextResponse.json(
-          { error: 'Preset name and at least one selected item are required.' },
+          { error: 'Saved group name and at least one selected item are required.' },
           { status: 400 }
         );
       }
+
+      if (preset_id) {
+        const { error } = await supabase
+          .from('gdt_query_presets')
+          .update({
+            preset_name: preset_name.trim(),
+            items,
+            last_used_at: new Date().toISOString(),
+          })
+          .eq('id', preset_id);
+        if (error) throw error;
+        return NextResponse.json({ ok: true, message: `Saved group "${preset_name.trim()}" updated.` });
+      }
+
       const { error } = await supabase.from('gdt_query_presets').insert({
         site_id,
         preset_name: preset_name.trim(),
@@ -608,7 +689,7 @@ export async function POST(req: NextRequest) {
         last_used_at: new Date().toISOString(),
       });
       if (error) throw error;
-      return NextResponse.json({ ok: true, message: 'Query preset saved successfully.' });
+      return NextResponse.json({ ok: true, message: `Saved group "${preset_name.trim()}" created.` });
     }
 
     if (action === 'bump_preset_usage') {
@@ -668,7 +749,7 @@ export async function POST(req: NextRequest) {
         .delete()
         .eq('id', payload.preset_id);
       if (error) throw error;
-      return NextResponse.json({ ok: true, message: 'Saved preset deleted.' });
+      return NextResponse.json({ ok: true, message: 'Saved group deleted.' });
     }
 
     if (action === 'delete_single_report') {
