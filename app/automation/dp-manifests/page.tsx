@@ -367,13 +367,13 @@ export default function DpMasterManifestsPage() {
   const [trashDpFilter, setTrashDpFilter] = useState<string>('ALL');
   const [restoringId, setRestoringId] = useState<string | null>(null);
 
-  // Integrated Sync Hub State
+  // Integrated Sync Hub State (Default: Scan ALL Manifests on Portal)
   const [syncModeTab, setSyncModeTab] = useState<'smart' | 'validity_only' | 'catalog_only'>(
     'smart'
   );
   const [smartValidityScope, setSmartValidityScope] = useState<
-    'new_and_active' | 'new_only' | 'all'
-  >('new_and_active');
+    'all' | 'new_and_active' | 'new_only'
+  >('all');
   const [scanSiteId, setScanSiteId] = useState<string>('');
   const [scanDpId, setScanDpId] = useState<string>('ALL');
   const [scanBeneficiaryReport, setScanBeneficiaryReport] = useState<string>('');
@@ -419,6 +419,8 @@ export default function DpMasterManifestsPage() {
   const [typeDefaultReportInput, setTypeDefaultReportInput] = useState<string>('');
   const [typeDefaultProdRows, setTypeDefaultProdRows] = useState<TypeDefaultProductItem[]>([]);
   const [typeProductSearch, setTypeProductSearch] = useState<string>('');
+  const [typeAutoSyncOnSave, setTypeAutoSyncOnSave] = useState<boolean>(true);
+  const [typeSyncIncludeInactive, setTypeSyncIncludeInactive] = useState<boolean>(false);
   const [savingTypeRule, setSavingTypeRule] = useState<boolean>(false);
 
   // Interactive Text Extractor (Section B)
@@ -477,7 +479,7 @@ export default function DpMasterManifestsPage() {
 
   const showNotice = (type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
-    setTimeout(() => setNotice(null), 6000);
+    setTimeout(() => setNotice(null), 6500);
   };
 
   useEffect(() => {
@@ -813,6 +815,37 @@ export default function DpMasterManifestsPage() {
     return true;
   };
 
+  // Optional 1-Click Direct Re-Scan for ANY single manifest
+  const handleSyncSingleManifest = async (m: MasterManifest) => {
+    if (!ensureWorkerReady()) return;
+    if (!m.portal_site_id) {
+      showNotice('err', 'This manifest is not linked to a GDT portal yet.');
+      return;
+    }
+    const targetName = (m.portal_manifest_name || m.title || '').trim();
+    if (!targetName) return;
+
+    try {
+      setActiveJobs([]);
+      const res = await callApi('trigger_validity_sync', {
+        site_batches: [
+          {
+            site_id: m.portal_site_id,
+            beneficiary_report_name:
+              m.portal_site_id === scanSiteId ? scanBeneficiaryReport || undefined : undefined,
+            target_manifests: [targetName],
+          },
+        ],
+        target_worker_id: targetWorkerId,
+        show_browser: showBrowser,
+      });
+      setActiveJobIds(res.job_ids || []);
+      showNotice('ok', `Direct GDT validity & progress re-scan queued for "${targetName}"...`);
+    } catch (err: any) {
+      showNotice('err', err.message);
+    }
+  };
+
   const handleTriggerSmartSync = async () => {
     if (!ensureWorkerReady()) return;
     if (!scanSiteId) {
@@ -834,9 +867,9 @@ export default function DpMasterManifestsPage() {
         `Smart Sync started for ${siteNameById(scanSiteId)} (HTML Catalog + ${
           smartValidityScope === 'new_only'
             ? 'New Manifests Only'
-            : smartValidityScope === 'all'
-            ? 'All Manifests'
-            : 'New & Active Manifests'
+            : smartValidityScope === 'new_and_active'
+            ? 'New & Active Manifests'
+            : 'ALL Manifests on Portal'
         }).`
       );
     } catch (err: any) {
@@ -865,7 +898,7 @@ export default function DpMasterManifestsPage() {
   };
 
   const handleTriggerValidityScan = async (
-    scanMode: 'all_or_dp' | 'active_only' | 'selected_checked'
+    scanMode: 'all_or_dp' | 'active_only' | 'recent_expired' | 'selected_checked'
   ) => {
     if (!ensureWorkerReady()) return;
 
@@ -907,6 +940,29 @@ export default function DpMasterManifestsPage() {
 
     if (!scanSiteId) {
       showNotice('err', 'Please select a portal to scan.');
+      return;
+    }
+
+    if (scanMode === 'recent_expired') {
+      try {
+        setActiveJobs([]);
+        const res = await callApi('trigger_validity_sync', {
+          site_id: scanSiteId,
+          filter_dp_id: scanDpId !== 'ALL' ? scanDpId : undefined,
+          scan_preset: 'recent_expired',
+          recent_expired_days: 90,
+          beneficiary_report_name: scanBeneficiaryReport || undefined,
+          target_worker_id: targetWorkerId,
+          show_browser: showBrowser,
+        });
+        setActiveJobIds(res.job_ids || (res.job?.id ? [res.job.id] : []));
+        showNotice(
+          'ok',
+          `Checking ${res.matched_count || ''} expired manifest(s) (last 90 days) for GDT date extensions...`
+        );
+      } catch (err: any) {
+        showNotice('err', err.message);
+      }
       return;
     }
 
@@ -963,7 +1019,7 @@ export default function DpMasterManifestsPage() {
           ? `DP-scoped validity scan started for ${dpNameById(scanDpId)} on ${siteNameById(
               scanSiteId
             )} (${res.matched_count || ''} manifests).`
-          : `Full Page-1 validity scan started for ${siteNameById(scanSiteId)}.`
+          : `Full Page-1 validity scan started for ALL manifests on ${siteNameById(scanSiteId)}.`
       );
     } catch (err: any) {
       showNotice('err', err.message);
@@ -1026,6 +1082,8 @@ export default function DpMasterManifestsPage() {
     setTypeDefaultReportInput('');
     setTypeDefaultProdRows([]);
     setTypeProductSearch('');
+    setTypeAutoSyncOnSave(true);
+    setTypeSyncIncludeInactive(false);
     setSelectedSnippet('');
   };
 
@@ -1044,6 +1102,7 @@ export default function DpMasterManifestsPage() {
         report_column_header: p.report_column_header || '',
       }))
     );
+    setTypeAutoSyncOnSave(true);
     setSelectedSnippet('');
   };
 
@@ -1071,6 +1130,8 @@ export default function DpMasterManifestsPage() {
         default_source_daily_report: typeDefaultReportInput,
         hh_calc_mode: typeHhCalcModeInput,
         default_products: typeDefaultProdRows.map((r) => ({ ...r, qty_per_hh: 1 })),
+        sync_missing_to_manifests: typeAutoSyncOnSave,
+        include_inactive: typeSyncIncludeInactive,
       });
       await fetchData();
       resetTypeRuleForm();
@@ -1784,8 +1845,9 @@ export default function DpMasterManifestsPage() {
                     Integrated Portal Sync Hub (Master Manifests + DP Live Catalog)
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Run Smart Sync to keep both pages synchronized in one click, or run
-                    Validity-Only / Whole HTML Catalog independently.
+                    Smart Sync scans ALL manifests present on the GDT portal by default so every
+                    date extension &amp; target update is captured automatically, or use ↻ Sync on
+                    any individual card.
                   </p>
                 </div>
 
@@ -1836,7 +1898,7 @@ export default function DpMasterManifestsPage() {
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  ⚡ Smart Sync (HTML Catalog + Validity)
+                  ⚡ Smart Sync (HTML Catalog + Full Validity)
                 </button>
                 <button
                   type="button"
@@ -1882,15 +1944,17 @@ export default function DpMasterManifestsPage() {
                   <select
                     value={smartValidityScope}
                     onChange={(e) => setSmartValidityScope(e.target.value as any)}
-                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[240px] cursor-pointer"
+                    className="text-xs font-semibold px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50/40 text-slate-900 min-w-[290px] cursor-pointer"
                   >
+                    <option value="all">
+                      Stage 2: Scan ALL Manifests on Portal (Recommended — Catches All Extensions)
+                    </option>
                     <option value="new_and_active">
-                      Stage 2: New + Active Manifests (Fast &amp; Recommended)
+                      Stage 2: New + Active Manifests Only (Faster)
                     </option>
                     <option value="new_only">
                       Stage 2: New / Unscanned Manifests Only (Fastest)
                     </option>
-                    <option value="all">Stage 2: Full Validity Re-Scan of All Manifests</option>
                   </select>
 
                   <select
@@ -1982,6 +2046,16 @@ export default function DpMasterManifestsPage() {
                     className="text-xs font-bold px-3 py-2 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
                   >
                     Refresh Active ({periodLabel})
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerValidityScan('recent_expired')}
+                    disabled={activeJobIds.length > 0 || !scanSiteId}
+                    title="Re-scan expired manifests (last 90 days) to catch GDT date extensions"
+                    className="text-xs font-bold px-3 py-2 rounded-lg bg-violet-50 text-violet-900 border border-violet-300 hover:bg-violet-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    ↻ Check Expired (90d)
                   </button>
 
                   <button
@@ -2356,7 +2430,7 @@ export default function DpMasterManifestsPage() {
                                     ? m.review_status === 'pending_review'
                                       ? 'bg-amber-50/25'
                                       : 'bg-white'
-                                    : 'bg-slate-50 opacity-80'
+                                    : 'bg-slate-50 opacity-85'
                                 }`}
                               >
                                 <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-4">
@@ -2497,7 +2571,7 @@ export default function DpMasterManifestsPage() {
                                     </div>
                                   </div>
 
-                                  <div className="xl:w-[330px] shrink-0 space-y-2">
+                                  <div className="xl:w-[345px] shrink-0 space-y-2">
                                     <div className="bg-slate-50 border border-slate-200 rounded-xl p-2 space-y-1.5">
                                       <div className="flex items-center justify-between text-[11px]">
                                         <span className="font-bold text-slate-700">
@@ -2541,6 +2615,17 @@ export default function DpMasterManifestsPage() {
                                     </div>
 
                                     <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                      {m.portal_site_id && (
+                                        <button
+                                          type="button"
+                                          disabled={activeJobIds.length > 0}
+                                          onClick={() => handleSyncSingleManifest(m)}
+                                          title="Optional: Re-scan this specific manifest on GDT right now"
+                                          className="text-xs font-bold px-2.5 py-1.5 rounded-lg bg-cyan-50 text-cyan-900 border border-cyan-300 hover:bg-cyan-100 disabled:opacity-45 cursor-pointer"
+                                        >
+                                          ↻ Sync
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         onClick={() => openEditModal(m)}
@@ -2609,7 +2694,8 @@ export default function DpMasterManifestsPage() {
                 </h2>
                 <p className="text-xs text-indigo-800 mt-0.5">
                   Configure Camp → DP mapping, Manifest Type rules, Default HH Calculation modes,
-                  and Name-Keyword Auto-Product rules below.
+                  and Name-Keyword Auto-Product rules below. Adding a new product to any Type now
+                  auto-syncs safely to all matching manifests!
                 </p>
               </div>
               <button
@@ -2621,7 +2707,7 @@ export default function DpMasterManifestsPage() {
               </button>
             </div>
 
-            {/* Section A: Universal Camp -> DP Routing (Dynamic Add / Edit / Delete) */}
+            {/* Section A: Universal Camp -> DP Routing */}
             <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
               <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -2729,7 +2815,6 @@ export default function DpMasterManifestsPage() {
                 })}
               </div>
 
-              {/* Dynamic Bottom "+ Add New Camp" Bar & Inline Form */}
               <div className="p-3 bg-slate-50 border-t border-slate-200">
                 {!showAddCampForm ? (
                   <button
@@ -3009,7 +3094,6 @@ export default function DpMasterManifestsPage() {
                       </select>
                     </div>
 
-                    {/* Default Manifest Total HH Calculation Rule */}
                     <div className="md:col-span-2 p-3 rounded-xl bg-teal-50/60 border border-teal-200 space-y-1.5">
                       <label className="block font-extrabold text-teal-950">
                         Default Manifest Total HH Rule (Daily Distribution Report) *
@@ -3285,6 +3369,33 @@ export default function DpMasterManifestsPage() {
                     )}
                   </div>
 
+                  {/* Additive Auto-Sync Checkbox Box */}
+                  <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-1.5">
+                    <label className="flex items-start gap-2 font-bold text-emerald-950 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={typeAutoSyncOnSave}
+                        onChange={(e) => setTypeAutoSyncOnSave(e.target.checked)}
+                        className="mt-0.5 accent-emerald-600"
+                      />
+                      <span>
+                        ⚡ Auto-sync missing default products to all matching manifests immediately
+                        (Additive Safe Merge — keeps existing products &amp; reports intact)
+                      </span>
+                    </label>
+                    {typeAutoSyncOnSave && (
+                      <label className="flex items-center gap-2 pl-5 text-[11px] font-semibold text-emerald-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={typeSyncIncludeInactive}
+                          onChange={(e) => setTypeSyncIncludeInactive(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span>Also add missing products to Inactive / Expired manifests</span>
+                      </label>
+                    )}
+                  </div>
+
                   <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                     {editingTypeId && (
                       <button
@@ -3301,9 +3412,9 @@ export default function DpMasterManifestsPage() {
                       className="px-5 py-2 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
                     >
                       {savingTypeRule
-                        ? 'Saving...'
+                        ? 'Saving & Syncing...'
                         : editingTypeId
-                        ? 'Update Type Rule & Defaults'
+                        ? 'Update Type Rule & Sync Defaults'
                         : 'Save New Type Rule'}
                     </button>
                   </div>
@@ -3370,7 +3481,7 @@ export default function DpMasterManifestsPage() {
           />
         )}
 
-        {/* TAB 5: RECYCLE BIN (SOFT-DELETED MANIFESTS + 1-CLICK RESTORE + USAGE GUARD) */}
+        {/* TAB 5: RECYCLE BIN */}
         {activeWorkspaceTab === 'recycle_bin' && (
           <div className="space-y-4">
             <div className="bg-gradient-to-r from-rose-50 via-red-50 to-amber-50 border-2 border-rose-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
@@ -3558,8 +3669,8 @@ export default function DpMasterManifestsPage() {
                   Apply Universal Auto-Routing Rules Globally
                 </h3>
                 <p className="text-xs text-indigo-800 mt-0.5">
-                  Applies Camp → DP, Manifest Types, Type Defaults &amp; Name-Keyword Product Rules
-                  globally
+                  Uses Additive Smart Merge — safely adds newly added Type Default &amp; Keyword
+                  Products to ALL matching manifests (including Approved ones!)
                 </p>
               </div>
               <button
@@ -3588,11 +3699,12 @@ export default function DpMasterManifestsPage() {
                   />
                   <div>
                     <div className="font-bold text-slate-900">
-                      Safe Fill Missing Only (Recommended)
+                      Safe Fill Missing &amp; Additive Product Merge (Recommended)
                     </div>
                     <p className="text-slate-600 mt-0.5">
-                      Fills empty Camp, DP, Manifest Type, attaches Default &amp; Keyword-matched
-                      Products, and maps Unassigned links in DP Live Catalog.
+                      Fills empty Camp, DP, Manifest Type, and safely appends any missing Default
+                      &amp; Keyword-matched Products to all matching manifests (even if they already
+                      have other products or are Approved) without deleting existing items.
                     </p>
                   </div>
                 </div>
@@ -3615,11 +3727,12 @@ export default function DpMasterManifestsPage() {
                   />
                   <div>
                     <div className="font-bold text-slate-900">
-                      Re-Sync All Pending Review &amp; Live Catalog Links
+                      Re-Sync Pending Metadata + Merge Missing Products Everywhere
                     </div>
                     <p className="text-slate-600 mt-0.5">
-                      Re-evaluates Camp, DP, Manifest Type, Category &amp; Keyword Products on
-                      unapproved manifests. Approved manifests keep manual overrides.
+                      Re-evaluates Camp, DP, Type &amp; Category on Pending manifests, keeps manual
+                      metadata overrides on Approved manifests, and still merges missing Type
+                      Default &amp; Keyword Products across all matching manifests.
                     </p>
                   </div>
                 </div>

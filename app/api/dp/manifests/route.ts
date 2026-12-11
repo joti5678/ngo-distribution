@@ -26,6 +26,16 @@ function getTodayDhakaIso(): string {
   }
 }
 
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = (isoDate || '').split('-').map(Number);
+  if (!y || !m || !d) return isoDate;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    dt.getUTCDate()
+  ).padStart(2, '0')}`;
+}
+
 function normalizeWorkers(rows: any[]) {
   const now = Date.now();
   return (rows || []).map((w) => {
@@ -191,6 +201,152 @@ function matchManifestTypeUniversal(
     if (lower.includes(p.keyword)) return p.typeRow;
   }
   return null;
+}
+
+/**
+ * Non-destructive Additive Merge:
+ * Inserts any missing default products from a Manifest Type into matching non-deleted manifests
+ * (works even if the manifest already has other products or is Approved), and aligns sort_order
+ * without deleting existing items or touching distributed_qty.
+ */
+async function syncMissingTypeDefaultsToManifests(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  options: {
+    typeId: string;
+    typeName: string;
+    defaultCategory?: string | null;
+    includeInactive?: boolean;
+  }
+) {
+  const [{ data: defProds, error: defErr }, { data: matchingManifests, error: mErr }] =
+    await Promise.all([
+      supabase
+        .from('manifest_type_default_products')
+        .select('*')
+        .eq('manifest_type_id', options.typeId)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('manifests')
+        .select('id, valid_from, valid_to, status_override, is_active, report_category, target_total')
+        .is('deleted_at', null)
+        .ilike('manifest_type', options.typeName),
+    ]);
+
+  if (defErr) throw defErr;
+  if (mErr) throw mErr;
+  if (!defProds || defProds.length === 0 || !matchingManifests || matchingManifests.length === 0) {
+    return { manifestsUpdated: 0, productsAdded: 0, skippedInactive: 0 };
+  }
+
+  const targetManifests: any[] = [];
+  let skippedInactive = 0;
+
+  for (const m of matchingManifests) {
+    const isActiveNow = computeIsActive(
+      m.valid_from,
+      m.valid_to,
+      m.status_override,
+      Boolean(m.is_active)
+    );
+    if (!options.includeInactive && !isActiveNow) {
+      skippedInactive += 1;
+      continue;
+    }
+    targetManifests.push(m);
+  }
+
+  if (targetManifests.length === 0) {
+    return { manifestsUpdated: 0, productsAdded: 0, skippedInactive };
+  }
+
+  const targetIds = targetManifests.map((m) => m.id);
+  const existingItems: any[] = [];
+  for (let i = 0; i < targetIds.length; i += 100) {
+    const chunk = targetIds.slice(i, i + 100);
+    const { data: rows } = await supabase
+      .from('manifest_items')
+      .select('id, manifest_id, product_id, sort_order, report_column_header')
+      .in('manifest_id', chunk);
+    if (rows) existingItems.push(...rows);
+  }
+
+  const existingByManifest = new Map<string, Map<string, any>>();
+  for (const it of existingItems) {
+    if (!existingByManifest.has(it.manifest_id)) {
+      existingByManifest.set(it.manifest_id, new Map());
+    }
+    existingByManifest.get(it.manifest_id)!.set(String(it.product_id), it);
+  }
+
+  let manifestsUpdated = 0;
+  let productsAdded = 0;
+
+  for (const m of targetManifests) {
+    const prodMap = existingByManifest.get(m.id) || new Map<string, any>();
+    const finalCategory = m.report_category || options.defaultCategory || 'manual_only';
+    const rowsToInsert: any[] = [];
+    let anyChangeForManifest = false;
+
+    for (let idx = 0; idx < defProds.length; idx++) {
+      const dp = defProds[idx];
+      if (!dp.product_id) continue;
+      const desiredSort = idx + 1;
+      const existing = prodMap.get(String(dp.product_id));
+
+      if (!existing) {
+        rowsToInsert.push({
+          manifest_id: m.id,
+          product_id: dp.product_id,
+          qty_per_hh: Number(dp.qty_per_hh) > 0 ? Number(dp.qty_per_hh) : 1,
+          report_column_header: dp.report_column_header || null,
+          target_qty:
+            finalCategory === 'column_mapped'
+              ? 0
+              : Math.round((Number(m.target_total) || 0) * (Number(dp.qty_per_hh) || 1)),
+          distributed_qty: 0,
+          sort_order: desiredSort,
+        });
+      } else {
+        const updatePatch: Record<string, any> = {};
+        if (Number(existing.sort_order) !== desiredSort) {
+          updatePatch.sort_order = desiredSort;
+        }
+        if (!existing.report_column_header && dp.report_column_header) {
+          updatePatch.report_column_header = dp.report_column_header;
+        }
+        if (Object.keys(updatePatch).length > 0) {
+          await supabase.from('manifest_items').update(updatePatch).eq('id', existing.id);
+        }
+      }
+    }
+
+    const defProdIdSet = new Set(defProds.map((d: any) => String(d.product_id)));
+    let extraSort = defProds.length + 1;
+    for (const [pid, exItem] of prodMap.entries()) {
+      if (!defProdIdSet.has(pid)) {
+        if (Number(exItem.sort_order) < extraSort) {
+          await supabase
+            .from('manifest_items')
+            .update({ sort_order: extraSort })
+            .eq('id', exItem.id);
+        }
+        extraSort += 1;
+      }
+    }
+
+    if (rowsToInsert.length > 0) {
+      const { error: insErr } = await supabase.from('manifest_items').insert(rowsToInsert);
+      if (insErr) throw insErr;
+      productsAdded += rowsToInsert.length;
+      anyChangeForManifest = true;
+    }
+
+    if (anyChangeForManifest) {
+      manifestsUpdated += 1;
+    }
+  }
+
+  return { manifestsUpdated, productsAdded, skippedInactive };
 }
 
 async function runProductKeywordAutoAttach(
@@ -575,7 +731,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Delete access unlocked.' });
     }
 
-    // 1A. Trigger Integrated Smart Sync
+    // 1A. Trigger Integrated Smart Sync (Default: 'all' — scans ALL manifests present on GDT portal)
     if (action === 'trigger_smart_sync') {
       const {
         site_id,
@@ -590,7 +746,7 @@ export async function POST(req: NextRequest) {
       }
       const cleanScope = ['new_only', 'new_and_active', 'all'].includes(validity_scope)
         ? validity_scope
-        : 'new_and_active';
+        : 'all';
       const cleanTargetWorker = sanitizeTargetWorkerId(target_worker_id);
 
       const { data: createdJob, error } = await supabase
@@ -616,7 +772,7 @@ export async function POST(req: NextRequest) {
         ok: true,
         job: createdJob,
         job_ids: createdJob?.id ? [createdJob.id] : [],
-        message: 'Integrated Smart Sync started (HTML Catalog + Validity & Target Update).',
+        message: 'Integrated Smart Sync started (HTML Catalog + Full Portal Validity & Target Update).',
       });
     }
 
@@ -660,6 +816,8 @@ export async function POST(req: NextRequest) {
         beneficiary_report_name,
         target_manifests,
         filter_dp_id,
+        scan_preset,
+        recent_expired_days,
         site_batches,
         target_worker_id,
         show_browser,
@@ -725,6 +883,70 @@ export async function POST(req: NextRequest) {
         Array.isArray(target_manifests) && target_manifests.length > 0
           ? target_manifests
           : undefined;
+
+      if (
+        !resolvedTargets &&
+        (scan_preset === 'recent_expired' || scan_preset === 'active_and_recent_expired')
+      ) {
+        const lookbackDays = Math.min(365, Math.max(7, Number(recent_expired_days) || 90));
+        const todayIso = getTodayDhakaIso();
+        const cutoffIso = shiftIsoDate(todayIso, -lookbackDays);
+
+        let q = supabase
+          .from('manifests')
+          .select(
+            'portal_manifest_name, title, distribution_point_id, valid_from, valid_to, status_override, is_active'
+          )
+          .eq('portal_site_id', site_id)
+          .is('deleted_at', null);
+
+        if (filter_dp_id && filter_dp_id !== 'ALL') {
+          q = q.eq('distribution_point_id', filter_dp_id);
+        }
+
+        const { data: siteManifests } = await q;
+        const matchedNames = new Set<string>();
+
+        for (const m of siteManifests || []) {
+          if (m.status_override === 'force_inactive') continue;
+          const name = (m.portal_manifest_name || m.title || '').trim();
+          if (!name) continue;
+
+          const isActiveNow = computeIsActive(
+            m.valid_from,
+            m.valid_to,
+            m.status_override,
+            Boolean(m.is_active),
+            todayIso
+          );
+          const isRecentExpired = Boolean(
+            !isActiveNow && m.valid_to && m.valid_to >= cutoffIso && m.valid_to < todayIso
+          );
+
+          if (scan_preset === 'recent_expired' && isRecentExpired) {
+            matchedNames.add(name);
+          } else if (
+            scan_preset === 'active_and_recent_expired' &&
+            (isActiveNow || isRecentExpired)
+          ) {
+            matchedNames.add(name);
+          }
+        }
+
+        if (matchedNames.size === 0) {
+          return NextResponse.json(
+            {
+              error:
+                scan_preset === 'recent_expired'
+                  ? `No manifests expired within the last ${lookbackDays} days were found for this portal/DP.`
+                  : 'No active or recently expired manifests found for this portal/DP.',
+            },
+            { status: 400 }
+          );
+        }
+
+        resolvedTargets = Array.from(matchedNames);
+      }
 
       if (!resolvedTargets && filter_dp_id && filter_dp_id !== 'ALL') {
         const [
@@ -981,7 +1203,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Camp removed from routing rules.' });
     }
 
-    // 3. Save or Create Manifest Type Routing Rule + HH Rule + Default Products
+    // 3. Save or Create Manifest Type Routing Rule + HH Rule + Default Products (+ Auto-Sync Missing Products!)
     if (action === 'save_manifest_type_rule') {
       const {
         id,
@@ -991,6 +1213,8 @@ export async function POST(req: NextRequest) {
         default_source_daily_report,
         hh_calc_mode,
         default_products,
+        sync_missing_to_manifests,
+        include_inactive,
       } = payload || {};
 
       const cleanName = String(name || '').trim();
@@ -1095,12 +1319,30 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      let syncSummary = { manifestsUpdated: 0, productsAdded: 0, skippedInactive: 0 };
+      if (typeId && sync_missing_to_manifests !== false) {
+        syncSummary = await syncMissingTypeDefaultsToManifests(supabase, {
+          typeId,
+          typeName: cleanName,
+          defaultCategory: cleanCategory,
+          includeInactive: Boolean(include_inactive),
+        });
+      }
+
+      const syncPart =
+        syncSummary.productsAdded > 0
+          ? ` Auto-synced +${syncSummary.productsAdded} missing product(s) across ${syncSummary.manifestsUpdated} manifest(s)!`
+          : '';
+
       return NextResponse.json({
         ok: true,
         manifest_type_id: typeId,
-        message: cascadedManifests
-          ? 'Manifest Type rule & HH mode saved (existing manifests auto-updated to new type name).'
-          : 'Manifest Type routing rule, HH mode & default products saved.',
+        sync_summary: syncSummary,
+        message: `${
+          cascadedManifests
+            ? 'Manifest Type rule & HH mode saved (existing manifests auto-updated to new type name).'
+            : 'Manifest Type routing rule, HH mode & default products saved.'
+        }${syncPart}`,
       });
     }
 
@@ -1235,7 +1477,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4E. Drag & Drop Re-Route a Manifest to Another Category (Tab 3)
+    // 4E. Drag & Drop Re-Route a Manifest to Another Category (Tab 3 — Additive Product Merge!)
     if (action === 'move_manifest_category') {
       const { manifest_id, target_type_name } = payload || {};
       if (!manifest_id) {
@@ -1281,10 +1523,10 @@ export async function POST(req: NextRequest) {
 
       let addedDefaults = 0;
       if (targetTypeRow?.id) {
-        const [{ count: existingCount }, { data: defProds }] = await Promise.all([
+        const [{ data: existingRows }, { data: defProds }] = await Promise.all([
           supabase
             .from('manifest_items')
-            .select('id', { count: 'exact', head: true })
+            .select('id, product_id, sort_order')
             .eq('manifest_id', manifest_id),
           supabase
             .from('manifest_type_default_products')
@@ -1293,16 +1535,27 @@ export async function POST(req: NextRequest) {
             .order('sort_order', { ascending: true }),
         ]);
 
-        if ((existingCount || 0) === 0 && defProds && defProds.length > 0) {
-          const rowsToInsert = defProds.map((dp: any, idx: number) => ({
-            manifest_id,
-            product_id: dp.product_id,
-            qty_per_hh: Number(dp.qty_per_hh) > 0 ? Number(dp.qty_per_hh) : 1,
-            report_column_header: dp.report_column_header || null,
-            target_qty: 0,
-            distributed_qty: 0,
-            sort_order: idx + 1,
-          }));
+        const existingProdIds = new Set(
+          (existingRows || []).map((r: any) => String(r.product_id))
+        );
+        const missingDefs = (defProds || []).filter(
+          (dp: any) => dp.product_id && !existingProdIds.has(String(dp.product_id))
+        );
+
+        if (missingDefs.length > 0) {
+          let nextSort = (existingRows || []).length;
+          const rowsToInsert = missingDefs.map((dp: any) => {
+            nextSort += 1;
+            return {
+              manifest_id,
+              product_id: dp.product_id,
+              qty_per_hh: Number(dp.qty_per_hh) > 0 ? Number(dp.qty_per_hh) : 1,
+              report_column_header: dp.report_column_header || null,
+              target_qty: 0,
+              distributed_qty: 0,
+              sort_order: Number(dp.sort_order) || nextSort,
+            };
+          });
           const { error: insErr } = await supabase.from('manifest_items').insert(rowsToInsert);
           if (!insErr) addedDefaults = rowsToInsert.length;
         }
@@ -1312,7 +1565,7 @@ export async function POST(req: NextRequest) {
         ok: true,
         message: cleanTargetType
           ? `Moved to "${patch.manifest_type}"${
-              addedDefaults > 0 ? ` (+${addedDefaults} default product(s) added)` : ''
+              addedDefaults > 0 ? ` (+${addedDefaults} missing default product(s) added)` : ''
             }.`
           : 'Moved to Uncategorized.',
       });
@@ -1403,13 +1656,18 @@ export async function POST(req: NextRequest) {
           .select('*')
           .order('sort_order', { ascending: true }),
         supabase.from('manifests').select('*').is('deleted_at', null),
-        supabase.from('manifest_items').select('id, manifest_id'),
+        supabase
+          .from('manifest_items')
+          .select('id, manifest_id, product_id, sort_order, report_column_header'),
         supabase.from('gdt_report_manifests').select('id, manifest_name, camp_id'),
       ]);
 
-      const itemCountByManifest = new Map<string, number>();
+      const existingItemsByManifest = new Map<string, Map<string, any>>();
       for (const it of existingItems || []) {
-        itemCountByManifest.set(it.manifest_id, (itemCountByManifest.get(it.manifest_id) || 0) + 1);
+        if (!existingItemsByManifest.has(it.manifest_id)) {
+          existingItemsByManifest.set(it.manifest_id, new Map());
+        }
+        existingItemsByManifest.get(it.manifest_id)!.set(String(it.product_id), it);
       }
 
       const defaultsByTypeId = new Map<string, any[]>();
@@ -1421,7 +1679,8 @@ export async function POST(req: NextRequest) {
 
       let updatedCampDp = 0;
       let updatedType = 0;
-      let populatedProducts = 0;
+      let populatedProductsManifests = 0;
+      let addedDefaultProductRows = 0;
       let updatedCatalogLinks = 0;
 
       for (const m of allManifests || []) {
@@ -1432,7 +1691,6 @@ export async function POST(req: NextRequest) {
           Boolean(m.is_active)
         );
         if (!includeInactive && !isActiveNow) continue;
-        if (mode === 'resync_pending' && m.review_status === 'approved') continue;
 
         const text = m.portal_manifest_name || m.title || '';
         const matchedCamp = matchCampUniversal(text, camps || []);
@@ -1443,7 +1701,9 @@ export async function POST(req: NextRequest) {
         let campOrDpChanged = false;
         let typeChanged = false;
 
-        if (mode === 'resync_pending') {
+        const allowMetadataOverwrite = mode === 'resync_pending' && m.review_status !== 'approved';
+
+        if (allowMetadataOverwrite) {
           if (matchedCamp && m.camp_id !== matchedCamp.id) {
             patch.camp_id = matchedCamp.id;
             campOrDpChanged = true;
@@ -1502,36 +1762,65 @@ export async function POST(req: NextRequest) {
           if (typeChanged) updatedType++;
         }
 
-        const finalTypeName = patch.manifest_type || m.manifest_type;
+        const finalTypeName = String(patch.manifest_type || m.manifest_type || '').trim();
         const resolvedTypeRow =
-          matchedType ||
           (types || []).find(
-            (t) => finalTypeName && t.name.toLowerCase() === String(finalTypeName).toLowerCase()
-          );
+            (t) => finalTypeName && t.name.toLowerCase() === finalTypeName.toLowerCase()
+          ) || matchedType;
 
-        const existingItemCount = itemCountByManifest.get(m.id) || 0;
-        if (resolvedTypeRow && existingItemCount === 0) {
+        if (resolvedTypeRow) {
           const defProds = defaultsByTypeId.get(resolvedTypeRow.id) || [];
           if (defProds.length > 0) {
+            const prodMap = existingItemsByManifest.get(m.id) || new Map<string, any>();
             const finalCategory =
               patch.report_category || m.report_category || resolvedTypeRow.default_report_category;
-            const rowsToInsert = defProds.map((dp, idx) => ({
-              manifest_id: m.id,
-              product_id: dp.product_id,
-              qty_per_hh: Number(dp.qty_per_hh) > 0 ? Number(dp.qty_per_hh) : 1,
-              report_column_header: dp.report_column_header || null,
-              target_qty:
-                finalCategory === 'column_mapped'
-                  ? 0
-                  : Math.round((m.target_total || 0) * (Number(dp.qty_per_hh) || 1)),
-              distributed_qty: 0,
-              sort_order: idx + 1,
-            }));
-            const { error: insProdErr } = await supabase
-              .from('manifest_items')
-              .insert(rowsToInsert);
-            if (!insProdErr) {
-              populatedProducts++;
+
+            const rowsToInsert: any[] = [];
+            for (let idx = 0; idx < defProds.length; idx++) {
+              const dp = defProds[idx];
+              if (!dp.product_id) continue;
+              const desiredSort = idx + 1;
+              const existingItem = prodMap.get(String(dp.product_id));
+
+              if (!existingItem) {
+                rowsToInsert.push({
+                  manifest_id: m.id,
+                  product_id: dp.product_id,
+                  qty_per_hh: Number(dp.qty_per_hh) > 0 ? Number(dp.qty_per_hh) : 1,
+                  report_column_header: dp.report_column_header || null,
+                  target_qty:
+                    finalCategory === 'column_mapped'
+                      ? 0
+                      : Math.round((Number(m.target_total) || 0) * (Number(dp.qty_per_hh) || 1)),
+                  distributed_qty: 0,
+                  sort_order: desiredSort,
+                });
+              } else {
+                const itemPatch: Record<string, any> = {};
+                if (Number(existingItem.sort_order) !== desiredSort) {
+                  itemPatch.sort_order = desiredSort;
+                }
+                if (!existingItem.report_column_header && dp.report_column_header) {
+                  itemPatch.report_column_header = dp.report_column_header;
+                }
+                if (Object.keys(itemPatch).length > 0) {
+                  await supabase.from('manifest_items').update(itemPatch).eq('id', existingItem.id);
+                }
+              }
+            }
+
+            if (rowsToInsert.length > 0) {
+              const { error: insProdErr } = await supabase
+                .from('manifest_items')
+                .insert(rowsToInsert);
+              if (!insProdErr) {
+                populatedProductsManifests++;
+                addedDefaultProductRows += rowsToInsert.length;
+                for (const r of rowsToInsert) {
+                  prodMap.set(String(r.product_id), r);
+                }
+                existingItemsByManifest.set(m.id, prodMap);
+              }
             }
           }
         }
@@ -1558,13 +1847,14 @@ export async function POST(req: NextRequest) {
         summary: {
           updatedCampDp,
           updatedType: updatedType + kwProdRes.manifestsRouted,
-          populatedProducts,
+          populatedProducts: populatedProductsManifests,
+          addedDefaultProductRows,
           updatedCatalogLinks,
           keywordProductsAttached: kwProdRes.productsAttached,
         },
         message: `Universal rules applied! Camp/DP: ${updatedCampDp}, Types: ${
           updatedType + kwProdRes.manifestsRouted
-        }, Type Defaults: ${populatedProducts}, Keyword Products: +${
+        }, Type Default Products: +${addedDefaultProductRows} (across ${populatedProductsManifests} manifests), Keyword Products: +${
           kwProdRes.productsAttached
         }, Live Catalog: ${updatedCatalogLinks}.`,
       });
@@ -1895,7 +2185,6 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Manifest not found.' }, { status: 404 });
       }
 
-      // Usage Guard: ১টিও সাবমিট করা রিপোর্ট থাকলে হার্ড-ডিলিট সম্পূর্ণ ব্লক
       const { count: submittedLines, error: cntErr } = await supabase
         .from('distribution_items')
         .select('id', { count: 'exact', head: true })

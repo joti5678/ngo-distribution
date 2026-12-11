@@ -514,7 +514,8 @@ export default function UserDailyDistributionReportPage() {
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
   const [savedDrafts, setSavedDrafts] = useState<SavedDraftRow[]>([]);
 
-  // Workspace Selection (GMT+6 তারিখ)
+  // Workspace Selection (GMT+6 তারিখ ও URL Query Support)
+  const preferredDpIdRef = useRef<string>('');
   const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
@@ -523,7 +524,7 @@ export default function UserDailyDistributionReportPage() {
   // Loaded Previous Report Editing Mode
   const [loadedDist, setLoadedDist] = useState<HistoryDistributionRecord | null>(null);
 
-  // Unified Draft State (সবসময় LPG + NFI দুটোই থাকে, streamFilter শুধু ভিউ ফিল্টার করে)
+  // Unified Draft State
   const [draftBlocks, setDraftBlocks] = useState<DraftManifestBlock[]>([]);
   const [draftInitializedKey, setDraftInitializedKey] = useState<string>('');
   const [manualAddManifestId, setManualAddManifestId] = useState<string>('');
@@ -576,7 +577,17 @@ export default function UserDailyDistributionReportPage() {
   }, []);
 
   useEffect(() => {
-    setReportDate((prev) => prev || getTodayGmt6());
+    let initialDate = getTodayGmt6();
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const qDp = (sp.get('dpId') || '').trim();
+      const qDate = (sp.get('date') || '').trim();
+      if (qDp) preferredDpIdRef.current = qDp;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(qDate)) initialDate = qDate;
+    } catch {
+      // ignore
+    }
+    setReportDate((prev) => prev || initialDate);
   }, []);
 
   const fetchData = useCallback(
@@ -624,9 +635,15 @@ export default function UserDailyDistributionReportPage() {
         if (allowedDps.length === 0) {
           setSelectedDpId('');
         } else {
-          setSelectedDpId((prev) =>
-            prev && allowedDps.some((d) => d.id === prev) ? prev : allowedDps[0].id
-          );
+          setSelectedDpId((prev) => {
+            if (prev && allowedDps.some((d) => d.id === prev)) return prev;
+            const pref = preferredDpIdRef.current;
+            if (pref && allowedDps.some((d) => d.id === pref)) {
+              preferredDpIdRef.current = '';
+              return pref;
+            }
+            return allowedDps[0].id;
+          });
         }
       } catch (err: any) {
         showNotice('err', err.message || 'Failed to load data.');
@@ -784,7 +801,6 @@ export default function UserDailyDistributionReportPage() {
       autosaveTimerRef.current = null;
     }
 
-    // ১. ড্রাফট খোঁজা (Cloud DB + LocalStorage)
     let chosenDraftPayload: SavedDraftPayload | null = null;
     let chosenDraftRemarks = '';
     let chosenMeta: { source: 'cloud' | 'local'; savedAtText: string; savedByName: string } | null =
@@ -864,7 +880,6 @@ export default function UserDailyDistributionReportPage() {
         .filter((it) => it.manifest_id === m.id)
         .sort((a, b) => (Number(a.sort_order) || 999) - (Number(b.sort_order) || 999));
 
-      // অগ্রাধিকার ১: ড্রাফট থাকলে ড্রাফটের ডেটাই লোড হবে (GDT ওভাররাইট করবে না)
       if (hasDraft) {
         const savedM = draftOverlayMap[m.id];
         const savedProds = savedM?.products || [];
@@ -932,7 +947,6 @@ export default function UserDailyDistributionReportPage() {
         };
       }
 
-      // অগ্রাধিকার ২: কোনো ড্রাফট না থাকলে আগের মতোই GDT লাইভ ডেটা প্রি-ফিল (অটো-ড্রাফট সেভ হবে না)
       const matchedLive = findLatestLiveResult(
         liveResults,
         reportDate,
@@ -986,7 +1000,6 @@ export default function UserDailyDistributionReportPage() {
         };
       }
 
-      // অগ্রাধিকার ৩: খালি ড্রাফট
       const prodLines: DraftProductLine[] = rules.map((r, idx) => ({
         key: `${m.id}_${r.product_id}_${idx}`,
         product_id: r.product_id,
@@ -1103,11 +1116,10 @@ export default function UserDailyDistributionReportPage() {
     [loadedDist, selectedDpId, reportDate, authUserName, callApi, showNotice]
   );
 
-  // Debounced Auto-Save (শুধুমাত্র ইউজার টাইপ/পরিবর্তন করলে — GDT প্রি-ফিল থেকে নয়)
+  // Debounced Auto-Save
   useEffect(() => {
     if (!isUserDirty || loadedDist || !selectedDpId || !reportDate) return;
 
-    // ব্রাউজার ক্র্যাশ/অফলাইন সুরক্ষার জন্য তাৎক্ষণিক লোকাল ব্যাকআপ
     const payloadData = serializeBlocksToDraftPayload(draftBlocks);
     writeLocalDraft({
       distribution_point_id: selectedDpId,
@@ -1126,7 +1138,16 @@ export default function UserDailyDistributionReportPage() {
     return () => {
       if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
     };
-  }, [draftBlocks, remarks, isUserDirty, loadedDist, selectedDpId, reportDate, authUserName, persistDraftNow]);
+  }, [
+    draftBlocks,
+    remarks,
+    isUserDirty,
+    loadedDist,
+    selectedDpId,
+    reportDate,
+    authUserName,
+    persistDraftNow,
+  ]);
 
   // Discard Saved Draft (Cloud + Local) & Restore Fresh / GDT State
   const handleDiscardDraft = async () => {
@@ -1365,6 +1386,13 @@ export default function UserDailyDistributionReportPage() {
     showNotice('ok', 'Switched back to New Report Draft mode.');
   };
 
+  const handleManualRefresh = () => {
+    if (!isUserDirty && !loadedDist) {
+      setDraftInitializedKey('');
+    }
+    fetchData(reportDate, historyLimit);
+  };
+
   const currentContextKey = computeContextKey(selectedDpId, reportDate);
 
   useEffect(() => {
@@ -1381,7 +1409,7 @@ export default function UserDailyDistributionReportPage() {
     }
   }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, savedDrafts]);
 
-  // Input Handlers (সব ইউজার এডিটে isUserDirty = true হবে এবং অটো-HH আপডেট হবে)
+  // Input Handlers
   const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
     const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
@@ -1840,7 +1868,6 @@ export default function UserDailyDistributionReportPage() {
         (statusMsg) => setSubmitStatusText(statusMsg)
       );
 
-      // সাবমিশন সফল -> লোকাল ড্রাফটও ক্লিয়ার করা
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
@@ -2209,7 +2236,7 @@ export default function UserDailyDistributionReportPage() {
               )}
               <button
                 type="button"
-                onClick={() => fetchData(reportDate, historyLimit)}
+                onClick={handleManualRefresh}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold border border-slate-200 transition cursor-pointer"
               >
                 <RefreshCw size={12} />
@@ -2943,7 +2970,7 @@ export default function UserDailyDistributionReportPage() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => fetchData(reportDate, historyLimit)}
+                        onClick={handleManualRefresh}
                         className="text-[11px] font-bold text-indigo-600 hover:underline shrink-0 cursor-pointer"
                       >
                         Refresh
@@ -3039,7 +3066,7 @@ export default function UserDailyDistributionReportPage() {
               isLoadingMore={isLoadingMoreHistory}
               lockedDpId={selectedDpId}
               onLoadMore={handleLoadMoreHistory}
-              onRefresh={() => fetchData(reportDate, historyLimit)}
+              onRefresh={handleManualRefresh}
               onLoadForFullEdit={handleLoadPreviousReport}
               onEditSave={handleHistoryEditSave}
               onDeleteConfirm={handleHistoryDeleteConfirm}

@@ -180,9 +180,11 @@ export async function GET(req: NextRequest) {
       .order('name', { ascending: true });
     if (hasDpScope) dpsQuery = dpsQuery.in('id', scopedDpIds);
 
+    // Recycle Bin-এ থাকা সফট-ডিলিটেড ম্যানিফেস্ট বাদ দিয়ে শুধু অ্যাক্টিভ রেকর্ড লোড
     let manifestsQuery = supabase
       .from('manifests')
       .select('*')
+      .is('deleted_at', null)
       .order('sort_order', { ascending: true })
       .order('created_at', { ascending: false });
     if (hasDpScope) manifestsQuery = manifestsQuery.in('distribution_point_id', scopedDpIds);

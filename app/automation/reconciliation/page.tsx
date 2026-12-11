@@ -1,156 +1,224 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
-  StyledExcelColumn,
-  exportStyledExcelWorkbook,
-} from '@/lib/styledExcel';
-import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  ArrowUpDown,
+  Calculator,
   CheckCircle2,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   FileText,
+  Layers,
   Loader2,
-  RefreshCw,
+  Play,
   Scale,
   Search,
+  Settings,
   XCircle,
 } from 'lucide-react';
+import {
+  ColumnGroupId,
+  GROUP_META,
+  PartnerLite,
+  ReconciliationColumnDef,
+  ReconciliationRow,
+  ReportSettingsConfig,
+  SavedPresetRecord,
+  UnifiedWhOption,
+  buildAllColumnDefs,
+  computeRowAllNumericValues,
+  exportReconciliationExcel,
+  exportReconciliationPdf,
+  formatDisplayDate,
+  formatNumericDisplay,
+  getStatusLabel,
+} from './components/exportUtils';
+import {
+  ActionSuccessModal,
+  ReportSettingsModal,
+  RowAuditModal,
+  SuccessPopupInfo,
+} from './components/ReportSettingsModal';
 
-interface WarehouseOption {
-  id: string;
-  name: string;
-  code: string | null;
+const LOCAL_PRESETS_KEY = 'wh_reconciliation_presets_v1';
+
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = String(isoDate || '').split('-').map(Number);
+  if (!y || !m || !d) return isoDate;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    dt.getUTCDate()
+  ).padStart(2, '0')}`;
 }
 
-interface ReconciliationRow {
-  wh_id: string;
-  wh_name: string;
-  donor_code: string;
-  product_id: string;
-  product_name: string;
-  product_code: string;
-  product_type: string;
-  unit: string;
-  our_stock: number;
-  donor_stock: number | null;
-  difference: number;
-  status: 'MATCHED' | 'MISMATCH' | 'MISSING_IN_CUBOID' | string;
-  fetch_date: string | null;
+function getPreviousMonthRange(todayIso: string): { from: string; to: string } {
+  const [y, m] = String(todayIso || '').split('-').map(Number);
+  if (!y || !m) return { from: todayIso, to: todayIso };
+  const firstPrev = new Date(Date.UTC(y, m - 2, 1));
+  const lastPrev = new Date(Date.UTC(y, m - 1, 0));
+  const toIso = (dt: Date) =>
+    `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+      dt.getUTCDate()
+    ).padStart(2, '0')}`;
+  return { from: toIso(firstPrev), to: toIso(lastPrev) };
 }
 
-function formatDisplayDate(dateStr: string): string {
-  if (!dateStr) return '';
-  const clean = String(dateStr).split('T')[0];
-  const [y, m, d] = clean.split('-');
-  return y && m && d ? `${d}.${m}.${y}` : clean;
+function readLocalPresets(): SavedPresetRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PRESETS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
-function formatGmt6DateTime(iso?: string | null): string {
-  if (!iso) return 'N/A';
-  const dt = new Date(iso);
-  if (isNaN(dt.getTime())) return 'N/A';
-  return (
-    dt.toLocaleString('en-GB', {
-      timeZone: 'Asia/Dhaka',
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true,
-    }) + ' (GMT+6)'
-  );
+function writeLocalPresets(list: SavedPresetRecord[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCAL_PRESETS_KEY, JSON.stringify(list));
+  } catch {
+    // ignore quota errors
+  }
 }
 
-function getGmt6NowDisplay(): string {
-  return formatGmt6DateTime(new Date().toISOString());
-}
-
-export default function ReconciliationPage() {
-  const [warehouses, setWarehouses] = useState<WarehouseOption[]>([]);
+export default function StockReconciliationPage() {
+  // Server Metadata
+  const [todayGmt6, setTodayGmt6] = useState<string>('');
+  const [warehouseOptions, setWarehouseOptions] = useState<UnifiedWhOption[]>([]);
+  const [partners, setPartners] = useState<PartnerLite[]>([]);
   const [recentDates, setRecentDates] = useState<string[]>([]);
+  const [presetsDbSupported, setPresetsDbSupported] = useState<boolean>(false);
+  const [presets, setPresets] = useState<SavedPresetRecord[]>([]);
 
-  // Main Filters
-  const [selectedWh, setSelectedWh] = useState('ALL_SUM');
-  const [filterDate, setFilterDate] = useState('');
+  // Main Query Controls
+  const [selectedWh, setSelectedWh] = useState<string>('ALL_SUM');
+  const [fromDate, setFromDate] = useState<string>('');
+  const [toDate, setToDate] = useState<string>('');
+  const [showZeroRows, setShowZeroRows] = useState<boolean>(false);
 
-  // Table Filters
+  // Report Payload
+  const [rows, setRows] = useState<ReconciliationRow[]>([]);
+  const [reportMeta, setReportMeta] = useState<{
+    fromDate: string;
+    toDate: string;
+    expectedOpeningDate: string;
+    cuboidOpeningDate: string;
+    cuboidOpeningFallback: boolean;
+    cuboidClosingFound: boolean;
+    whSelection: string;
+  } | null>(null);
+
+  // Settings, Columns & Custom Formulas State
+  const [settingsConfig, setSettingsConfig] = useState<ReportSettingsConfig>({
+    selectedColumnKeys: [],
+    columnOrder: [],
+    customColumns: [],
+    hideZeroValueColumns: false,
+  });
+  const [settingsInitialized, setSettingsInitialized] = useState<boolean>(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState<boolean>(false);
+  const [activePresetId, setActivePresetId] = useState<string>('');
+
+  // Table Filters & Sorting
   const [selectedProducts, setSelectedProducts] = useState<string[]>([]);
-  const [isProductDropdownOpen, setIsProductDropdownOpen] = useState(false);
+  const [isProductDropdownOpen, setIsProductDropdownOpen] = useState<boolean>(false);
   const productDropdownRef = useRef<HTMLDivElement>(null);
 
-  const [filterSearch, setFilterSearch] = useState('');
-  const [filterProductCode, setFilterProductCode] = useState('');
-  const [filterDifference, setFilterDifference] = useState('');
-  const [filterStatus, setFilterStatus] = useState('ALL');
+  const [filterWhSub, setFilterWhSub] = useState<string>('ALL');
+  const [filterSearch, setFilterSearch] = useState<string>('');
+  const [filterProductCode, setFilterProductCode] = useState<string>('');
+  const [filterStatus, setFilterStatus] = useState<string>('ALL');
+  const [sortColKey, setSortColKey] = useState<string>('');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
-  const [reconciliationData, setReconciliationData] = useState<ReconciliationRow[]>([]);
-  const [summary, setSummary] = useState({ total: 0, matched: 0, mismatched: 0, missing: 0 });
-  const [isLoading, setIsLoading] = useState(true);
-  const [isExportingExcel, setIsExportingExcel] = useState(false);
-  const [msg, setMsg] = useState<{ text: string; type: 'success' | 'error' | '' }>({
+  // Interactive UI States
+  const [isInitializing, setIsInitializing] = useState<boolean>(true);
+  const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [isExportingExcel, setIsExportingExcel] = useState<boolean>(false);
+  const [auditRow, setAuditRow] = useState<ReconciliationRow | null>(null);
+  const [successInfo, setSuccessInfo] = useState<SuccessPopupInfo | null>(null);
+  const [toast, setToast] = useState<{ text: string; type: 'success' | 'error' | '' }>({
     text: '',
     type: '',
   });
 
-  const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
-    setMsg({ text, type });
-    setTimeout(() => setMsg({ text: '', type: '' }), 4500);
-  };
+  const showToast = useCallback((text: string, type: 'success' | 'error' = 'success') => {
+    setToast({ text, type });
+    setTimeout(() => setToast({ text: '', type: '' }), 4500);
+  }, []);
 
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
-      if (productDropdownRef.current && !productDropdownRef.current.contains(event.target as Node)) {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (productDropdownRef.current && !productDropdownRef.current.contains(e.target as Node)) {
         setIsProductDropdownOpen(false);
       }
-    }
+    };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const loadReconciliationData = useCallback(async (targetWhId: string, targetDate: string) => {
-    if (!targetWhId || !targetDate) return;
-    setIsLoading(true);
-    try {
-      const params = new URLSearchParams({
-        mode: 'reconciliation_data',
-        whId: targetWhId,
-        date: targetDate,
-      });
-      const res = await fetch(`/api/automation/stock-analytics?${params.toString()}`, {
-        cache: 'no-store',
-      });
-      if (res.status === 401) {
-        window.location.replace('/login');
+  // Build full dynamic column catalog whenever partners or custom formulas change
+  const allColumns = useMemo(
+    () => buildAllColumnDefs(partners, settingsConfig.customColumns),
+    [partners, settingsConfig.customColumns]
+  );
+
+  // Initialize default column selection once partners load
+  useEffect(() => {
+    if (!settingsInitialized && allColumns.length > 0 && !isInitializing) {
+      const allKeys = allColumns.map((c) => c.key);
+      setSettingsConfig((prev) => ({
+        ...prev,
+        selectedColumnKeys:
+          prev.selectedColumnKeys.length > 0 ? prev.selectedColumnKeys : allKeys,
+        columnOrder: prev.columnOrder.length > 0 ? prev.columnOrder : allKeys,
+      }));
+      setSettingsInitialized(true);
+    }
+  }, [allColumns, settingsInitialized, isInitializing]);
+
+  const generateReport = useCallback(
+    async (opts?: {
+      from?: string;
+      to?: string;
+      wh?: string;
+      zero?: boolean;
+      showSuccessModal?: boolean;
+    }) => {
+      const fDate = opts?.from ?? fromDate;
+      const tDate = opts?.to ?? toDate;
+      const whVal = opts?.wh ?? selectedWh;
+      const zeroVal = opts?.zero ?? showZeroRows;
+      const showPopup = opts?.showSuccessModal ?? true;
+
+      if (!fDate || !tDate) {
+        showToast('Please select both From Date and To Date.', 'error');
         return;
       }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to compute stock reconciliation.');
-
-      const rows: ReconciliationRow[] = data.rows || [];
-      setReconciliationData(rows);
-      setSummary(data.summary || { total: 0, matched: 0, mismatched: 0, missing: 0 });
-      setSelectedProducts([]);
-
-      if (rows.length === 0) {
-        showMessage(`No internal stock records found for ${formatDisplayDate(targetDate)}.`, 'error');
+      if (fDate > tDate) {
+        showToast('From Date cannot be later than To Date.', 'error');
+        return;
       }
-    } catch (err: any) {
-      showMessage(err?.message || 'Error loading reconciliation data.', 'error');
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    const init = async () => {
-      setIsLoading(true);
+      setIsGenerating(true);
       try {
-        const res = await fetch('/api/automation/stock-analytics?mode=reconciliation_meta', {
+        const params = new URLSearchParams({
+          mode: 'report',
+          fromDate: fDate,
+          toDate: tDate,
+          wh: whVal,
+          showZero: zeroVal ? '1' : '0',
+        });
+
+        const res = await fetch(`/api/automation/reconciliation?${params.toString()}`, {
           cache: 'no-store',
         });
         if (res.status === 401) {
@@ -158,79 +226,238 @@ export default function ReconciliationPage() {
           return;
         }
         const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to load reconciliation setup.');
+        if (!res.ok) throw new Error(data.error || 'Failed to generate reconciliation report.');
 
-        const whs: WarehouseOption[] = data.warehouses || [];
-        const dates: string[] = data.recent_dates || [];
-        const initialDate = dates[0] || data.today_gmt6 || '';
+        const nextPartners: PartnerLite[] = data.partners || [];
+        const nextRows: ReconciliationRow[] = data.rows || [];
 
-        setWarehouses(whs);
-        setRecentDates(dates);
-        setFilterDate(initialDate);
+        setPartners(nextPartners);
+        setRows(nextRows);
+        setSelectedProducts([]);
+        setFilterWhSub('ALL');
+        setReportMeta({
+          fromDate: data.from_date,
+          toDate: data.to_date,
+          expectedOpeningDate: data.expected_opening_date,
+          cuboidOpeningDate: data.cuboid_opening_date,
+          cuboidOpeningFallback: Boolean(data.cuboid_opening_fallback),
+          cuboidClosingFound: Boolean(data.cuboid_closing_found),
+          whSelection: whVal,
+        });
 
-        if (initialDate && whs.length > 0) {
-          await loadReconciliationData('ALL_SUM', initialDate);
-        } else {
-          setIsLoading(false);
+        // Auto-include any newly discovered partner columns if not already tracked in columnOrder
+        if (nextPartners.length > 0) {
+          const freshDefs = buildAllColumnDefs(nextPartners, []);
+          const freshKeys = freshDefs.map((d) => d.key);
+          setSettingsConfig((prev) => {
+            if (prev.selectedColumnKeys.length === 0) {
+              return { ...prev, selectedColumnKeys: freshKeys, columnOrder: freshKeys };
+            }
+            const known = new Set(prev.columnOrder);
+            const brandNewKeys = freshKeys.filter((k) => !known.has(k));
+            if (brandNewKeys.length === 0) return prev;
+            return {
+              ...prev,
+              selectedColumnKeys: [...prev.selectedColumnKeys, ...brandNewKeys],
+              columnOrder: [...prev.columnOrder, ...brandNewKeys],
+            };
+          });
+        }
+
+        if (showPopup) {
+          let matched = 0;
+          let mismatched = 0;
+          let missing = 0;
+          nextRows.forEach((r) => {
+            if (r.status === 'MATCHED') matched++;
+            else if (r.status === 'MISMATCHED') mismatched++;
+            else missing++;
+          });
+
+          setSuccessInfo({
+            title: 'Reconciliation Report Generated!',
+            subtitle: `Compiled ${nextRows.length} item(s) across ${formatDisplayDate(
+              data.from_date
+            )} → ${formatDisplayDate(data.to_date)} (Opening basis: ${formatDisplayDate(
+              data.cuboid_opening_date
+            )}).`,
+            badges: [
+              { label: 'Total Rows', value: String(nextRows.length), tone: 'indigo' },
+              { label: 'Matched', value: String(matched), tone: 'emerald' },
+              {
+                label: 'Issues / Diff',
+                value: String(mismatched + missing),
+                tone: mismatched + missing > 0 ? 'rose' : 'emerald',
+              },
+            ],
+          });
         }
       } catch (err: any) {
-        showMessage(err?.message || 'Unable to load initial data.', 'error');
-        setIsLoading(false);
+        showToast(err?.message || 'Error generating report.', 'error');
+      } finally {
+        setIsGenerating(false);
+      }
+    },
+    [fromDate, toDate, selectedWh, showZeroRows, showToast]
+  );
+
+  // Initial Load: Metadata + Initial Auto-Report
+  useEffect(() => {
+    const init = async () => {
+      setIsInitializing(true);
+      try {
+        const res = await fetch('/api/automation/reconciliation?mode=meta', {
+          cache: 'no-store',
+        });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to initialize reconciliation studio.');
+
+        const todayStr: string = data.today_gmt6 || '';
+        const monthStart: string = data.month_start_gmt6 || todayStr;
+        const dates: string[] = data.recent_dates || [];
+        const initTo = dates.includes(todayStr) ? todayStr : dates[0] || todayStr;
+        const initFrom = monthStart <= initTo ? monthStart : initTo;
+
+        const loadedPartners: PartnerLite[] = data.partners || [];
+        const loadedWhOpts: UnifiedWhOption[] = data.warehouse_options || [];
+
+        setTodayGmt6(todayStr);
+        setWarehouseOptions(loadedWhOpts);
+        setPartners(loadedPartners);
+        setRecentDates(dates);
+        setFromDate(initFrom);
+        setToDate(initTo);
+
+        const dbSupported = Boolean(data.presets_db_supported);
+        setPresetsDbSupported(dbSupported);
+        const dbPresets: SavedPresetRecord[] = (data.presets || []).map((p: any) => ({
+          ...p,
+          source: 'db' as const,
+        }));
+        const localPresets = readLocalPresets();
+        setPresets(dbSupported ? dbPresets : localPresets);
+
+        const initialDefs = buildAllColumnDefs(loadedPartners, []);
+        const initialKeys = initialDefs.map((c) => c.key);
+        setSettingsConfig({
+          selectedColumnKeys: initialKeys,
+          columnOrder: initialKeys,
+          customColumns: [],
+          hideZeroValueColumns: false,
+        });
+        setSettingsInitialized(true);
+
+        if (initFrom && initTo) {
+          await generateReport({
+            from: initFrom,
+            to: initTo,
+            wh: 'ALL_SUM',
+            zero: false,
+            showSuccessModal: false,
+          });
+        }
+      } catch (err: any) {
+        showToast(err?.message || 'Unable to load reconciliation metadata.', 'error');
+      } finally {
+        setIsInitializing(false);
       }
     };
     init();
-  }, [loadReconciliationData]);
+  }, []);
 
-  const uniqueProductNames = useMemo(
-    () => Array.from(new Set(reconciliationData.map((item) => item.product_name))).sort(),
-    [reconciliationData]
-  );
-
-  const handleApplyFilters = () => {
-    if (!selectedWh || !filterDate) {
-      showMessage('Please select a warehouse and closing date.', 'error');
-      return;
+  // Preset Save / Delete Handlers (Global DB with graceful Local Backup fallback)
+  const handleSavePreset = async (name: string, cfg: ReportSettingsConfig) => {
+    try {
+      const res = await fetch('/api/automation/reconciliation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'save_preset',
+          payload: { name, config: cfg },
+        }),
+      });
+      const data = await res.json();
+      if (data.ok && data.preset) {
+        const rec: SavedPresetRecord = { ...data.preset, source: 'db' };
+        setPresetsDbSupported(true);
+        setPresets((prev) => [rec, ...prev.filter((p) => p.id !== rec.id)]);
+        setActivePresetId(rec.id);
+        showToast(data.message || `Preset "${name}" saved globally!`);
+        return;
+      }
+      // Graceful local fallback if optional SQL table hasn't been created yet
+      const localRec: SavedPresetRecord = {
+        id: `local_${Date.now()}`,
+        name,
+        config: cfg,
+        updated_at: new Date().toISOString(),
+        source: 'local',
+      };
+      const nextLocal = [localRec, ...readLocalPresets()];
+      writeLocalPresets(nextLocal);
+      setPresets(nextLocal);
+      setActivePresetId(localRec.id);
+      showToast(`Preset "${name}" saved locally! (Run SQL to enable cross-PC sync)`);
+    } catch (err: any) {
+      showToast(err?.message || 'Could not save preset.', 'error');
     }
-    loadReconciliationData(selectedWh, filterDate);
   };
 
-  const handleQuickDateClick = (dateStr: string) => {
-    setFilterDate(dateStr);
-    loadReconciliationData(selectedWh, dateStr);
-  };
-
-  const handleProductSelect = (productName: string) => {
-    setSelectedProducts((prev) =>
-      prev.includes(productName)
-        ? prev.filter((p) => p !== productName)
-        : [...prev, productName]
-    );
-  };
-
-  const handleSelectAllProducts = () => {
-    if (selectedProducts.length === uniqueProductNames.length) {
-      setSelectedProducts([]);
+  const handleDeletePreset = async (preset: SavedPresetRecord) => {
+    if (preset.source === 'db') {
+      await fetch('/api/automation/reconciliation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({ action: 'delete_preset', payload: { id: preset.id } }),
+      });
+      setPresets((prev) => prev.filter((p) => p.id !== preset.id));
     } else {
-      setSelectedProducts([...uniqueProductNames]);
+      const nextLocal = readLocalPresets().filter((p) => p.id !== preset.id);
+      writeLocalPresets(nextLocal);
+      setPresets(nextLocal);
     }
+    if (activePresetId === preset.id) setActivePresetId('');
+    showToast(`Preset "${preset.name}" removed.`);
   };
 
-  const clearTableFilters = () => {
-    setSelectedProducts([]);
-    setFilterSearch('');
-    setFilterProductCode('');
-    setFilterDifference('');
-    setFilterStatus('ALL');
-  };
+  // Ordered + Selected Columns (with optional Auto-Hide All-Zero Columns)
+  const orderedAllColumns = useMemo(() => {
+    const orderMap = new Map<string, number>();
+    settingsConfig.columnOrder.forEach((k, idx) => orderMap.set(k, idx));
+    return [...allColumns].sort((a, b) => {
+      const ia = orderMap.has(a.key) ? orderMap.get(a.key)! : 9999;
+      const ib = orderMap.has(b.key) ? orderMap.get(b.key)! : 9999;
+      return ia - ib;
+    });
+  }, [allColumns, settingsConfig.columnOrder]);
 
-  const hasActiveFilters =
-    selectedProducts.length > 0 ||
-    filterSearch.trim() !== '' ||
-    filterProductCode.trim() !== '' ||
-    filterDifference.trim() !== '' ||
-    filterStatus !== 'ALL';
+  // Unique Products & Warehouses for Table Filters
+  const uniqueProductNames = useMemo(() => {
+    const set = new Set<string>();
+    rows.forEach((r) => {
+      if (r.display_product_name && r.display_product_name !== '-') {
+        set.add(r.display_product_name);
+      }
+    });
+    return Array.from(set).sort();
+  }, [rows]);
 
-  const filteredData = useMemo(() => {
+  const uniqueWhNamesInTable = useMemo(() => {
+    const set = new Set<string>();
+    rows.forEach((r) => {
+      if (r.wh_name) set.add(r.wh_name);
+    });
+    return Array.from(set).sort();
+  }, [rows]);
+
+  // Pre-compute formula values per row + Apply Table Filters & Sorting
+  const computedAndFiltered = useMemo(() => {
     const q = filterSearch.trim().toLowerCase();
     const codeQueries = filterProductCode
       .toLowerCase()
@@ -238,173 +465,333 @@ export default function ReconciliationPage() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    return reconciliationData.filter((item) => {
-      const matchStatus = filterStatus === 'ALL' ? true : item.status === filterStatus;
-      const matchName =
-        selectedProducts.length === 0 || selectedProducts.includes(item.product_name);
-      const matchSearch =
-        !q ||
-        item.product_name.toLowerCase().includes(q) ||
-        item.wh_name.toLowerCase().includes(q) ||
-        item.donor_code.toLowerCase().includes(q);
-      const matchCode =
-        codeQueries.length === 0 ||
-        codeQueries.some((c) => item.product_code.toLowerCase().includes(c));
-      const matchDiff =
-        filterDifference.trim() === '' ||
-        item.difference.toString().includes(filterDifference.trim());
+    const list = rows
+      .filter((item) => {
+        if (filterWhSub !== 'ALL' && item.wh_name !== filterWhSub) return false;
+        if (selectedProducts.length > 0 && !selectedProducts.includes(item.display_product_name)) {
+          return false;
+        }
+        if (q) {
+          const hit =
+            String(item.cuboid_product_name || '').toLowerCase().includes(q) ||
+            String(item.wh_product_name || '').toLowerCase().includes(q) ||
+            String(item.wh_name || '').toLowerCase().includes(q) ||
+            String(item.wh_code || '').toLowerCase().includes(q);
+          if (!hit) return false;
+        }
+        if (codeQueries.length > 0) {
+          const hitCode = codeQueries.some(
+            (c) =>
+              String(item.cuboid_product_code || '').toLowerCase().includes(c) ||
+              String(item.wh_product_code || '').toLowerCase().includes(c)
+          );
+          if (!hitCode) return false;
+        }
+        if (filterStatus === 'ISSUES_ONLY' && item.status === 'MATCHED') return false;
+        if (filterStatus !== 'ALL' && filterStatus !== 'ISSUES_ONLY' && item.status !== filterStatus) {
+          return false;
+        }
+        return true;
+      })
+      .map((row) => ({
+        row,
+        vals: computeRowAllNumericValues(row, settingsConfig.customColumns),
+      }));
 
-      return matchStatus && matchName && matchSearch && matchCode && matchDiff;
-    });
+    if (sortColKey) {
+      const colDef = allColumns.find((c) => c.key === sortColKey);
+      list.sort((a, b) => {
+        let cmp = 0;
+        if (!colDef || colDef.kind === 'text') {
+          const getTxt = (r: ReconciliationRow) => {
+            if (sortColKey === 'wh_name') return r.wh_name || '';
+            if (sortColKey === 'cuboid_product') return r.cuboid_product_name || '';
+            if (sortColKey === 'our_product') return r.wh_product_name || '';
+            return r.sort_code || '';
+          };
+          cmp = getTxt(a.row).localeCompare(getTxt(b.row), undefined, { numeric: true });
+        } else if (colDef.kind === 'status') {
+          cmp = getStatusLabel(a.row.status).localeCompare(getStatusLabel(b.row.status));
+        } else {
+          cmp = (a.vals[sortColKey] || 0) - (b.vals[sortColKey] || 0);
+        }
+        return sortDir === 'asc' ? cmp : -cmp;
+      });
+    }
+
+    return list;
   }, [
-    reconciliationData,
-    filterStatus,
+    rows,
+    filterWhSub,
     selectedProducts,
     filterSearch,
     filterProductCode,
-    filterDifference,
+    filterStatus,
+    settingsConfig.customColumns,
+    sortColKey,
+    sortDir,
+    allColumns,
   ]);
 
+  // Column sums across currently filtered rows
+  const columnTotals = useMemo(() => {
+    const sums: Record<string, number> = {};
+    for (const entry of computedAndFiltered) {
+      for (const [k, v] of Object.entries(entry.vals)) {
+        sums[k] = (sums[k] || 0) + (Number(v) || 0);
+      }
+    }
+    return sums;
+  }, [computedAndFiltered]);
+
+  // Final visible columns (respecting selectedColumnKeys + hideZeroValueColumns)
+  const visibleColumns = useMemo(() => {
+    const selectedSet = new Set(settingsConfig.selectedColumnKeys);
+    return orderedAllColumns.filter((col) => {
+      if (!selectedSet.has(col.key)) return false;
+      if (
+        settingsConfig.hideZeroValueColumns &&
+        (col.group === 'entry' || col.group === 'transfer' || col.group === 'distribution') &&
+        computedAndFiltered.length > 0
+      ) {
+        const hasAnyNonZero = computedAndFiltered.some((e) => (e.vals[col.key] || 0) !== 0);
+        if (!hasAnyNonZero) return false;
+      }
+      return true;
+    });
+  }, [orderedAllColumns, settingsConfig, computedAndFiltered]);
+
+  // Group header spans for 2-tier table header
+  const headerGroupSpans = useMemo(() => {
+    const spans: { group: ColumnGroupId; label: string; count: number }[] = [];
+    let i = 0;
+    while (i < visibleColumns.length) {
+      let j = i;
+      while (j + 1 < visibleColumns.length && visibleColumns[j + 1].group === visibleColumns[i].group) {
+        j++;
+      }
+      const g = visibleColumns[i].group;
+      spans.push({ group: g, label: GROUP_META[g].label, count: j - i + 1 });
+      i = j + 1;
+    }
+    return spans;
+  }, [visibleColumns]);
+
+  // Summary strip counts
+  const summaryStats = useMemo(() => {
+    let matched = 0;
+    let mismatched = 0;
+    let missCuboid = 0;
+    let missOur = 0;
+    let cubOpen = 0;
+    let ourOpen = 0;
+    let cubClose = 0;
+    let ourClose = 0;
+
+    for (const { row, vals } of computedAndFiltered) {
+      if (row.status === 'MATCHED') matched++;
+      else if (row.status === 'MISMATCHED') mismatched++;
+      else if (row.status === 'MISSING_IN_CUBOID') missCuboid++;
+      else if (row.status === 'MISSING_IN_OUR_WH') missOur++;
+      cubOpen += vals.cuboid_opening || 0;
+      ourOpen += vals.our_opening || 0;
+      cubClose += vals.cuboid_closing || 0;
+      ourClose += vals.our_closing || 0;
+    }
+
+    return {
+      matched,
+      mismatched,
+      missCuboid,
+      missOur,
+      cubOpen,
+      ourOpen,
+      cubClose,
+      ourClose,
+      netDiff: ourClose - cubClose,
+    };
+  }, [computedAndFiltered]);
+
+  // Quick 1-Click Group Toggle Chips on Table Toolbar
+  const toggleGroupQuick = (groupId: ColumnGroupId) => {
+    const groupKeys = allColumns.filter((c) => c.group === groupId).map((c) => c.key);
+    if (groupKeys.length === 0) return;
+    setSettingsConfig((prev) => {
+      const curSet = new Set(prev.selectedColumnKeys);
+      const anyActive = groupKeys.some((k) => curSet.has(k));
+      if (anyActive) groupKeys.forEach((k) => curSet.delete(k));
+      else groupKeys.forEach((k) => curSet.add(k));
+      return { ...prev, selectedColumnKeys: Array.from(curSet) };
+    });
+  };
+
+  const isGroupActive = (groupId: ColumnGroupId) => {
+    const groupKeys = allColumns.filter((c) => c.group === groupId).map((c) => c.key);
+    return groupKeys.some((k) => settingsConfig.selectedColumnKeys.includes(k));
+  };
+
+  const handleSortHeader = (colKey: string) => {
+    if (sortColKey === colKey) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortColKey(colKey);
+      setSortDir('asc');
+    }
+  };
+
+  const getWarehouseLabel = () => {
+    if (selectedWh === 'ALL_SUM') return 'All Warehouses (Sum)';
+    if (selectedWh === 'ALL_SEP') return 'All Warehouses (Separate)';
+    const found = warehouseOptions.find((w) => w.key === selectedWh);
+    return found ? `[${found.code}] ${found.name}` : selectedWh;
+  };
+
+  const getWarehouseFileTag = () => {
+    if (selectedWh === 'ALL_SUM' || selectedWh === 'ALL_SEP') return selectedWh;
+    return warehouseOptions.find((w) => w.key === selectedWh)?.code || 'WH';
+  };
+
   const handleExportExcel = async () => {
-    if (filteredData.length === 0) return;
+    if (computedAndFiltered.length === 0 || visibleColumns.length === 0) return;
     setIsExportingExcel(true);
     try {
-      const cols: StyledExcelColumn[] = [
-        { key: 'sl', header: 'SL', width: 7, align: 'center' },
-        { key: 'wh_name', header: 'Warehouse Name', width: 28, align: 'left' },
-        { key: 'wh_code', header: 'WH Code', width: 13, align: 'center' },
-        { key: 'prod_code', header: 'Product Code', width: 15, align: 'center' },
-        { key: 'prod_name', header: 'Product Name', width: 34, align: 'left' },
-        { key: 'prod_type', header: 'Type', width: 10, align: 'center' },
-        { key: 'our_stock', header: 'Our Stock (System)', width: 16, align: 'right', numFmt: '#,##0' },
-        { key: 'cuboid_stock', header: 'CUBOID Stock', width: 15, align: 'right', numFmt: '#,##0' },
-        { key: 'diff', header: 'Difference', width: 14, align: 'right', numFmt: '+#,##0;-#,##0;0' },
-        { key: 'status', header: 'Status', width: 18, align: 'center' },
-        { key: 'fetched', header: 'Last Fetched (GMT+6)', width: 24, align: 'center' },
-      ];
-
-      const firstRow = 5;
-      const rows = filteredData.map((item, idx) => ({
-        sl: idx + 1,
-        wh_name: item.wh_name,
-        wh_code: item.donor_code,
-        prod_code: item.product_code,
-        prod_name: item.product_name,
-        prod_type: item.product_type,
-        our_stock: item.our_stock,
-        cuboid_stock: item.donor_stock !== null ? item.donor_stock : 'N/A',
-        diff: item.difference,
-        status: item.status === 'MISSING_IN_CUBOID' ? 'MISSING IN CUBOID' : item.status,
-        fetched: formatGmt6DateTime(item.fetch_date),
-      }));
-      const lastRow = firstRow + rows.length - 1;
-
-      await exportStyledExcelWorkbook(`Stock_Reconciliation_${filterDate}.xlsx`, [
-        {
-          sheetName: 'Reconciliation',
-          title: `Warehouse Stock Reconciliation Report — ${formatDisplayDate(filterDate)}`,
-          subtitle: `Total: ${summary.total}  |  Matched: ${summary.matched}  |  Mismatched: ${summary.mismatched}  |  Missing: ${summary.missing}  |  Generated: ${getGmt6NowDisplay()}`,
-          columns: cols,
-          rows,
-          totalsRow: {
-            sl: '',
-            wh_name: 'GRAND TOTAL',
-            wh_code: '',
-            prod_code: '',
-            prod_name: `${rows.length} Item(s)`,
-            prod_type: '',
-            our_stock: { formula: `SUM(G${firstRow}:G${lastRow})` },
-            cuboid_stock: { formula: `SUM(H${firstRow}:H${lastRow})` },
-            diff: { formula: `SUM(I${firstRow}:I${lastRow})` },
-            status: '',
-            fetched: '',
+      await exportReconciliationExcel({
+        rows: computedAndFiltered.map((e) => e.row),
+        visibleColumns,
+        customColumns: settingsConfig.customColumns,
+        fromDate: reportMeta?.fromDate || fromDate,
+        toDate: reportMeta?.toDate || toDate,
+        cuboidOpeningDate: reportMeta?.cuboidOpeningDate || shiftIsoDate(fromDate, -1),
+        warehouseLabel: getWarehouseLabel(),
+        warehouseFileTag: getWarehouseFileTag(),
+      });
+      setSuccessInfo({
+        title: 'Excel Report Exported!',
+        subtitle: `Exported ${computedAndFiltered.length} row(s) with separate audit columns, 2-tier colored headers, live formulas & dynamic SUBTOTAL totals.`,
+        badges: [
+          { label: 'Exported Rows', value: String(computedAndFiltered.length), tone: 'emerald' },
+          { label: 'Active Columns', value: String(visibleColumns.length), tone: 'indigo' },
+          {
+            label: 'Formulas',
+            value: String(settingsConfig.customColumns.length),
+            tone: 'amber',
           },
-        },
-      ]);
-      showMessage('Styled Excel report exported successfully!', 'success');
+        ],
+      });
+    } catch (err: any) {
+      showToast(`Excel export failed: ${err?.message || 'Unknown error'}`, 'error');
     } finally {
       setIsExportingExcel(false);
     }
   };
 
-  const handleExportPDF = () => {
-    if (filteredData.length === 0) return;
-    const doc = new jsPDF('landscape');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(14);
-    doc.setTextColor(15, 23, 42);
-    doc.text(`Stock Reconciliation Report — ${formatDisplayDate(filterDate)}`, 14, 15);
-
-    const whNameTitle =
-      selectedWh === 'ALL_SUM'
-        ? 'All Warehouses (Sum)'
-        : selectedWh === 'ALL_SEP'
-        ? 'All Warehouses (Separate)'
-        : warehouses.find((w) => w.id === selectedWh)?.name || 'Selected Warehouse';
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9);
-    doc.setTextColor(100, 116, 139);
-    doc.text(
-      `Warehouse: ${whNameTitle} | Matched: ${summary.matched} | Mismatched: ${summary.mismatched} | Missing: ${summary.missing} | Generated: ${getGmt6NowDisplay()}`,
-      14,
-      21
-    );
-
-    const tableRows = filteredData.map((item, i) => [
-      i + 1,
-      item.donor_code,
-      item.wh_name,
-      item.product_code,
-      item.product_name,
-      `${item.our_stock.toLocaleString()} ${item.unit}`,
-      item.donor_stock !== null ? `${item.donor_stock.toLocaleString()} ${item.unit}` : 'N/A',
-      item.difference > 0 ? `+${item.difference.toLocaleString()}` : item.difference.toLocaleString(),
-      item.status === 'MISSING_IN_CUBOID' ? 'MISSING' : item.status,
-    ]);
-
-    autoTable(doc, {
-      head: [
-        [
-          'SL',
-          'WH Code',
-          'Warehouse',
-          'Code',
-          'Product Name',
-          'Our Stock',
-          'CUBOID',
-          'Diff.',
-          'Status',
+  const handleExportPdf = () => {
+    if (computedAndFiltered.length === 0 || visibleColumns.length === 0) return;
+    try {
+      exportReconciliationPdf({
+        rows: computedAndFiltered.map((e) => e.row),
+        visibleColumns,
+        customColumns: settingsConfig.customColumns,
+        fromDate: reportMeta?.fromDate || fromDate,
+        toDate: reportMeta?.toDate || toDate,
+        cuboidOpeningDate: reportMeta?.cuboidOpeningDate || shiftIsoDate(fromDate, -1),
+        warehouseLabel: getWarehouseLabel(),
+        warehouseFileTag: getWarehouseFileTag(),
+      });
+      setSuccessInfo({
+        title: 'PDF Audit Report Downloaded!',
+        subtitle: `Generated landscape PDF for ${getWarehouseLabel()} (${formatDisplayDate(
+          fromDate
+        )} → ${formatDisplayDate(toDate)}) with ${visibleColumns.length} selected column(s).`,
+        badges: [
+          { label: 'Rows', value: String(computedAndFiltered.length), tone: 'indigo' },
+          { label: 'Matched', value: String(summaryStats.matched), tone: 'emerald' },
+          { label: 'Mismatched', value: String(summaryStats.mismatched), tone: 'rose' },
         ],
-      ],
-      body: tableRows,
-      startY: 26,
-      theme: 'grid',
-      styles: { fontSize: 7.5, cellPadding: 2.2, overflow: 'linebreak', textColor: [15, 23, 42] },
-      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
-    });
-    doc.save(`Stock_Reconciliation_${filterDate}.pdf`);
+      });
+    } catch (err: any) {
+      showToast(`PDF export failed: ${err?.message || 'Unknown error'}`, 'error');
+    }
   };
 
+  const applyQuickRange = (preset: 'today' | 'yesterday' | 'last7' | 'this_month' | 'last_month') => {
+    if (!todayGmt6) return;
+    let nextFrom = todayGmt6;
+    let nextTo = todayGmt6;
+    if (preset === 'yesterday') {
+      const yest = shiftIsoDate(todayGmt6, -1);
+      nextFrom = yest;
+      nextTo = yest;
+    } else if (preset === 'last7') {
+      nextFrom = shiftIsoDate(todayGmt6, -6);
+      nextTo = todayGmt6;
+    } else if (preset === 'this_month') {
+      nextFrom = `${todayGmt6.slice(0, 7)}-01`;
+      nextTo = todayGmt6;
+    } else if (preset === 'last_month') {
+      const pm = getPreviousMonthRange(todayGmt6);
+      nextFrom = pm.from;
+      nextTo = pm.to;
+    }
+    setFromDate(nextFrom);
+    setToDate(nextTo);
+    generateReport({ from: nextFrom, to: nextTo, showSuccessModal: false });
+  };
+
+  const hasActiveTableFilters =
+    selectedProducts.length > 0 ||
+    filterWhSub !== 'ALL' ||
+    filterSearch.trim() !== '' ||
+    filterProductCode.trim() !== '' ||
+    filterStatus !== 'ALL';
+
+  const clearTableFilters = () => {
+    setSelectedProducts([]);
+    setFilterWhSub('ALL');
+    setFilterSearch('');
+    setFilterProductCode('');
+    setFilterStatus('ALL');
+  };
+
+  // Compute sticky-left pixel offsets for the first 2 visible Identity columns (SL/Date & Warehouse)
+  const stickyLeftOffsetMap = useMemo(() => {
+    const map = new Map<string, number>();
+    let offset = 0;
+    let count = 0;
+    for (const col of visibleColumns) {
+      if ((col.key === 'sl_date' || col.key === 'wh_name') && count < 2) {
+        map.set(col.key, offset);
+        offset += col.minWidthPx || 120;
+        count++;
+      } else {
+        break;
+      }
+    }
+    return map;
+  }, [visibleColumns]);
+
+  const activePeriodFrom = reportMeta?.fromDate || fromDate;
+  const activePeriodTo = reportMeta?.toDate || toDate;
+
   return (
-    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
-      {/* Floating Gradient Toast */}
-      {msg.text && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+    <div className="min-h-screen bg-slate-100/85 text-slate-800 pb-12">
+      {/* Floating Toast */}
+      {toast.text && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[125] w-[92%] max-w-md animate-in slide-in-from-top-2">
           <div
             className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
-              msg.type === 'error'
+              toast.type === 'error'
                 ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
                 : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
             }`}
           >
             <div className="flex items-center gap-2">
-              {msg.type === 'error' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
-              <span>{msg.text}</span>
+              {toast.type === 'error' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{toast.text}</span>
             </div>
             <button
               type="button"
-              onClick={() => setMsg({ text: '', type: '' })}
+              onClick={() => setToast({ text: '', type: '' })}
               className="font-black text-white/80 hover:text-white cursor-pointer"
             >
               ✕
@@ -413,9 +800,9 @@ export default function ReconciliationPage() {
         </div>
       )}
 
-      {/* Sporty Dark Header */}
-      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
-        <div className="max-w-[1580px] mx-auto flex flex-wrap items-center justify-between gap-3">
+      {/* Sporty Dark Gradient Sticky Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
+        <div className="max-w-[1720px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -425,24 +812,39 @@ export default function ReconciliationPage() {
             >
               <ArrowLeft size={18} />
             </button>
-            <div className="w-9 h-9 rounded-xl bg-indigo-500/25 border border-indigo-400/50 flex items-center justify-center text-cyan-300 shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-cyan-500/25 border border-cyan-400/50 flex items-center justify-center text-cyan-300 shrink-0">
               <Scale size={20} />
             </div>
             <div className="min-w-0">
               <h1 className="text-base md:text-xl font-black tracking-tight truncate">
-                Stock Reconciliation
+                Stock Reconciliation Studio
               </h1>
-              <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-                Compare internal closing stock against fetched CUBOID portal data (GMT+6)
+              <p className="text-[11px] font-semibold text-cyan-200/85 truncate">
+                Opening → Entries → Transfers → Distribution &amp; Gap → Closing vs CUBOID (Dynamic
+                Partner Columns &amp; Custom Formulas)
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSettingsModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-black shadow-sm transition cursor-pointer"
+            >
+              <Settings size={14} />
+              <span>Report Settings &amp; Formulas</span>
+              {settingsConfig.customColumns.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-white text-fuchsia-800 text-[10px] font-black">
+                  +{settingsConfig.customColumns.length}
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={handleExportExcel}
-              disabled={filteredData.length === 0 || isExportingExcel}
+              disabled={computedAndFiltered.length === 0 || isExportingExcel}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black shadow-sm transition disabled:opacity-40 cursor-pointer"
             >
               {isExportingExcel ? (
@@ -452,10 +854,11 @@ export default function ReconciliationPage() {
               )}
               <span>{isExportingExcel ? 'Exporting...' : 'Excel'}</span>
             </button>
+
             <button
               type="button"
-              onClick={handleExportPDF}
-              disabled={filteredData.length === 0}
+              onClick={handleExportPdf}
+              disabled={computedAndFiltered.length === 0}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black shadow-sm transition disabled:opacity-40 cursor-pointer"
             >
               <FileText size={14} />
@@ -465,183 +868,354 @@ export default function ReconciliationPage() {
         </div>
       </header>
 
-      <div className="max-w-[1580px] mx-auto p-3.5 sm:p-5 space-y-5">
-        {/* Top Filter & Interactive Summary Grid */}
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
-          {/* Spacious Stacked Filter Controls (5 cols — Full Width Warehouse + Full Width SportyDatePicker) */}
-          <div className="xl:col-span-5 bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between gap-3.5">
-            <div className="space-y-3.5">
-              {/* Row 1: Full-width Internal Warehouse */}
-              <div>
-                <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
-                  Internal Warehouse
-                </label>
-                <select
-                  value={selectedWh}
-                  onChange={(e) => setSelectedWh(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-indigo-500 focus:bg-white cursor-pointer"
-                >
-                  {warehouses.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      [{w.code}] {w.name}
-                    </option>
-                  ))}
-                  <option disabled>──────────</option>
-                  <option value="ALL_SUM">All Warehouses (Sum)</option>
-                  <option value="ALL_SEP">All Warehouses (Separate)</option>
-                </select>
-              </div>
+      <div className="max-w-[1720px] mx-auto p-3.5 sm:p-5 space-y-4">
+        {/* 1. MAIN FILTER & GENERATE REPORT CONTROL CARD */}
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
+            <div className="md:col-span-4">
+              <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
+                Linked Warehouse
+              </label>
+              <select
+                value={selectedWh}
+                onChange={(e) => setSelectedWh(e.target.value)}
+                className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-indigo-500 focus:bg-white cursor-pointer h-[46px]"
+              >
+                <option value="ALL_SUM">All Warehouses (Sum)</option>
+                <option value="ALL_SEP">All Warehouses (Separate)</option>
+                <option disabled>──────────</option>
+                {warehouseOptions.map((w) => (
+                  <option key={w.key} value={w.key}>
+                    [{w.code}] {w.name}
+                    {!w.system_wh_id ? ' (CUBOID Only)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-              {/* Row 2: Full-width Spacious SportyDatePicker (No truncation!) */}
+            <div className="md:col-span-3">
               <SportyDatePicker
-                label="Closing Date (GMT+6)"
-                value={filterDate}
-                onChange={setFilterDate}
+                label="From Date (GMT+6)"
+                value={fromDate}
+                onChange={setFromDate}
+                compact
                 required
               />
+            </div>
 
-              {/* Row 3: Quick CUBOID Date Chips */}
+            <div className="md:col-span-3">
+              <SportyDatePicker
+                label="To Date (Closing • GMT+6)"
+                value={toDate}
+                onChange={setToDate}
+                compact
+                required
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <button
+                type="button"
+                onClick={() => generateReport({ showSuccessModal: true })}
+                disabled={isGenerating || isInitializing || !fromDate || !toDate}
+                className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 via-blue-600 to-cyan-600 hover:brightness-110 text-white font-black shadow-md transition active:scale-[0.98] text-xs sm:text-sm disabled:opacity-45 flex justify-center items-center gap-2 h-[46px] cursor-pointer"
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 size={15} className="animate-spin" />
+                    <span>Generating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Play size={14} className="fill-current" />
+                    <span>Generate Report</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Quick Date Presets + Recent CUBOID Dates + Zero-Balance Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-black text-slate-400 uppercase mr-0.5">
+                Quick Range:
+              </span>
+              {(
+                [
+                  { id: 'yesterday', label: 'Yesterday' },
+                  { id: 'last7', label: 'Last 7 Days' },
+                  { id: 'this_month', label: 'This Month' },
+                  { id: 'last_month', label: 'Last Month' },
+                ] as const
+              ).map((qr) => (
+                <button
+                  key={qr.id}
+                  type="button"
+                  onClick={() => applyQuickRange(qr.id)}
+                  className="px-2.5 py-1 rounded-xl bg-indigo-50/70 hover:bg-indigo-600 hover:text-white text-indigo-800 border border-indigo-200 font-extrabold transition cursor-pointer"
+                >
+                  {qr.label}
+                </button>
+              ))}
+
               {recentDates.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  <span className="text-[10px] font-black text-slate-400 uppercase mr-1">
-                    CUBOID Dates:
+                <>
+                  <span className="text-[10px] font-black text-slate-400 uppercase ml-2 mr-0.5">
+                    CUBOID Closing Dates:
                   </span>
-                  {recentDates.map((d) => (
+                  {recentDates.slice(0, 6).map((d) => (
                     <button
                       key={d}
                       type="button"
-                      onClick={() => handleQuickDateClick(d)}
-                      className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition cursor-pointer ${
-                        filterDate === d
-                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700'
+                      onClick={() => {
+                        const nextFrom = fromDate && fromDate <= d ? fromDate : d;
+                        setFromDate(nextFrom);
+                        setToDate(d);
+                        generateReport({ from: nextFrom, to: d, showSuccessModal: false });
+                      }}
+                      className={`px-2.5 py-1 rounded-xl font-extrabold border transition cursor-pointer ${
+                        toDate === d
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300'
                       }`}
                     >
                       {formatDisplayDate(d)}
                     </button>
                   ))}
-                </div>
+                </>
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={handleApplyFilters}
-              disabled={isLoading || !selectedWh || !filterDate}
-              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black text-xs sm:text-sm shadow-md transition disabled:opacity-45 flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {isLoading ? (
-                <>
-                  <Loader2 size={15} className="animate-spin" />
-                  <span>Comparing Stock...</span>
-                </>
-              ) : (
-                <>
-                  <RefreshCw size={14} />
-                  <span>Apply &amp; Compare Stock</span>
-                </>
-              )}
-            </button>
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={showZeroRows}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setShowZeroRows(checked);
+                  generateReport({ zero: checked, showSuccessModal: false });
+                }}
+                className="accent-indigo-600 rounded cursor-pointer"
+              />
+              Show 0-Balance Items
+            </label>
           </div>
+        </div>
 
-          {/* Clickable Sporty Summary KPI Panel (7 cols) */}
-          <div className="xl:col-span-7 bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 p-5 rounded-2xl border border-slate-800 shadow-lg text-white flex flex-col justify-between gap-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-[10px] font-black uppercase tracking-widest text-cyan-300">
-                  Live Reconciliation Scoreboard
-                </p>
-                <h2 className="text-base sm:text-lg font-black mt-0.5">
-                  Closing Balance As Of {formatDisplayDate(filterDate) || 'N/A'}
-                </h2>
-              </div>
-              <span className="text-[10.5px] font-bold px-3 py-1 rounded-full bg-white/10 border border-white/15 text-indigo-200">
-                Click any card to filter
+        {/* 2. THIN DARK SUMMARY BAR */}
+        <div className="bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 px-4 md:px-5 py-3.5 rounded-2xl border border-slate-800 shadow-md text-white">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <span className="text-xs font-black text-cyan-300 uppercase tracking-wider whitespace-nowrap">
+                {formatDisplayDate(activePeriodFrom) || '...'} →{' '}
+                {formatDisplayDate(activePeriodTo) || '...'}
               </span>
+              <span className="text-[11px] font-bold bg-white/10 text-slate-200 px-2.5 py-0.5 rounded-full">
+                Rows: {computedAndFiltered.length}
+              </span>
+              {reportMeta && (
+                <span
+                  className={`text-[10.5px] font-bold px-2.5 py-0.5 rounded-full border ${
+                    reportMeta.cuboidOpeningFallback
+                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+                      : 'bg-teal-500/20 text-teal-200 border-teal-400/40'
+                  }`}
+                  title="Opening stock uses previous day's closing stock (or nearest prior CUBOID date if previous day was not scraped)"
+                >
+                  Opening Basis: {formatDisplayDate(reportMeta.cuboidOpeningDate)}
+                  {reportMeta.cuboidOpeningFallback ? ' (Nearest Prior)' : ''}
+                </span>
+              )}
+              {reportMeta && !reportMeta.cuboidClosingFound && (
+                <span className="text-[10.5px] font-black px-2.5 py-0.5 rounded-full bg-rose-500/25 text-rose-200 border border-rose-400/40">
+                  ⚠ No CUBOID data on {formatDisplayDate(reportMeta.toDate)}
+                </span>
+              )}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
-              <button
-                type="button"
-                onClick={() => setFilterStatus('ALL')}
-                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
-                  filterStatus === 'ALL'
-                    ? 'bg-white/15 border-cyan-400 ring-1 ring-cyan-400'
-                    : 'bg-white/5 border-white/10 hover:bg-white/10'
-                }`}
-              >
-                <span className="text-[10px] font-black uppercase text-slate-300">
-                  Total Products
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 sm:gap-x-4 sm:gap-y-1.5 tabular-nums">
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
+                <span className="text-[10px] text-emerald-400 font-bold uppercase">Matched</span>
+                <span className="text-base font-black text-emerald-400">
+                  {summaryStats.matched}
                 </span>
-                <p className="text-2xl sm:text-3xl font-black text-white mt-1">{summary.total}</p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setFilterStatus('MATCHED')}
-                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
-                  filterStatus === 'MATCHED'
-                    ? 'bg-emerald-500/25 border-emerald-400 ring-1 ring-emerald-400'
-                    : 'bg-white/5 border-white/10 hover:bg-emerald-500/15'
-                }`}
-              >
-                <span className="text-[10px] font-black uppercase text-emerald-300">
-                  Perfect Match
+              </div>
+              <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
+                <span className="text-[10px] text-rose-400 font-bold uppercase">Mismatched</span>
+                <span className="text-base font-black text-rose-400">
+                  {summaryStats.mismatched}
                 </span>
-                <p className="text-2xl sm:text-3xl font-black text-emerald-400 mt-1">
-                  {summary.matched}
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setFilterStatus('MISMATCH')}
-                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
-                  filterStatus === 'MISMATCH'
-                    ? 'bg-rose-500/25 border-rose-400 ring-1 ring-rose-400'
-                    : 'bg-white/5 border-white/10 hover:bg-rose-500/15'
-                }`}
-              >
-                <span className="text-[10px] font-black uppercase text-rose-300">Mismatched</span>
-                <p className="text-2xl sm:text-3xl font-black text-rose-400 mt-1">
-                  {summary.mismatched}
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setFilterStatus('MISSING_IN_CUBOID')}
-                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
-                  filterStatus === 'MISSING_IN_CUBOID'
-                    ? 'bg-amber-500/25 border-amber-400 ring-1 ring-amber-400'
-                    : 'bg-white/5 border-white/10 hover:bg-amber-500/15'
-                }`}
-              >
-                <span className="text-[10px] font-black uppercase text-amber-300">
-                  Missing CUBOID
+              </div>
+              <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
+                <span className="text-[10px] text-amber-400 font-bold uppercase">Miss CUBOID</span>
+                <span className="text-base font-black text-amber-400">
+                  {summaryStats.missCuboid}
                 </span>
-                <p className="text-2xl sm:text-3xl font-black text-amber-400 mt-1">
-                  {summary.missing}
-                </p>
-              </button>
+              </div>
+              <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
+                <span className="text-[10px] text-emerald-300 font-bold uppercase">
+                  CUBOID Close
+                </span>
+                <span className="text-base font-black text-emerald-300">
+                  {summaryStats.cubClose.toLocaleString()}
+                </span>
+              </div>
+              <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
+              <div className="flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
+                <span className="text-[10px] text-indigo-300 font-bold uppercase">
+                  Our WH Close
+                </span>
+                <span className="text-base font-black text-indigo-300">
+                  {summaryStats.ourClose.toLocaleString()}
+                </span>
+              </div>
+              <div className="hidden sm:block h-4 w-px bg-slate-700/80" />
+              <div className="col-span-2 sm:col-span-1 flex items-baseline justify-between sm:justify-start gap-1.5 bg-white/5 sm:bg-transparent px-3 py-1 sm:p-0 rounded-lg">
+                <span className="text-[10px] text-slate-300 font-bold uppercase">Net Diff</span>
+                <span
+                  className={`text-base font-black ${
+                    summaryStats.netDiff === 0
+                      ? 'text-emerald-400'
+                      : summaryStats.netDiff > 0
+                      ? 'text-amber-400'
+                      : 'text-rose-400'
+                  }`}
+                >
+                  {summaryStats.netDiff > 0
+                    ? `+${summaryStats.netDiff.toLocaleString()}`
+                    : summaryStats.netDiff.toLocaleString()}
+                </span>
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Reconciliation Comparison Card */}
+        {/* 3. RECONCILIATION MATRIX TABLE CARD */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col w-full">
-          {/* Toolbar */}
-          <div className="p-4 border-b border-slate-200 bg-slate-50 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-            <h3 className="font-black text-slate-900 text-xs sm:text-sm uppercase tracking-wide flex items-center gap-2">
-              <span>🔎</span> Stock Comparison Details ({filteredData.length})
-            </h3>
+          {/* Toolbar Row 1: Group Quick Toggles + Presets + Settings Button */}
+          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-black uppercase text-slate-400 mr-0.5">
+                Sections:
+              </span>
+              {(
+                ['opening', 'entry', 'transfer', 'distribution', 'closing', 'custom'] as ColumnGroupId[]
+              ).map((gId) => {
+                if (gId === 'custom' && settingsConfig.customColumns.length === 0) return null;
+                const active = isGroupActive(gId);
+                const meta = GROUP_META[gId];
+                return (
+                  <button
+                    key={gId}
+                    type="button"
+                    onClick={() => toggleGroupQuick(gId)}
+                    className={`px-2.5 py-1 rounded-xl text-[11px] font-black border transition cursor-pointer ${
+                      active
+                        ? `${meta.uiHeaderBg} border-transparent shadow-2xs`
+                        : 'bg-white text-slate-500 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {active ? '✓ ' : '+ '}
+                    {meta.short}
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() =>
+                  setSettingsConfig((prev) => ({
+                    ...prev,
+                    hideZeroValueColumns: !prev.hideZeroValueColumns,
+                  }))
+                }
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-black border transition cursor-pointer ${
+                  settingsConfig.hideZeroValueColumns
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                }`}
+                title="Hide movement columns where all filtered rows are 0"
+              >
+                <EyeOff size={11} />
+                <span>Hide 0-Cols</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {presets.length > 0 && (
+                <div className="inline-flex items-center gap-1.5 bg-white border border-indigo-200 rounded-xl px-2.5 py-1">
+                  <Layers size={12} className="text-indigo-600" />
+                  <select
+                    value={activePresetId}
+                    onChange={(e) => {
+                      const pid = e.target.value;
+                      setActivePresetId(pid);
+                      const found = presets.find((p) => p.id === pid);
+                      if (found) {
+                        setSettingsConfig({
+                          selectedColumnKeys: [...(found.config.selectedColumnKeys || [])],
+                          columnOrder: [...(found.config.columnOrder || [])],
+                          customColumns: (found.config.customColumns || []).map((c) => ({ ...c })),
+                          hideZeroValueColumns: Boolean(found.config.hideZeroValueColumns),
+                        });
+                        showToast(`Loaded preset "${found.name}"!`);
+                      }
+                    }}
+                    className="bg-transparent text-[11px] font-extrabold text-indigo-950 outline-none cursor-pointer max-w-[170px]"
+                  >
+                    <option value="">Load Saved Preset...</option>
+                    {presets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setSettingsModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-fuchsia-50 hover:bg-fuchsia-100 text-fuchsia-900 border border-fuchsia-300 font-black text-[11px] cursor-pointer"
+              >
+                <Calculator size={12} />
+                <span>+ Custom Formula / Columns ({visibleColumns.length})</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Toolbar Row 2: Product, WH, Search, Code, Status Filters */}
+          <div className="p-3.5 border-b border-slate-200 bg-white flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+            <div className="text-[11px] font-bold text-slate-500">
+              Click any column header to sort • Click any row to open full{' '}
+              <strong className="text-indigo-700">Row Audit Breakdown</strong>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 xl:flex xl:flex-row items-stretch sm:items-center gap-2">
+              {uniqueWhNamesInTable.length > 1 && (
+                <select
+                  value={filterWhSub}
+                  onChange={(e) => setFilterWhSub(e.target.value)}
+                  className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl font-bold text-slate-700 outline-none focus:border-indigo-500 cursor-pointer xl:w-44"
+                >
+                  <option value="ALL">All Shown WHs ({uniqueWhNamesInTable.length})</option>
+                  {uniqueWhNamesInTable.map((wn) => (
+                    <option key={wn} value={wn}>
+                      {wn}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               <div className="relative xl:w-44" ref={productDropdownRef}>
                 <button
                   type="button"
                   onClick={() => setIsProductDropdownOpen((v) => !v)}
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-bold text-slate-700 bg-white hover:border-indigo-500 flex justify-between items-center cursor-pointer"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-bold text-slate-700 bg-white hover:border-indigo-500 transition flex justify-between items-center cursor-pointer"
                 >
                   <span className="truncate">
                     {selectedProducts.length === 0
@@ -650,12 +1224,17 @@ export default function ReconciliationPage() {
                   </span>
                   <span className="text-[10px] text-slate-400 ml-2">▼</span>
                 </button>
-
                 {isProductDropdownOpen && (
-                  <div className="absolute top-full left-0 mt-1.5 w-full sm:w-64 bg-white border border-slate-200 rounded-xl shadow-xl z-50 max-h-60 overflow-y-auto custom-scrollbar">
+                  <div className="absolute top-full left-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-xl shadow-xl z-50 max-h-64 overflow-y-auto">
                     <div
+                      onClick={() =>
+                        setSelectedProducts(
+                          selectedProducts.length === uniqueProductNames.length
+                            ? []
+                            : [...uniqueProductNames]
+                        )
+                      }
                       className="p-2.5 border-b border-slate-100 hover:bg-slate-50 cursor-pointer flex items-center sticky top-0 bg-white z-10"
-                      onClick={handleSelectAllProducts}
                     >
                       <input
                         type="checkbox"
@@ -673,14 +1252,18 @@ export default function ReconciliationPage() {
                     {uniqueProductNames.map((name) => (
                       <div
                         key={name}
-                        className="p-2.5 border-b border-slate-50 hover:bg-indigo-50/40 cursor-pointer flex items-center"
-                        onClick={() => handleProductSelect(name)}
+                        onClick={() =>
+                          setSelectedProducts((prev) =>
+                            prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]
+                          )
+                        }
+                        className="p-2 border-b border-slate-50 hover:bg-indigo-50/40 cursor-pointer flex items-center"
                       >
                         <input
                           type="checkbox"
                           checked={selectedProducts.includes(name)}
                           readOnly
-                          className="mr-2 accent-indigo-600 shrink-0 pointer-events-none"
+                          className="mr-2 accent-indigo-600 pointer-events-none"
                         />
                         <span className="text-xs font-medium text-slate-700 truncate">{name}</span>
                       </div>
@@ -699,42 +1282,36 @@ export default function ReconciliationPage() {
                   placeholder="Search Product / WH..."
                   value={filterSearch}
                   onChange={(e) => setFilterSearch(e.target.value)}
-                  className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-xl font-bold text-slate-800 outline-none focus:border-indigo-500"
+                  className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700"
                 />
               </div>
 
               <input
                 type="text"
-                placeholder="Code (e.g. 2303)..."
+                placeholder="Code (e.g. 2303, 0035)..."
                 value={filterProductCode}
                 onChange={(e) => setFilterProductCode(e.target.value)}
-                className="xl:w-36 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl font-bold text-slate-800 outline-none focus:border-indigo-500"
-              />
-
-              <input
-                type="text"
-                placeholder="Diff..."
-                value={filterDifference}
-                onChange={(e) => setFilterDifference(e.target.value)}
-                className="xl:w-24 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl font-bold text-slate-800 outline-none focus:border-indigo-500"
+                className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700 xl:w-40"
               />
 
               <select
                 value={filterStatus}
                 onChange={(e) => setFilterStatus(e.target.value)}
-                className="xl:w-36 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl font-bold text-slate-800 outline-none focus:border-indigo-500 cursor-pointer"
+                className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-indigo-500 font-bold text-slate-700 cursor-pointer xl:w-40"
               >
                 <option value="ALL">All Status</option>
+                <option value="ISSUES_ONLY">Issues Only (≠ Matched)</option>
                 <option value="MATCHED">Matched</option>
-                <option value="MISMATCH">Mismatched</option>
-                <option value="MISSING_IN_CUBOID">Missing</option>
+                <option value="MISMATCHED">Mismatched</option>
+                <option value="MISSING_IN_CUBOID">Missing CUBOID</option>
+                <option value="MISSING_IN_OUR_WH">Missing Our WH</option>
               </select>
 
-              {hasActiveFilters && (
+              {hasActiveTableFilters && (
                 <button
                   type="button"
                   onClick={clearTableFilters}
-                  className="px-3 py-2 text-xs font-extrabold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl cursor-pointer"
+                  className="px-3 py-2 text-xs font-black text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl cursor-pointer shrink-0"
                 >
                   Clear
                 </button>
@@ -742,225 +1319,512 @@ export default function ReconciliationPage() {
             </div>
           </div>
 
-          {isLoading ? (
-            <div className="p-14 text-center flex flex-col items-center justify-center gap-2 text-slate-500">
-              <Loader2 size={26} className="animate-spin text-indigo-600" />
+          {/* TABLE BODY */}
+          {isInitializing || isGenerating ? (
+            <div className="p-16 text-center flex flex-col items-center justify-center gap-2.5 text-slate-500">
+              <Loader2 size={28} className="animate-spin text-indigo-600" />
               <span className="text-xs font-black uppercase tracking-wider">
-                Computing reconciliation...
+                Calculating Opening, Entries, Transfers, Distribution &amp; Closing Balances...
               </span>
             </div>
-          ) : filteredData.length === 0 ? (
-            <div className="p-14 text-center text-sm font-bold text-slate-500">
-              No reconciliation records match your current filters.
+          ) : computedAndFiltered.length === 0 ? (
+            <div className="p-14 text-center space-y-2">
+              <p className="text-4xl opacity-35">📊</p>
+              <p className="text-sm font-bold text-slate-600">
+                No reconciliation records found for the selected period &amp; filters.
+              </p>
+              <p className="text-xs text-slate-400">
+                Try adjusting From/To Date, enabling &ldquo;Show 0-Balance Items&rdquo;, or clicking{' '}
+                <strong>Generate Report</strong>.
+              </p>
             </div>
           ) : (
             <>
-              {/* Desktop Table */}
-              <div className="hidden md:block overflow-x-auto custom-scrollbar">
+              {/* DESKTOP HORIZONTAL-SCROLL MATRIX WITH 2-TIER HEADERS & STICKY LEFT IDENTITY */}
+              <div className="hidden md:block w-full overflow-x-auto max-h-[68vh] overflow-y-auto custom-scrollbar">
                 <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-100 border-b border-slate-200 text-[10px] font-black text-slate-600 uppercase tracking-wider">
-                      <th className="py-3.5 px-3 w-14 text-center border-r border-slate-200/70">
-                        SL
-                      </th>
-                      <th className="py-3.5 px-3.5 border-r border-slate-200/70">
-                        Product &amp; Warehouse
-                      </th>
-                      <th className="py-3.5 px-3 w-28 text-center border-r border-slate-200/70">
-                        Code
-                      </th>
-                      <th className="py-3.5 px-3 w-36 text-right border-r border-slate-200/70 bg-indigo-50/70 text-indigo-900">
-                        Our Stock
-                      </th>
-                      <th className="py-3.5 px-3 w-36 text-right border-r border-slate-200/70 bg-emerald-50/70 text-emerald-900">
-                        CUBOID Stock
-                      </th>
-                      <th className="py-3.5 px-3 w-28 text-right border-r border-slate-200/70">
-                        Difference
-                      </th>
-                      <th className="py-3.5 px-3 w-36 text-center">Status</th>
+                  <thead className="sticky top-0 z-20 shadow-xs">
+                    {/* Tier 1: Group Category Headers */}
+                    <tr>
+                      {headerGroupSpans.map((sp, idx) => (
+                        <th
+                          key={`${sp.group}-${idx}`}
+                          colSpan={sp.count}
+                          className={`py-2 px-2.5 text-[10px] font-black uppercase tracking-wider text-center border-r border-white/20 whitespace-nowrap ${
+                            GROUP_META[sp.group].uiHeaderBg
+                          }`}
+                        >
+                          {sp.label}
+                        </th>
+                      ))}
+                    </tr>
+
+                    {/* Tier 2: Sortable Individual Column Headers */}
+                    <tr className="border-b-2 border-slate-300">
+                      {visibleColumns.map((col) => {
+                        const isSticky = stickyLeftOffsetMap.has(col.key);
+                        const stickyLeft = stickyLeftOffsetMap.get(col.key);
+                        const isSorted = sortColKey === col.key;
+                        const gMeta = GROUP_META[col.group];
+
+                        return (
+                          <th
+                            key={col.key}
+                            onClick={() => handleSortHeader(col.key)}
+                            style={{
+                              minWidth: `${col.minWidthPx || 105}px`,
+                              ...(isSticky ? { left: `${stickyLeft}px` } : {}),
+                            }}
+                            className={`py-2.5 px-2.5 text-[10px] font-black uppercase tracking-tight border-r border-slate-200/80 cursor-pointer select-none hover:brightness-95 transition ${
+                              gMeta.uiSubBg
+                            } ${isSticky ? 'sticky z-30 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.12)]' : ''}`}
+                            title={`${col.label}${
+                              col.formula ? ` | Formula: ${col.formula}` : ''
+                            } (Click to sort)`}
+                          >
+                            <div
+                              className={`flex items-center gap-1 ${
+                                col.align === 'right'
+                                  ? 'justify-end'
+                                  : col.align === 'center'
+                                  ? 'justify-center'
+                                  : 'justify-start'
+                              }`}
+                            >
+                              <span className="leading-tight">{col.shortLabel}</span>
+                              {isSorted ? (
+                                sortDir === 'asc' ? (
+                                  <ArrowUp size={11} className="shrink-0 text-indigo-700" />
+                                ) : (
+                                  <ArrowDown size={11} className="shrink-0 text-indigo-700" />
+                                )
+                              ) : (
+                                <ArrowUpDown size={10} className="shrink-0 opacity-35" />
+                              )}
+                            </div>
+                          </th>
+                        );
+                      })}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200/70">
-                    {filteredData.map((item, idx) => (
-                      <tr
-                        key={`${item.wh_id}-${item.product_id}-${idx}`}
-                        className={`${
-                          idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'
-                        } hover:bg-indigo-50/35 transition-colors`}
-                      >
-                        <td className="py-3 px-3 text-center text-xs font-bold text-slate-400 border-r border-slate-200/50">
-                          {idx + 1}
-                        </td>
-                        <td className="py-3 px-3.5 border-r border-slate-200/50">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`text-[9px] font-black px-1.5 py-0.5 rounded uppercase border shrink-0 ${
-                                String(item.product_type || '').toUpperCase().includes('LPG')
-                                  ? 'bg-orange-50 text-orange-700 border-orange-200'
-                                  : 'bg-slate-100 text-slate-600 border-slate-200'
-                              }`}
-                            >
-                              {item.product_type}
-                            </span>
-                            <p className="font-extrabold text-slate-900 text-sm">
-                              {item.product_name}
-                            </p>
-                          </div>
-                          <p className="text-[11px] font-semibold text-indigo-600/85 mt-0.5">
-                            📍 {item.wh_name} ({item.donor_code})
-                          </p>
-                        </td>
-                        <td className="py-3 px-3 text-center border-r border-slate-200/50">
-                          <span className="font-mono text-xs font-bold text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded">
-                            {item.product_code}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-right border-r border-slate-200/50 bg-indigo-50/15 tabular-nums">
-                          <span className="text-base font-black text-indigo-700">
-                            {item.our_stock.toLocaleString()}
-                          </span>
-                          <span className="text-[9.5px] font-bold text-slate-400 ml-1 uppercase">
-                            {item.unit}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-right border-r border-slate-200/50 bg-emerald-50/15 tabular-nums">
-                          {item.donor_stock !== null ? (
-                            <>
-                              <span className="text-base font-black text-emerald-700">
-                                {item.donor_stock.toLocaleString()}
-                              </span>
-                              <span className="text-[9.5px] font-bold text-slate-400 ml-1 uppercase">
-                                {item.unit}
-                              </span>
-                            </>
-                          ) : (
-                            <span className="text-xs font-black text-amber-600">N/A</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-3 text-right border-r border-slate-200/50 tabular-nums">
-                          {item.difference === 0 ? (
-                            <span className="text-xs font-bold text-slate-300">-</span>
-                          ) : (
-                            <span
-                              className={`inline-block text-xs font-black px-2 py-0.5 rounded-lg border ${
-                                item.difference > 0
-                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                  : 'bg-rose-50 text-rose-700 border-rose-200'
-                              }`}
-                            >
-                              {item.difference > 0
-                                ? `+${item.difference.toLocaleString()}`
-                                : item.difference.toLocaleString()}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3 px-3 text-center">
-                          {item.status === 'MATCHED' && (
-                            <span className="text-[10px] font-black bg-emerald-50 border border-emerald-200 text-emerald-700 px-2.5 py-1 rounded-lg uppercase">
-                              Matched
-                            </span>
-                          )}
-                          {item.status === 'MISMATCH' && (
-                            <span className="text-[10px] font-black bg-rose-50 border border-rose-200 text-rose-700 px-2.5 py-1 rounded-lg uppercase animate-pulse">
-                              Mismatch
-                            </span>
-                          )}
-                          {item.status === 'MISSING_IN_CUBOID' && (
-                            <span className="text-[10px] font-black bg-amber-50 border border-amber-200 text-amber-800 px-2.5 py-1 rounded-lg uppercase">
-                              Missing
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+
+                  <tbody className="divide-y divide-slate-200/75 text-xs">
+                    {computedAndFiltered.map(({ row, vals }, rIdx) => {
+                      const isEven = rIdx % 2 === 0;
+                      const stickyBg = isEven ? 'bg-white' : 'bg-slate-50';
+
+                      return (
+                        <tr
+                          key={`${row.row_key}-${rIdx}`}
+                          onClick={() => setAuditRow(row)}
+                          className={`${
+                            isEven ? 'bg-white' : 'bg-slate-50/70'
+                          } hover:bg-indigo-50/55 transition-colors cursor-pointer`}
+                        >
+                          {visibleColumns.map((col) => {
+                            const isSticky = stickyLeftOffsetMap.has(col.key);
+                            const stickyLeft = stickyLeftOffsetMap.get(col.key);
+                            const stickyStyle = isSticky ? { left: `${stickyLeft}px` } : undefined;
+                            const stickyCls = isSticky
+                              ? `sticky z-10 ${stickyBg} shadow-[2px_0_4px_-2px_rgba(0,0,0,0.08)]`
+                              : '';
+
+                            if (col.key === 'sl_date') {
+                              return (
+                                <td
+                                  key={col.key}
+                                  style={stickyStyle}
+                                  className={`py-2 px-2 text-center border-r border-slate-200/60 align-middle ${stickyCls}`}
+                                >
+                                  <span className="font-black text-slate-600 block leading-none">
+                                    {rIdx + 1}
+                                  </span>
+                                  <span className="text-[9.5px] font-semibold text-slate-400 block mt-1 whitespace-nowrap">
+                                    {formatDisplayDate(row.to_date)}
+                                  </span>
+                                </td>
+                              );
+                            }
+
+                            if (col.key === 'wh_name') {
+                              return (
+                                <td
+                                  key={col.key}
+                                  style={stickyStyle}
+                                  className={`py-2 px-2.5 border-r border-slate-200/60 align-middle ${stickyCls}`}
+                                >
+                                  <span className="inline-block text-[9.5px] font-mono font-bold text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.2 rounded mb-0.5">
+                                    {row.wh_code}
+                                  </span>
+                                  <p className="text-[11px] font-bold text-slate-800 leading-snug line-clamp-2">
+                                    {row.wh_name}
+                                  </p>
+                                </td>
+                              );
+                            }
+
+                            if (col.key === 'cuboid_product') {
+                              return (
+                                <td
+                                  key={col.key}
+                                  className="py-2 px-2.5 border-r border-slate-200/60 bg-emerald-50/15 align-middle"
+                                >
+                                  {row.has_cuboid ? (
+                                    <>
+                                      <span className="inline-block text-[9.5px] font-mono font-bold text-emerald-800 bg-white border border-emerald-200 px-1.5 py-0.2 rounded mb-0.5">
+                                        {row.cuboid_product_code}
+                                      </span>
+                                      <p className="text-[11px] font-bold text-slate-900 leading-snug line-clamp-2">
+                                        {row.cuboid_product_name}
+                                      </p>
+                                    </>
+                                  ) : (
+                                    <span className="text-slate-300 font-bold">-</span>
+                                  )}
+                                </td>
+                              );
+                            }
+
+                            if (col.key === 'our_product') {
+                              return (
+                                <td
+                                  key={col.key}
+                                  className="py-2 px-2.5 border-r border-slate-200/60 bg-indigo-50/15 align-middle"
+                                >
+                                  {row.has_our ? (
+                                    <>
+                                      <span className="inline-block text-[9.5px] font-mono font-bold text-indigo-800 bg-white border border-indigo-200 px-1.5 py-0.2 rounded mb-0.5">
+                                        {row.wh_product_code}
+                                      </span>
+                                      <p className="text-[11px] font-bold text-slate-900 leading-snug line-clamp-2">
+                                        {row.wh_product_name}
+                                      </p>
+                                    </>
+                                  ) : (
+                                    <span className="text-slate-300 font-bold">-</span>
+                                  )}
+                                </td>
+                              );
+                            }
+
+                            if (col.kind === 'status') {
+                              return (
+                                <td
+                                  key={col.key}
+                                  className="py-2 px-2 text-center border-r border-slate-200/50 align-middle whitespace-nowrap"
+                                >
+                                  {row.status === 'MATCHED' && (
+                                    <span className="inline-block text-[9.5px] font-black bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 rounded-md uppercase">
+                                      Matched
+                                    </span>
+                                  )}
+                                  {row.status === 'MISMATCHED' && (
+                                    <span className="inline-block text-[9.5px] font-black bg-rose-50 border border-rose-200 text-rose-700 px-2 py-0.5 rounded-md uppercase">
+                                      Mismatched
+                                    </span>
+                                  )}
+                                  {row.status === 'MISSING_IN_CUBOID' && (
+                                    <span className="inline-block text-[9.5px] font-black bg-amber-50 border border-amber-200 text-amber-700 px-2 py-0.5 rounded-md uppercase">
+                                      Miss CUBOID
+                                    </span>
+                                  )}
+                                  {row.status === 'MISSING_IN_OUR_WH' && (
+                                    <span className="inline-block text-[9.5px] font-black bg-purple-50 border border-purple-200 text-purple-700 px-2 py-0.5 rounded-md uppercase">
+                                      Miss Our WH
+                                    </span>
+                                  )}
+                                </td>
+                              );
+                            }
+
+                            const num = Number(vals[col.key] ?? 0);
+
+                            if (col.kind === 'diff') {
+                              return (
+                                <td
+                                  key={col.key}
+                                  className="py-2 px-2.5 text-right border-r border-slate-200/60 align-middle tabular-nums whitespace-nowrap"
+                                >
+                                  {num === 0 ? (
+                                    <span className="font-bold text-slate-400">0</span>
+                                  ) : (
+                                    <span
+                                      className={`inline-block text-[11px] font-black px-1.5 py-0.5 rounded-md border ${
+                                        num > 0
+                                          ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                          : 'bg-rose-50 text-rose-700 border-rose-200'
+                                      }`}
+                                    >
+                                      {num > 0 ? `+${num.toLocaleString()}` : num.toLocaleString()}
+                                    </span>
+                                  )}
+                                </td>
+                              );
+                            }
+
+                            let cellBg = '';
+                            let valColor = num === 0 ? 'text-slate-300 font-semibold' : 'text-slate-900 font-black';
+                            if (col.group === 'opening') {
+                              cellBg = 'bg-teal-50/25';
+                              valColor = num === 0 ? 'text-slate-400 font-bold' : 'text-teal-800 font-black';
+                            } else if (col.group === 'entry') {
+                              cellBg = 'bg-emerald-50/20';
+                              if (num !== 0) valColor = 'text-emerald-700 font-black';
+                            } else if (col.group === 'transfer') {
+                              cellBg = 'bg-sky-50/20';
+                              if (num !== 0) valColor = 'text-sky-800 font-black';
+                            } else if (col.group === 'distribution') {
+                              cellBg = 'bg-amber-50/25';
+                              if (num !== 0) {
+                                valColor =
+                                  col.key === 'shortage_gap'
+                                    ? 'text-rose-700 font-black'
+                                    : 'text-amber-800 font-black';
+                              }
+                            } else if (col.key === 'cuboid_closing') {
+                              cellBg = 'bg-emerald-50/35';
+                              valColor = 'text-emerald-700 font-black';
+                            } else if (col.key === 'our_closing') {
+                              cellBg = 'bg-indigo-50/35';
+                              valColor = num < 0 ? 'text-rose-600 font-black' : 'text-indigo-700 font-black';
+                            } else if (col.kind === 'formula') {
+                              cellBg = 'bg-fuchsia-50/35';
+                              valColor = 'text-fuchsia-800 font-black';
+                            }
+
+                            return (
+                              <td
+                                key={col.key}
+                                className={`py-2 px-2.5 text-right border-r border-slate-200/50 align-middle tabular-nums whitespace-nowrap ${cellBg}`}
+                              >
+                                <span className={valColor}>
+                                  {formatNumericDisplay(num, col.decimals ?? 0, col.suffix || '')}
+                                </span>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
                   </tbody>
+
+                  {/* Sticky Dark Grand Total Footer */}
+                  <tfoot className="sticky bottom-0 z-20">
+                    <tr className="bg-slate-950 text-white font-bold tabular-nums">
+                      {visibleColumns.map((col, idx) => {
+                        const isSticky = stickyLeftOffsetMap.has(col.key);
+                        const stickyLeft = stickyLeftOffsetMap.get(col.key);
+                        const stickyStyle = isSticky ? { left: `${stickyLeft}px` } : undefined;
+                        const stickyCls = isSticky ? 'sticky z-30 bg-slate-950' : '';
+
+                        if (idx === 0) {
+                          return (
+                            <td
+                              key={col.key}
+                              style={stickyStyle}
+                              className={`py-3 px-2.5 text-center text-[10.5px] font-black uppercase text-cyan-300 border-r border-slate-800 whitespace-nowrap ${stickyCls}`}
+                            >
+                              TOTAL ({computedAndFiltered.length})
+                            </td>
+                          );
+                        }
+                        if (col.kind === 'text' || col.kind === 'status') {
+                          return (
+                            <td
+                              key={col.key}
+                              style={stickyStyle}
+                              className={`py-3 px-2.5 border-r border-slate-800 ${stickyCls}`}
+                            />
+                          );
+                        }
+
+                        const sumVal = columnTotals[col.key] || 0;
+                        let sumColor = 'text-white';
+                        if (col.group === 'opening') sumColor = 'text-teal-300';
+                        else if (col.group === 'entry') sumColor = 'text-emerald-300';
+                        else if (col.group === 'transfer') sumColor = 'text-sky-300';
+                        else if (col.group === 'distribution') sumColor = 'text-amber-300';
+                        else if (col.key === 'cuboid_closing') sumColor = 'text-emerald-400';
+                        else if (col.key === 'our_closing') sumColor = 'text-indigo-300';
+                        else if (col.kind === 'formula') sumColor = 'text-fuchsia-300';
+                        else if (col.kind === 'diff') {
+                          sumColor =
+                            sumVal === 0
+                              ? 'text-emerald-400'
+                              : sumVal > 0
+                              ? 'text-amber-400'
+                              : 'text-rose-400';
+                        }
+
+                        return (
+                          <td
+                            key={col.key}
+                            className={`py-3 px-2.5 text-right text-xs font-black border-r border-slate-800 whitespace-nowrap ${sumColor}`}
+                          >
+                            {col.kind === 'diff'
+                              ? sumVal > 0
+                                ? `+${Math.round(sumVal).toLocaleString()}`
+                                : Math.round(sumVal).toLocaleString()
+                              : formatNumericDisplay(sumVal, col.decimals ?? 0, col.suffix || '')}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  </tfoot>
                 </table>
               </div>
 
-              {/* Mobile Card List */}
+              {/* MOBILE CARD LIST */}
               <div className="md:hidden divide-y divide-slate-200">
-                {filteredData.map((item, idx) => (
-                  <div
-                    key={`${item.wh_id}-${item.product_id}-${idx}`}
-                    className={`p-3.5 space-y-2.5 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'}`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[10px] font-black text-slate-400">#{idx + 1}</span>
-                        <span className="text-[10px] font-mono font-bold bg-slate-100 border border-slate-200 text-slate-700 px-1.5 py-0.5 rounded">
-                          {item.product_code}
-                        </span>
-                      </div>
-                      {item.status === 'MATCHED' && (
-                        <span className="text-[9.5px] font-black bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 rounded uppercase">
-                          Matched
-                        </span>
-                      )}
-                      {item.status === 'MISMATCH' && (
-                        <span className="text-[9.5px] font-black bg-rose-50 border border-rose-200 text-rose-700 px-2 py-0.5 rounded uppercase">
-                          Mismatch
-                        </span>
-                      )}
-                      {item.status === 'MISSING_IN_CUBOID' && (
-                        <span className="text-[9.5px] font-black bg-amber-50 border border-amber-200 text-amber-800 px-2 py-0.5 rounded uppercase">
-                          Missing
-                        </span>
-                      )}
-                    </div>
+                {computedAndFiltered.map(({ row, vals }, idx) => {
+                  const diff = vals.difference || 0;
+                  return (
+                    <div
+                      key={`${row.row_key}-${idx}`}
+                      className={`p-3.5 space-y-2.5 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'}`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-[10px]">
+                            <span className="font-black text-slate-400">#{idx + 1}</span>
+                            <span className="font-mono font-bold px-1.5 py-0.2 rounded bg-slate-100 border border-slate-200 text-slate-700">
+                              WH: {row.wh_code}
+                            </span>
+                            <span className="font-mono font-bold text-indigo-700">
+                              {row.wh_product_code !== '-'
+                                ? row.wh_product_code
+                                : row.cuboid_product_code}
+                            </span>
+                          </div>
+                          <p className="font-black text-slate-900 text-sm mt-0.5 leading-snug">
+                            {row.display_product_name}
+                          </p>
+                          <p className="text-[11px] font-semibold text-slate-500 truncate">
+                            {row.wh_name}
+                          </p>
+                        </div>
 
-                    <div>
-                      <p className="font-extrabold text-slate-900 text-sm leading-snug">
-                        {item.product_name}
-                      </p>
-                      <p className="text-[11px] font-semibold text-indigo-600 mt-0.5">
-                        📍 {item.wh_name} ({item.donor_code})
-                      </p>
-                    </div>
+                        <button
+                          type="button"
+                          onClick={() => setAuditRow(row)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-black shrink-0 cursor-pointer"
+                        >
+                          <Eye size={12} />
+                          <span>Audit</span>
+                        </button>
+                      </div>
 
-                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 tabular-nums text-center">
-                      <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-2">
-                        <span className="block text-[9px] font-bold text-indigo-700 uppercase">
-                          Our Stock
-                        </span>
-                        <span className="text-sm font-black text-indigo-900">
-                          {item.our_stock.toLocaleString()}
-                        </span>
+                      <div className="grid grid-cols-3 gap-1.5 text-center tabular-nums text-xs">
+                        <div className="p-2 rounded-xl bg-teal-50 border border-teal-200">
+                          <span className="block text-[9px] font-black uppercase text-teal-800">
+                            WH Open
+                          </span>
+                          <span className="font-black text-teal-950">
+                            {(vals.our_opening || 0).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded-xl bg-amber-50 border border-amber-200">
+                          <span className="block text-[9px] font-black uppercase text-amber-800">
+                            Distributed
+                          </span>
+                          <span className="font-black text-amber-900">
+                            {(vals.distributed_qty || 0).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded-xl bg-rose-50 border border-rose-200">
+                          <span className="block text-[9px] font-black uppercase text-rose-800">
+                            Shortage
+                          </span>
+                          <span className="font-black text-rose-700">
+                            {(vals.shortage_gap || 0).toLocaleString()}
+                          </span>
+                        </div>
                       </div>
-                      <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-2">
-                        <span className="block text-[9px] font-bold text-emerald-700 uppercase">
-                          CUBOID
-                        </span>
-                        <span className="text-sm font-black text-emerald-900">
-                          {item.donor_stock !== null ? item.donor_stock.toLocaleString() : 'N/A'}
-                        </span>
-                      </div>
-                      <div
-                        className={`rounded-xl p-2 border ${
-                          item.difference === 0
-                            ? 'bg-slate-50 border-slate-200 text-slate-400'
-                            : item.difference > 0
-                            ? 'bg-amber-50 border-amber-200 text-amber-800'
-                            : 'bg-rose-50 border-rose-200 text-rose-700'
-                        }`}
-                      >
-                        <span className="block text-[9px] font-bold uppercase opacity-80">
-                          Diff
-                        </span>
-                        <span className="text-sm font-black">
-                          {item.difference > 0
-                            ? `+${item.difference.toLocaleString()}`
-                            : item.difference.toLocaleString()}
-                        </span>
+
+                      <div className="grid grid-cols-3 gap-1.5 text-center tabular-nums text-xs">
+                        <div className="p-2 rounded-xl bg-emerald-50 border border-emerald-200">
+                          <span className="block text-[9px] font-black uppercase text-emerald-800">
+                            CUBOID Close
+                          </span>
+                          <span className="font-black text-emerald-700">
+                            {(vals.cuboid_closing || 0).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded-xl bg-indigo-50 border border-indigo-200">
+                          <span className="block text-[9px] font-black uppercase text-indigo-800">
+                            Our WH Close
+                          </span>
+                          <span className="font-black text-indigo-800">
+                            {(vals.our_closing || 0).toLocaleString()}
+                          </span>
+                        </div>
+                        <div
+                          className={`p-2 rounded-xl border ${
+                            diff === 0
+                              ? 'bg-slate-50 border-slate-200 text-slate-500'
+                              : diff > 0
+                              ? 'bg-amber-50 border-amber-200 text-amber-700'
+                              : 'bg-rose-50 border-rose-200 text-rose-700'
+                          }`}
+                        >
+                          <span className="block text-[9px] font-black uppercase opacity-80">
+                            Diff
+                          </span>
+                          <span className="font-black">
+                            {diff > 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString()}
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </>
           )}
         </div>
       </div>
+
+      {/* MODALS: REPORT SETTINGS + ROW AUDIT + GREEN-TICK SUCCESS */}
+      <ReportSettingsModal
+        open={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        partners={partners}
+        allColumns={allColumns}
+        config={settingsConfig}
+        sampleRow={computedAndFiltered[0]?.row || rows[0] || null}
+        presets={presets}
+        presetsDbSupported={presetsDbSupported}
+        onApplyConfig={(next) => {
+          setSettingsConfig(next);
+          showToast(
+            `Applied ${next.selectedColumnKeys.length} column(s) & ${next.customColumns.length} formula(s)!`
+          );
+        }}
+        onResetDefault={() => {
+          const baseDefs = buildAllColumnDefs(partners, []);
+          const keys = baseDefs.map((c) => c.key);
+          setSettingsConfig({
+            selectedColumnKeys: keys,
+            columnOrder: keys,
+            customColumns: [],
+            hideZeroValueColumns: false,
+          });
+          setActivePresetId('');
+          showToast('Reset columns and formulas to default.');
+        }}
+        onSavePreset={handleSavePreset}
+        onDeletePreset={handleDeletePreset}
+      />
+
+      <RowAuditModal
+        row={auditRow}
+        partners={partners}
+        customColumns={settingsConfig.customColumns}
+        cuboidOpeningDate={reportMeta?.cuboidOpeningDate || shiftIsoDate(fromDate, -1)}
+        onClose={() => setAuditRow(null)}
+      />
+
+      <ActionSuccessModal info={successInfo} onClose={() => setSuccessInfo(null)} />
     </div>
   );
 }
