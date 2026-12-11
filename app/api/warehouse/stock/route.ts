@@ -31,6 +31,20 @@ interface MismatchItem {
   inv_row_ids: string[];
 }
 
+export type GranularTxSubType =
+  | 'entry_partner'
+  | 'entry_contingency'
+  | 'entry_bulk'
+  | 'entry_return'
+  | 'entry_direct'
+  | 'transfer_in_camp'
+  | 'transfer_out_camp'
+  | 'transfer_out_partner'
+  | 'transfer_out_contingency'
+  | 'distribution'
+  | 'damage_gap'
+  | 'other_out';
+
 export interface EnrichedStockTransaction {
   id: string;
   warehouse_id: string;
@@ -40,6 +54,9 @@ export interface EnrichedStockTransaction {
   dp_name: string;
   dp_code: string | null;
   dp_sort_order: number;
+  manifest_id: string | null;
+  manifest_title: string;
+  manifest_type: string;
   product_id: string;
   product_name: string;
   product_code: string | null;
@@ -49,11 +66,15 @@ export interface EnrichedStockTransaction {
   tx_date_gmt6: string;
   raw_type: string;
   display_type: string;
+  sub_type: GranularTxSubType;
   category: 'entry' | 'transfer_in' | 'transfer_out' | 'distribution' | 'damage' | 'out';
   direction: 'IN' | 'OUT';
   quantity: number;
   signed_qty: number;
   running_balance: number;
+  from_location: string;
+  to_location: string;
+  partner_name: string | null;
   counterpart: string;
   reference_no: string;
   remarks: string;
@@ -157,6 +178,29 @@ async function fetchAllInventoryTransactions(
   return rows;
 }
 
+async function fetchAllTablePaginated(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  table: string,
+  columns: string,
+  maxRows = 50000
+) {
+  const rows: any[] = [];
+  const batchSize = 1000;
+  let offset = 0;
+  while (offset < maxRows) {
+    const { data, error } = await supabase
+      .from(table)
+      .select(columns)
+      .order('id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+    if (error || !data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < batchSize) break;
+    offset += batchSize;
+  }
+  return rows;
+}
+
 async function enrichTransactionsList(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   rawTxns: any[]
@@ -169,17 +213,60 @@ async function enrichTransactionsList(
     new Set(rawTxns.map((t) => t.transfer_id).filter(Boolean).map(String))
   );
 
-  const [{ data: allWhs }, { data: allPartners }, { data: allDps }, { data: allProducts }] =
-    await Promise.all([
-      supabase.from('warehouses').select('id, name, code'),
-      supabase.from('partners').select('id, name, type'),
-      supabase
-        .from('distribution_points')
-        .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
-        .order('sort_order', { ascending: true })
-        .order('name', { ascending: true }),
-      supabase.from('products').select('id, name, code, unit_type, product_type'),
-    ]);
+  const hasPossibleDistribution = rawTxns.some((t) => {
+    const rt = String(t.transaction_type || '').toUpperCase();
+    if (rt !== 'OUT' || t.transfer_id) return false;
+    const hint = `${t.reference_no || ''} ${t.remarks || ''}`.toLowerCase();
+    return (
+      hint.includes('dist') ||
+      hint.includes('manifest') ||
+      hint.includes('camp') ||
+      hint.includes('report')
+    );
+  });
+
+  const [
+    { data: allWhs },
+    { data: allPartners },
+    { data: allDps },
+    { data: allProducts },
+    allManifests,
+    allDistributions,
+    allDistItems,
+  ] = await Promise.all([
+    supabase.from('warehouses').select('id, name, code'),
+    supabase.from('partners').select('id, name, type'),
+    supabase
+      .from('distribution_points')
+      .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
+      .order('sort_order', { ascending: true })
+      .order('name', { ascending: true }),
+    supabase.from('products').select('id, name, code, unit_type, product_type'),
+    hasPossibleDistribution
+      ? fetchAllTablePaginated(
+          supabase,
+          'manifests',
+          'id, title, manifest_type, distribution_point_id',
+          15000
+        )
+      : Promise.resolve([]),
+    hasPossibleDistribution
+      ? fetchAllTablePaginated(
+          supabase,
+          'distributions',
+          'id, distribution_point_id, distribution_date',
+          30000
+        )
+      : Promise.resolve([]),
+    hasPossibleDistribution
+      ? fetchAllTablePaginated(
+          supabase,
+          'distribution_items',
+          'id, distribution_id, product_id, manifest_id, quantity',
+          60000
+        )
+      : Promise.resolve([]),
+  ]);
 
   const transferMap = new Map<string, any>();
   for (let i = 0; i < transferIds.length; i += 200) {
@@ -219,10 +306,14 @@ async function enrichTransactionsList(
     });
   }
 
-  const partnerMap = new Map<string, string>();
+  const partnerMap = new Map<string, { name: string; type: string | null }>();
   for (const p of allPartners || []) {
-    partnerMap.set(String(p.id), p.name || 'Partner');
+    partnerMap.set(String(p.id), {
+      name: p.name || 'Partner',
+      type: p.type || null,
+    });
   }
+  const partnerList = Array.from(partnerMap.values());
 
   interface DpInfo {
     id: string;
@@ -231,7 +322,10 @@ async function enrichTransactionsList(
     sort_order: number;
     stream: 'LPG' | 'NFI';
   }
-  const dpById = new Map<string, { id: string; name: string; code: string | null; sort_order: number }>();
+  const dpById = new Map<
+    string,
+    { id: string; name: string; code: string | null; sort_order: number }
+  >();
   const dpsByWhId = new Map<string, DpInfo[]>();
 
   for (const d of allDps || []) {
@@ -257,7 +351,70 @@ async function enrichTransactionsList(
     }
   }
 
-  // Chronological sort for accurate running balance per (warehouse_id, product_id)
+  const manifestById = new Map<
+    string,
+    { id: string; title: string; manifest_type: string; dp_id: string | null }
+  >();
+  for (const m of allManifests || []) {
+    manifestById.set(String(m.id), {
+      id: String(m.id),
+      title: String(m.title || 'Unnamed Manifest').trim(),
+      manifest_type: String(m.manifest_type || 'Unassigned Type').trim(),
+      dp_id: m.distribution_point_id ? String(m.distribution_point_id) : null,
+    });
+  }
+
+  const distByPrefix = new Map<
+    string,
+    { id: string; dp_id: string | null; date: string }
+  >();
+  const distById = new Map<string, { id: string; dp_id: string | null; date: string }>();
+  for (const d of allDistributions || []) {
+    const idStr = String(d.id);
+    const meta = {
+      id: idStr,
+      dp_id: d.distribution_point_id ? String(d.distribution_point_id) : null,
+      date: String(d.distribution_date || '').split('T')[0],
+    };
+    distById.set(idStr, meta);
+    const prefix = idStr.split('-')[0].toUpperCase();
+    if (prefix) distByPrefix.set(prefix, meta);
+  }
+
+  const distItemsByDistProd = new Map<
+    string,
+    { id: string; manifest_id: string | null; quantity: number; used?: boolean }[]
+  >();
+  const distItemsByDpDateProd = new Map<
+    string,
+    { id: string; manifest_id: string | null; quantity: number; dist_id: string }[]
+  >();
+
+  for (const di of allDistItems || []) {
+    const dId = String(di.distribution_id || '');
+    const pId = String(di.product_id || '');
+    if (!dId || !pId) continue;
+
+    const entry = {
+      id: String(di.id),
+      manifest_id: di.manifest_id ? String(di.manifest_id) : null,
+      quantity: Math.abs(Number(di.quantity) || 0),
+    };
+
+    const k1 = `${dId}__${pId}`;
+    const arr1 = distItemsByDistProd.get(k1) || [];
+    arr1.push(entry);
+    distItemsByDistProd.set(k1, arr1);
+
+    const distMeta = distById.get(dId);
+    if (distMeta?.dp_id && distMeta.date) {
+      const k2 = `${distMeta.dp_id}__${distMeta.date}__${pId}`;
+      const arr2 = distItemsByDpDateProd.get(k2) || [];
+      arr2.push({ ...entry, dist_id: dId });
+      distItemsByDpDateProd.set(k2, arr2);
+    }
+  }
+
   const sorted = [...rawTxns].sort((a, b) => {
     const tCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
     if (tCmp !== 0) return tCmp;
@@ -283,6 +440,7 @@ async function enrichTransactionsList(
     runningByKey.set(key, nextBal);
 
     const whInfo = whMap.get(whId);
+    const whLabel = whInfo?.label || 'Warehouse';
     const prodInfo = prodMap.get(prodId);
     const isLpgProduct = String(prodInfo?.product_type || '').toUpperCase().includes('LPG');
 
@@ -290,14 +448,31 @@ async function enrichTransactionsList(
     const refNo = String(t.reference_no || tr?.reference_no || '').trim();
     const remarks = String(t.remarks || tr?.remarks || '').trim();
     const hintText = `${refNo} ${remarks}`.toLowerCase();
+    const txDateKey = toGmt6DateKey(t.created_at);
 
-    // Resolve Distribution Point linked to this transaction
+    let matchedDist: { id: string; dp_id: string | null; date: string } | null = null;
+    let resolvedManifestId: string | null = null;
+    let resolvedManifestTitle = 'N/A (Warehouse Stock Ops)';
+    let resolvedManifestType = 'Warehouse Ops';
+
+    const distMatchRegex = `${refNo} ${remarks}`.match(/DIST-([A-F0-9]{6,8})/i);
+    if (distMatchRegex) {
+      const prefix = distMatchRegex[1].toUpperCase();
+      matchedDist = distByPrefix.get(prefix) || null;
+    }
+
     let resolvedDpId = 'CENTRAL_WH';
     let resolvedDpName = 'Central / Main Warehouse (No DP)';
     let resolvedDpCode: string | null = null;
     let resolvedDpSort = 999999;
 
-    if (tr?.to_dp_id && dpById.has(String(tr.to_dp_id))) {
+    if (matchedDist?.dp_id && dpById.has(matchedDist.dp_id)) {
+      const dpObj = dpById.get(matchedDist.dp_id)!;
+      resolvedDpId = dpObj.id;
+      resolvedDpName = dpObj.name;
+      resolvedDpCode = dpObj.code;
+      resolvedDpSort = dpObj.sort_order;
+    } else if (tr?.to_dp_id && dpById.has(String(tr.to_dp_id))) {
       const dpObj = dpById.get(String(tr.to_dp_id))!;
       resolvedDpId = dpObj.id;
       resolvedDpName = dpObj.name;
@@ -318,76 +493,195 @@ async function enrichTransactionsList(
     }
 
     let category: EnrichedStockTransaction['category'] = isIn ? 'entry' : 'out';
-    let displayType = isIn ? 'Stock Entry (IN)' : 'Stock Out';
+    let subType: GranularTxSubType = isIn ? 'entry_direct' : 'other_out';
+    let displayType = isIn ? 'Stock Entry (Direct)' : 'Stock Out';
+    let fromLocation = '-';
+    let toLocation = '-';
+    let partnerName: string | null = t.partner_id
+      ? partnerMap.get(String(t.partner_id))?.name || null
+      : null;
     let counterpart = '-';
 
     if (tr) {
       if (isIn) {
         category = 'transfer_in';
-        displayType = 'Transfer In';
-        counterpart = tr.from_warehouse_id
-          ? `From: ${whMap.get(String(tr.from_warehouse_id))?.label || 'Warehouse'}`
-          : 'Warehouse Transfer';
+        subType = 'transfer_in_camp';
+        displayType = 'Transfer In (From Camp)';
+        fromLocation = tr.from_warehouse_id
+          ? whMap.get(String(tr.from_warehouse_id))?.label || 'Other Warehouse'
+          : 'Other Warehouse';
+        toLocation = whLabel;
+        counterpart = `From: ${fromLocation}`;
       } else {
         category = 'transfer_out';
         const destLow = String(tr.destination_type || '').toLowerCase();
-        displayType = destLow.includes('conting')
-          ? 'Contingency Transfer'
-          : destLow.includes('partner')
-          ? 'Partner Transfer'
-          : 'Transfer Out';
-        if (tr.to_warehouse_id) {
-          counterpart = `To: ${whMap.get(String(tr.to_warehouse_id))?.label || 'Warehouse'}`;
-        } else if (tr.to_dp_id) {
-          counterpart = `To DP: ${dpById.get(String(tr.to_dp_id))?.name || 'DP'}`;
-        } else if (tr.to_partner_id) {
-          counterpart = `To Partner: ${partnerMap.get(String(tr.to_partner_id)) || 'Partner'}`;
-        } else if (tr.destination_type) {
-          counterpart = String(tr.destination_type);
+        fromLocation = whLabel;
+        if (destLow.includes('conting')) {
+          subType = 'transfer_out_contingency';
+          displayType = 'Transfer Out (Contingency)';
+          toLocation = 'Contingency Stock';
+          counterpart = 'To: Contingency Stock';
+        } else if (destLow.includes('partner') || tr.to_partner_id) {
+          subType = 'transfer_out_partner';
+          const pObj = tr.to_partner_id ? partnerMap.get(String(tr.to_partner_id)) : null;
+          partnerName = pObj?.name || partnerName || 'Donor / Partner';
+          displayType = `Issued to ${partnerName}`;
+          toLocation = partnerName;
+          counterpart = `To Partner: ${partnerName}`;
+        } else {
+          subType = 'transfer_out_camp';
+          displayType = 'Transfer Out (To Camp)';
+          if (tr.to_warehouse_id) {
+            toLocation = whMap.get(String(tr.to_warehouse_id))?.label || 'Other Warehouse';
+            counterpart = `To: ${toLocation}`;
+          } else if (tr.to_dp_id) {
+            toLocation = dpById.get(String(tr.to_dp_id))?.name || 'Distribution Point';
+            counterpart = `To DP: ${toLocation}`;
+          } else {
+            toLocation = String(tr.destination_type || 'Other Camp');
+            counterpart = `To: ${toLocation}`;
+          }
         }
       }
     } else if (rawType === 'DAMAGE') {
       category = 'damage';
-      displayType = 'Damage / Gap';
-      counterpart = t.partner_id
-        ? partnerMap.get(String(t.partner_id)) || 'Adjustment'
-        : 'Loss / Damage';
+      subType = 'damage_gap';
+      displayType = 'Shortage / Damage / Gap';
+      fromLocation = whLabel;
+      toLocation = 'Loss / Damage Write-off';
+      counterpart = remarks ? remarks.slice(0, 48) : 'Loss / Damage';
     } else if (isIn) {
+      toLocation = whLabel;
       if (hintText.includes('transfer')) {
         category = 'transfer_in';
-        displayType = 'Transfer In';
-      } else if (hintText.includes('restore') || hintText.includes('return')) {
+        subType = 'transfer_in_camp';
+        displayType = 'Transfer In (Camp)';
+        fromLocation = 'Other Warehouse / Camp';
+        counterpart = 'From: Other Camp';
+      } else if (
+        hintText.includes('restore') ||
+        hintText.includes('return') ||
+        hintText.includes('revert') ||
+        hintText.includes('cancel')
+      ) {
         category = 'entry';
+        subType = 'entry_return';
         displayType = 'Stock Return / Restore';
-      } else {
+        fromLocation = 'Revert / Return';
+        counterpart = 'Stock Restored';
+      } else if (partnerName) {
         category = 'entry';
-        displayType = 'Stock Entry (IN)';
+        subType = 'entry_partner';
+        displayType = `Entry: ${partnerName}`;
+        fromLocation = partnerName;
+        counterpart = `From: ${partnerName}`;
+      } else if (hintText.includes('contingency')) {
+        category = 'entry';
+        subType = 'entry_contingency';
+        displayType = 'Entry: Contingency Stock';
+        fromLocation = 'Contingency Stock';
+        counterpart = 'From: Contingency Stock';
+      } else if (hintText.includes('initial') || hintText.includes('bulk')) {
+        category = 'entry';
+        subType = 'entry_bulk';
+        displayType = 'Entry: Initial Bulk';
+        fromLocation = 'Initial Bulk Entry';
+        counterpart = 'Initial Bulk Entry';
+      } else {
+        const matchedPartnerByText = partnerList.find(
+          (p) => p.name.length >= 2 && hintText.includes(p.name.toLowerCase())
+        );
+        if (matchedPartnerByText) {
+          category = 'entry';
+          subType = 'entry_partner';
+          partnerName = matchedPartnerByText.name;
+          displayType = `Entry: ${matchedPartnerByText.name}`;
+          fromLocation = matchedPartnerByText.name;
+          counterpart = `From: ${matchedPartnerByText.name}`;
+        } else {
+          category = 'entry';
+          subType = 'entry_direct';
+          displayType = 'Entry: Direct Stock IN';
+          fromLocation = 'Direct Warehouse Entry';
+          counterpart = 'Direct Entry';
+        }
       }
-      counterpart = t.partner_id
-        ? `From: ${partnerMap.get(String(t.partner_id)) || 'Partner'}`
-        : 'Direct Entry';
     } else if (rawType === 'OUT') {
-      if (
+      fromLocation = whLabel;
+      const isDistributionOut =
+        Boolean(matchedDist) ||
         hintText.includes('dist') ||
         hintText.includes('manifest') ||
         hintText.includes('camp') ||
-        hintText.includes('report')
-      ) {
+        hintText.includes('report');
+
+      if (isDistributionOut && !hintText.includes('transfer to')) {
         category = 'distribution';
+        subType = 'distribution';
         displayType = 'Distribution Out';
+        toLocation = resolvedDpId !== 'CENTRAL_WH' ? resolvedDpName : 'Field Distribution';
         counterpart = resolvedDpId !== 'CENTRAL_WH' ? `DP: ${resolvedDpName}` : 'Field Distribution';
+
+        let pickedManifestId: string | null = null;
+        if (matchedDist) {
+          const candidates = distItemsByDistProd.get(`${matchedDist.id}__${prodId}`) || [];
+          if (candidates.length === 1) {
+            pickedManifestId = candidates[0].manifest_id;
+          } else if (candidates.length > 1) {
+            const exactUnused = candidates.find((c) => !c.used && c.quantity === qty);
+            const anyUnused = candidates.find((c) => !c.used);
+            const chosen = exactUnused || anyUnused || candidates[0];
+            chosen.used = true;
+            pickedManifestId = chosen.manifest_id;
+          }
+        } else if (resolvedDpId !== 'CENTRAL_WH' && txDateKey) {
+          const fallbackCands =
+            distItemsByDpDateProd.get(`${resolvedDpId}__${txDateKey}__${prodId}`) || [];
+          if (fallbackCands.length > 0) {
+            const exactQty = fallbackCands.find((c) => c.quantity === qty);
+            pickedManifestId = (exactQty || fallbackCands[0]).manifest_id;
+          }
+        }
+
+        if (pickedManifestId && manifestById.has(pickedManifestId)) {
+          const mf = manifestById.get(pickedManifestId)!;
+          resolvedManifestId = mf.id;
+          resolvedManifestTitle = mf.title;
+          resolvedManifestType = mf.manifest_type;
+        } else {
+          resolvedManifestTitle = 'Unlinked Distribution';
+          resolvedManifestType = isLpgProduct ? 'LPG Distribution' : 'NFI Distribution';
+        }
+      } else if (hintText.includes('contingency')) {
+        category = 'transfer_out';
+        subType = 'transfer_out_contingency';
+        displayType = 'Transfer Out (Contingency)';
+        toLocation = 'Contingency Stock';
+        counterpart = 'To: Contingency Stock';
+      } else if (hintText.includes('partner') || hintText.includes('donor') || partnerName) {
+        category = 'transfer_out';
+        subType = 'transfer_out_partner';
+        const matchedPartnerByText =
+          partnerName ||
+          partnerList.find((p) => p.name.length >= 2 && hintText.includes(p.name.toLowerCase()))
+            ?.name ||
+          'Partner';
+        partnerName = matchedPartnerByText;
+        displayType = `Issued to ${matchedPartnerByText}`;
+        toLocation = matchedPartnerByText;
+        counterpart = `To Partner: ${matchedPartnerByText}`;
       } else if (hintText.includes('transfer')) {
         category = 'transfer_out';
-        displayType = 'Transfer Out';
-        counterpart = t.partner_id
-          ? `To: ${partnerMap.get(String(t.partner_id)) || 'Partner'}`
-          : 'Transfer';
+        subType = 'transfer_out_camp';
+        displayType = 'Transfer Out (To Camp)';
+        toLocation = 'Other Warehouse / Camp';
+        counterpart = 'To: Other Camp';
       } else {
         category = 'out';
-        displayType = 'Stock Out';
-        counterpart = t.partner_id
-          ? `To: ${partnerMap.get(String(t.partner_id)) || 'Partner'}`
-          : 'Warehouse Issue';
+        subType = 'other_out';
+        displayType = 'Warehouse Out / Issue';
+        toLocation = 'Warehouse Issue';
+        counterpart = 'Warehouse Issue';
       }
     }
 
@@ -400,20 +694,27 @@ async function enrichTransactionsList(
       dp_name: resolvedDpName,
       dp_code: resolvedDpCode,
       dp_sort_order: resolvedDpSort,
+      manifest_id: resolvedManifestId,
+      manifest_title: resolvedManifestTitle,
+      manifest_type: resolvedManifestType,
       product_id: prodId,
       product_name: prodInfo?.name || 'Unknown Product',
       product_code: prodInfo?.code || null,
       product_type: prodInfo?.product_type || null,
       unit_type: prodInfo?.unit_type || 'pcs',
       created_at: t.created_at || '',
-      tx_date_gmt6: toGmt6DateKey(t.created_at),
+      tx_date_gmt6: txDateKey,
       raw_type: rawType,
       display_type: displayType,
+      sub_type: subType,
       category,
       direction: isIn ? 'IN' : 'OUT',
       quantity: qty,
       signed_qty: signedQty,
       running_balance: nextBal,
+      from_location: fromLocation,
+      to_location: toLocation,
+      partner_name: partnerName,
       counterpart,
       reference_no: refNo || '-',
       remarks: remarks || '-',
@@ -634,7 +935,7 @@ export async function GET(req: NextRequest) {
     const supabase = getGdtAdminSupabase();
     const mode = (req.nextUrl.searchParams.get('mode') || '').trim();
 
-    // মোড ১: নির্দিষ্ট Warehouse + Product-এর সব লেনদেন (ট্যাব ১ ফোল্ডিং + বাটন)
+    // মোড ১: নির্দিষ্ট Warehouse + Product-এর সব লেনদেন (Current Stock ফোল্ডিং + বাটন)
     if (mode === 'transactions') {
       const warehouseId = (req.nextUrl.searchParams.get('warehouseId') || '').trim();
       const productId = (req.nextUrl.searchParams.get('productId') || '').trim();
@@ -673,7 +974,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // মোড ২: ট্যাব ২ — Distribution Point ভিত্তিক সম্পূর্ণ Current Transactions লেজার
+    // মোড ২: ট্যাব ১ — সম্পূর্ণ Transaction History Hub (General, DP, WH, Product, Manifest, Manifest Type)
     if (mode === 'all_transactions') {
       if (!auth.isSuperAdmin && auth.assignedWhIds.length === 0) {
         return NextResponse.json(
@@ -690,7 +991,6 @@ export async function GET(req: NextRequest) {
       const toDate = (req.nextUrl.searchParams.get('toDate') || '').split('T')[0].trim();
       const scopedWhIds = auth.isSuperAdmin ? null : auth.assignedWhIds;
 
-      // Running balance নিখুঁত রাখতে আগে সব ট্রানজেকশন ক্যালকুলেট করে তারপর ডেট রেঞ্জ ফিল্টার করা
       const rawTxns = await fetchAllInventoryTransactions(supabase, scopedWhIds);
       const { flatList } = await enrichTransactionsList(supabase, rawTxns);
 
@@ -718,7 +1018,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // মোড ৩: মূল Current Stock Overview + অনুমোদিত Warehouses ও Distribution Points লোড
+    // মোড ৩: মূল Current Stock Overview + Warehouses, Distribution Points, Manifest Types & Partners
     const todayGmt6 = getTodayGmt6();
     const monthStartGmt6 = todayGmt6 ? `${todayGmt6.slice(0, 7)}-01` : '';
 
@@ -732,6 +1032,8 @@ export async function GET(req: NextRequest) {
           no_wh_assigned: true,
           warehouses: [],
           distribution_points: [],
+          manifest_types: [],
+          partners: [],
           inventory: [],
           summary: {
             total_unique_items: 0,
@@ -764,6 +1066,8 @@ export async function GET(req: NextRequest) {
       { data: invRows, error: invErr },
       { data: rawProducts, error: prodErr },
       { data: allDps, error: dpErr },
+      { data: manifestTypes },
+      { data: partners },
     ] = await Promise.all([
       whQuery,
       invQuery,
@@ -773,6 +1077,12 @@ export async function GET(req: NextRequest) {
         .select('id, name, code, lpg_warehouse_id, nfi_warehouse_id, sort_order')
         .order('sort_order', { ascending: true })
         .order('name', { ascending: true }),
+      supabase
+        .from('manifest_types')
+        .select('id, name, sort_order')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true }),
+      supabase.from('partners').select('id, name, type').order('name', { ascending: true }),
     ]);
 
     if (whErr) throw whErr;
@@ -855,6 +1165,8 @@ export async function GET(req: NextRequest) {
         no_wh_assigned: false,
         warehouses: warehouses || [],
         distribution_points: scopedDps,
+        manifest_types: manifestTypes || [],
+        partners: partners || [],
         inventory: enrichedInventory,
         summary: {
           total_unique_items: enrichedInventory.length,
@@ -929,8 +1241,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ২. চেক মিসম্যাচ (শুধু প্রিভিউ — ডেটাবেজে কোনো পরিবর্তন করে না)
+    // ২. চেক মিসম্যাচ (Common Master Password সুরক্ষিত — শুধু প্রিভিউ, ডেটাবেজে পরিবর্তন করে না)
     if (action === 'check_mismatch') {
+      const valid = await verifyGlobalMasterPassword(String(masterPassword || ''));
+      if (!valid) {
+        return NextResponse.json(
+          { error: 'Incorrect Common Master Password! Reconciliation access denied.' },
+          { status: 403 }
+        );
+      }
+
       const result = await computeInventoryMismatches(supabase, scopedWarehouseIds);
       const totalAbsDiff = result.mismatches.reduce((s, m) => s + Math.abs(m.difference), 0);
 
