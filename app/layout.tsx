@@ -24,7 +24,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   const [navLoading, setNavLoading] = useState<boolean>(true);
   const [navLoadedOnce, setNavLoadedOnce] = useState<boolean>(false);
 
-  // পেজ বিল্ডারের সেভ করা ব্র্যান্ডিং ক্যাশ থেকে তাৎক্ষণিক লোড + লাইভ আপডেট লিসেনার
+  // রুট পরিবর্তন হলে মোবাইল সাইডবার অটো-ক্লোজ
+  useEffect(() => {
+    setIsSidebarOpen(false);
+  }, [pathname]);
+
+  // ব্র্যান্ডিং ক্যাশ থেকে তাৎক্ষণিক লোড + লাইভ আপডেট লিসেনার
   useEffect(() => {
     const hydrateBrandingFromCache = () => {
       try {
@@ -84,7 +89,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     };
   }, []);
 
-  // সার্ভার API থেকে একবারে ব্র্যান্ডিং, ইউজার ইনফো ও রোল-ভিত্তিক মেনু লোড
+  // সার্ভার API থেকে ব্র্যান্ডিং, ইউজার ইনফো ও রোল-ভিত্তিক মেনু লোড
   const loadShellNavigation = useCallback(async () => {
     setNavLoading(true);
     try {
@@ -135,6 +140,15 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     }
   }, [isPublicPage, navLoadedOnce, loadShellNavigation]);
 
+  // রুট/অ্যাক্সেস আপডেট হলে সাইডবার তাৎক্ষণিক রিফ্রেশের ইভেন্ট লিসেনার
+  useEffect(() => {
+    const handleNavRefresh = () => {
+      if (!isPublicPage) loadShellNavigation();
+    };
+    window.addEventListener('dp-nav-updated', handleNavRefresh);
+    return () => window.removeEventListener('dp-nav-updated', handleNavRefresh);
+  }, [isPublicPage, loadShellNavigation]);
+
   const hasBrandData = Boolean(branding && (branding.appName || branding.logoUrl));
 
   return (
@@ -149,7 +163,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body
         style={{ fontFamily: "'Plus Jakarta Sans', sans-serif" }}
-        className="h-screen w-full flex bg-slate-50 text-slate-900 antialiased overflow-hidden"
+        className="h-[100dvh] w-full flex bg-slate-50 text-slate-900 antialiased overflow-hidden"
         suppressHydrationWarning
       >
         {!isPublicPage && (
@@ -166,36 +180,38 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </>
         )}
 
-        <main className="flex-1 flex flex-col h-screen overflow-hidden relative w-full min-w-0">
-          {/* মোবাইল টপ হেডার (কোনো হার্ডকোডেড টাইটেল ফ্ল্যাশ নেই) */}
+        <main className="flex-1 flex flex-col h-[100dvh] overflow-hidden relative w-full min-w-0">
+          {/* মোবাইল টপ হেডার — সবসময় দৃশ্যমান (sticky z-50 + shrink-0 মেনু বাটন) */}
           {!isPublicPage && (
-            <div className="md:hidden flex items-center justify-between bg-slate-950 text-white px-4 h-16 shrink-0 border-b border-slate-800 shadow-md z-30">
+            <div className="md:hidden sticky top-0 z-50 flex items-center justify-between gap-2 bg-slate-950/95 backdrop-blur-md text-white px-3 h-14 shrink-0 border-b border-slate-800 shadow-lg w-full">
               <button
                 type="button"
-                onClick={() => setIsSidebarOpen(true)}
-                className="p-2 rounded-xl bg-slate-800/80 text-slate-200 hover:text-white hover:bg-slate-700 transition-colors"
+                onClick={() => setIsSidebarOpen((prev) => !prev)}
+                aria-label="Toggle Navigation Menu"
+                aria-expanded={isSidebarOpen}
+                className="shrink-0 w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600/80 to-blue-600/80 hover:from-indigo-500 hover:to-blue-500 text-white border border-indigo-400/30 flex items-center justify-center shadow-sm active:scale-95 transition-all cursor-pointer"
                 title="Open Menu"
               >
                 <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    strokeWidth={2.2}
+                    strokeWidth={2.3}
                     d="M4 6h16M4 12h16M4 18h16"
                   />
                 </svg>
               </button>
 
-              <div className="flex items-center gap-2.5 min-w-0 px-2">
+              <div className="flex items-center justify-center gap-2 min-w-0 flex-1 overflow-hidden">
                 {!hasBrandData ? (
                   <>
-                    <div className="w-8 h-8 rounded-lg bg-slate-800 animate-pulse shrink-0" />
-                    <div className="h-4 w-28 rounded-md bg-slate-800 animate-pulse" />
+                    <div className="w-7 h-7 rounded-lg bg-slate-800 animate-pulse shrink-0" />
+                    <div className="h-3.5 w-24 rounded-md bg-slate-800 animate-pulse" />
                   </>
                 ) : (
                   <>
                     {branding?.logoType === 'image' && branding.logoUrl ? (
-                      <div className="w-8 h-8 rounded-lg bg-white/10 p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                      <div className="w-7 h-7 rounded-lg bg-white/10 p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
                         <img
                           src={branding.logoUrl}
                           alt={branding.appName || 'Logo'}
@@ -203,11 +219,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                         />
                       </div>
                     ) : (
-                      <div className="w-8 h-8 bg-gradient-to-br from-indigo-500 to-cyan-400 rounded-lg flex items-center justify-center font-black text-xs shadow-inner shrink-0">
+                      <div className="w-7 h-7 bg-gradient-to-br from-indigo-500 to-cyan-400 rounded-lg flex items-center justify-center font-black text-[11px] shadow-inner shrink-0">
                         {branding?.logoText || '•'}
                       </div>
                     )}
-                    <span className="font-extrabold text-sm tracking-wide truncate">
+                    <span className="font-extrabold text-xs sm:text-sm tracking-wide truncate">
                       {branding?.appName || ''}
                     </span>
                   </>
@@ -220,7 +236,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </div>
           )}
 
-          <div className="flex-1 overflow-auto w-full relative custom-scrollbar">
+          <div className="flex-1 overflow-y-auto overflow-x-hidden w-full relative custom-scrollbar">
             {children}
           </div>
         </main>

@@ -95,6 +95,10 @@ function getGmt6NowDisplay(): string {
   );
 }
 
+function gmt6EndOfDayIso(dateStr: string): string {
+  return new Date(`${dateStr}T23:59:59.999+06:00`).toISOString();
+}
+
 function toGmt6DateKey(iso?: string | null): string {
   if (!iso) return '';
   const str = String(iso).trim();
@@ -144,7 +148,8 @@ async function fetchAllInventoryRows(
 async function fetchAllInventoryTransactions(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   warehouseIds: string[] | null,
-  productId?: string | null
+  productId?: string | null,
+  maxCreatedAtIso?: string | null
 ) {
   const rows: any[] = [];
   const batchSize = 1000;
@@ -165,6 +170,9 @@ async function fetchAllInventoryTransactions(
     }
     if (productId) {
       q = q.eq('product_id', productId);
+    }
+    if (maxCreatedAtIso) {
+      q = q.lte('created_at', maxCreatedAtIso);
     }
 
     const { data, error } = await q;
@@ -935,10 +943,12 @@ export async function GET(req: NextRequest) {
     const supabase = getGdtAdminSupabase();
     const mode = (req.nextUrl.searchParams.get('mode') || '').trim();
 
-    // মোড ১: নির্দিষ্ট Warehouse + Product-এর সব লেনদেন (Current Stock ফোল্ডিং + বাটন)
+    // মোড ১: নির্দিষ্ট Warehouse + Product-এর সব লেনদেন (Optional asOfDate সাপোর্টসহ)
     if (mode === 'transactions') {
       const warehouseId = (req.nextUrl.searchParams.get('warehouseId') || '').trim();
       const productId = (req.nextUrl.searchParams.get('productId') || '').trim();
+      const asOfDate = (req.nextUrl.searchParams.get('asOfDate') || '').split('T')[0].trim();
+
       if (!warehouseId || !productId) {
         return NextResponse.json(
           { error: 'Warehouse ID and Product ID are required.' },
@@ -952,9 +962,18 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      const rawTxns = await fetchAllInventoryTransactions(supabase, [warehouseId], productId);
+      const validAsOf = /^\d{4}-\d{2}-\d{2}$/.test(asOfDate) ? asOfDate : null;
+      const rawTxns = await fetchAllInventoryTransactions(
+        supabase,
+        [warehouseId],
+        productId,
+        validAsOf ? gmt6EndOfDayIso(validAsOf) : null
+      );
       const { grouped } = await enrichTransactionsList(supabase, rawTxns);
-      const list = grouped.get(`${warehouseId}__${productId}`) || [];
+      let list = grouped.get(`${warehouseId}__${productId}`) || [];
+      if (validAsOf) {
+        list = list.filter((t) => !t.tx_date_gmt6 || t.tx_date_gmt6 <= validAsOf);
+      }
 
       const totalIn = list.reduce((s, t) => s + (t.direction === 'IN' ? t.quantity : 0), 0);
       const totalOut = list.reduce((s, t) => s + (t.direction === 'OUT' ? t.quantity : 0), 0);
@@ -974,7 +993,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // মোড ২: ট্যাব ১ — সম্পূর্ণ Transaction History Hub (General, DP, WH, Product, Manifest, Manifest Type)
+    // মোড ২: ট্যাব ১ — সম্পূর্ণ Transaction History Hub
     if (mode === 'all_transactions') {
       if (!auth.isSuperAdmin && auth.assignedWhIds.length === 0) {
         return NextResponse.json(
@@ -1018,9 +1037,12 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // মোড ৩: মূল Current Stock Overview + Warehouses, Distribution Points, Manifest Types & Partners
+    // মোড ৩: ট্যাব ২ — Current Stock (Today Live) অথবা যেকোনো পূর্বের তারিখের Historical Closing Stock
     const todayGmt6 = getTodayGmt6();
     const monthStartGmt6 = todayGmt6 ? `${todayGmt6.slice(0, 7)}-01` : '';
+    const rawStockDate = (req.nextUrl.searchParams.get('stockDate') || '').split('T')[0].trim();
+    const effectiveStockDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStockDate) ? rawStockDate : todayGmt6;
+    const isHistorical = Boolean(todayGmt6 && effectiveStockDate && effectiveStockDate < todayGmt6);
 
     if (!auth.isSuperAdmin && auth.assignedWhIds.length === 0) {
       return NextResponse.json(
@@ -1028,6 +1050,8 @@ export async function GET(req: NextRequest) {
           ok: true,
           today_gmt6: todayGmt6,
           month_start_gmt6: monthStartGmt6,
+          stock_date: effectiveStockDate,
+          is_historical: isHistorical,
           is_super_admin: false,
           no_wh_assigned: true,
           warehouses: [],
@@ -1046,31 +1070,25 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const scopedWhIds = auth.isSuperAdmin ? null : auth.assignedWhIds;
+
     let whQuery = supabase
       .from('warehouses')
       .select('id, name, code')
       .order('name', { ascending: true });
 
-    let invQuery = supabase
-      .from('inventory')
-      .select('id, warehouse_id, product_id, quantity, last_updated')
-      .gt('quantity', 0);
-
     if (!auth.isSuperAdmin) {
       whQuery = whQuery.in('id', auth.assignedWhIds);
-      invQuery = invQuery.in('warehouse_id', auth.assignedWhIds);
     }
 
     const [
       { data: warehouses, error: whErr },
-      { data: invRows, error: invErr },
       { data: rawProducts, error: prodErr },
       { data: allDps, error: dpErr },
       { data: manifestTypes },
       { data: partners },
     ] = await Promise.all([
       whQuery,
-      invQuery,
       supabase.from('products').select('*'),
       supabase
         .from('distribution_points')
@@ -1086,7 +1104,6 @@ export async function GET(req: NextRequest) {
     ]);
 
     if (whErr) throw whErr;
-    if (invErr) throw invErr;
     if (prodErr) throw prodErr;
     if (dpErr) throw dpErr;
 
@@ -1101,7 +1118,7 @@ export async function GET(req: NextRequest) {
 
     const whById = new Map<string, { id: string; name: string; code: string | null }>();
     for (const w of warehouses || []) {
-      whById.set(w.id, { id: w.id, name: w.name, code: w.code || null });
+      whById.set(String(w.id), { id: String(w.id), name: w.name, code: w.code || null });
     }
 
     const prodById = new Map<
@@ -1116,8 +1133,8 @@ export async function GET(req: NextRequest) {
       }
     >();
     for (const p of rawProducts || []) {
-      prodById.set(p.id, {
-        id: p.id,
+      prodById.set(String(p.id), {
+        id: String(p.id),
         name: p.name || 'Unknown Product',
         code: p.code || null,
         unit_type: p.unit_type || null,
@@ -1126,32 +1143,94 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const enrichedInventory = (invRows || [])
-      .map((row: any) => {
-        const wh = whById.get(row.warehouse_id) || null;
-        const prod = prodById.get(row.product_id) || null;
-        return {
-          id: row.id,
-          warehouse_id: row.warehouse_id,
-          product_id: row.product_id,
-          quantity: Number(row.quantity) || 0,
-          last_updated: row.last_updated || null,
-          warehouses: wh,
-          products: prod,
-        };
-      })
-      .sort((a, b) => {
-        const seqA = a.products?.sort_order || 0;
-        const seqB = b.products?.sort_order || 0;
-        if (seqA !== seqB) {
-          if (seqA <= 0) return 1;
-          if (seqB <= 0) return -1;
-          return seqA - seqB;
+    let enrichedInventory: any[] = [];
+
+    if (!isHistorical) {
+      // লাইভ স্টক (আজকের তারিখ বা ভবিষ্যৎ)
+      let invQuery = supabase
+        .from('inventory')
+        .select('id, warehouse_id, product_id, quantity, last_updated')
+        .gt('quantity', 0);
+      if (!auth.isSuperAdmin) {
+        invQuery = invQuery.in('warehouse_id', auth.assignedWhIds);
+      }
+      const { data: invRows, error: invErr } = await invQuery;
+      if (invErr) throw invErr;
+
+      enrichedInventory = (invRows || []).map((row: any) => ({
+        id: row.id,
+        warehouse_id: String(row.warehouse_id),
+        product_id: String(row.product_id),
+        quantity: Number(row.quantity) || 0,
+        last_updated: row.last_updated || null,
+        warehouses: whById.get(String(row.warehouse_id)) || null,
+        products: prodById.get(String(row.product_id)) || null,
+      }));
+    } else {
+      // পূর্বের যেকোনো তারিখের Closing Stock (inventory_transactions লেজার থেকে নির্ভুল হিসাব)
+      const txRows = await fetchAllInventoryTransactions(
+        supabase,
+        scopedWhIds,
+        null,
+        gmt6EndOfDayIso(effectiveStockDate)
+      );
+
+      const balMap = new Map<
+        string,
+        { whId: string; prodId: string; qty: number; lastUpdated: string | null }
+      >();
+
+      for (const t of txRows) {
+        const txDate = toGmt6DateKey(t.created_at);
+        if (txDate && txDate > effectiveStockDate) continue;
+
+        const whId = String(t.warehouse_id || '').trim();
+        const prodId = String(t.product_id || '').trim();
+        if (!whId || !prodId) continue;
+
+        const txType = String(t.transaction_type || '').trim().toUpperCase();
+        const q = Math.abs(Number(t.quantity) || 0);
+        let delta = 0;
+        if (txType === 'IN' || txType === 'RECEIVE') delta = q;
+        else if (txType === 'OUT' || txType === 'DAMAGE') delta = -q;
+        else continue;
+
+        const key = `${whId}__${prodId}`;
+        const cur = balMap.get(key) || { whId, prodId, qty: 0, lastUpdated: null };
+        cur.qty += delta;
+        if (t.created_at && (!cur.lastUpdated || String(t.created_at) > cur.lastUpdated)) {
+          cur.lastUpdated = String(t.created_at);
         }
-        const pCmp = (a.products?.name || '').localeCompare(b.products?.name || '');
-        if (pCmp !== 0) return pCmp;
-        return (a.warehouses?.name || '').localeCompare(b.warehouses?.name || '');
-      });
+        balMap.set(key, cur);
+      }
+
+      for (const rec of balMap.values()) {
+        const roundedQty = Math.round(rec.qty);
+        if (roundedQty === 0) continue;
+        enrichedInventory.push({
+          id: `hist_${rec.whId}_${rec.prodId}_${effectiveStockDate}`,
+          warehouse_id: rec.whId,
+          product_id: rec.prodId,
+          quantity: roundedQty,
+          last_updated: rec.lastUpdated,
+          warehouses: whById.get(rec.whId) || null,
+          products: prodById.get(rec.prodId) || null,
+        });
+      }
+    }
+
+    enrichedInventory.sort((a, b) => {
+      const seqA = a.products?.sort_order || 0;
+      const seqB = b.products?.sort_order || 0;
+      if (seqA !== seqB) {
+        if (seqA <= 0) return 1;
+        if (seqB <= 0) return -1;
+        return seqA - seqB;
+      }
+      const pCmp = (a.products?.name || '').localeCompare(b.products?.name || '');
+      if (pCmp !== 0) return pCmp;
+      return (a.warehouses?.name || '').localeCompare(b.warehouses?.name || '');
+    });
 
     const totalUnits = enrichedInventory.reduce((sum, r) => sum + r.quantity, 0);
     const lowStockCount = enrichedInventory.filter((r) => r.quantity < 10).length;
@@ -1161,6 +1240,8 @@ export async function GET(req: NextRequest) {
         ok: true,
         today_gmt6: todayGmt6,
         month_start_gmt6: monthStartGmt6,
+        stock_date: effectiveStockDate,
+        is_historical: isHistorical,
         is_super_admin: auth.isSuperAdmin,
         no_wh_assigned: false,
         warehouses: warehouses || [],
@@ -1219,20 +1300,29 @@ export async function POST(req: NextRequest) {
       scopedWarehouseIds = [requestedWhId];
     }
 
-    // ১. Excel/PDF এক্সপোর্টের জন্য সব সিলেক্টেড আইটেমের লেনদেন একসাথে লোড
+    // ১. Excel/PDF এক্সপোর্টের জন্য সব সিলেক্টেড আইটেমের লেনদেন একসাথে লোড (Optional as_of_date সাপোর্টসহ)
     if (action === 'get_bulk_transactions') {
       const requestedKeys: string[] = Array.isArray(payload?.keys)
         ? payload.keys.map((k: any) => String(k || '').trim()).filter(Boolean)
         : [];
       const keySet = requestedKeys.length > 0 ? new Set(requestedKeys) : null;
+      const asOfRaw = String(payload?.as_of_date || '').split('T')[0].trim();
+      const validAsOf = /^\d{4}-\d{2}-\d{2}$/.test(asOfRaw) ? asOfRaw : null;
 
-      const rawTxns = await fetchAllInventoryTransactions(supabase, scopedWarehouseIds);
+      const rawTxns = await fetchAllInventoryTransactions(
+        supabase,
+        scopedWarehouseIds,
+        null,
+        validAsOf ? gmt6EndOfDayIso(validAsOf) : null
+      );
       const { grouped } = await enrichTransactionsList(supabase, rawTxns);
 
       const transactionsByKey: Record<string, EnrichedStockTransaction[]> = {};
       for (const [k, list] of grouped.entries()) {
         if (keySet && !keySet.has(k)) continue;
-        transactionsByKey[k] = list;
+        transactionsByKey[k] = validAsOf
+          ? list.filter((t) => !t.tx_date_gmt6 || t.tx_date_gmt6 <= validAsOf)
+          : list;
       }
 
       return NextResponse.json(

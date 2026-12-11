@@ -1,64 +1,49 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ExcelJS from 'exceljs';
-import { saveAs } from 'file-saver';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
 import TransactionExportModal, {
   GranularTxSubType,
   StockTransactionItem,
   TxHistoryViewTab,
-  toExcelGmt6Date,
-  toExcelGmt6Time,
 } from './components/TransactionExportModal';
 import {
-  CompactStockMiniLedger,
   PaginationBar,
   TransactionTableView,
   formatGmt6DateTime,
 } from './components/TransactionTableView';
+import CurrentStockTab, { StockRow, WarehouseLite } from './components/CurrentStockTab';
 import {
-  AlertTriangle,
+  GreenTickSuccessModal,
+  MismatchModalData,
+  MismatchPasswordGateModal,
+  MismatchPreviewAdjustModal,
+  MismatchPreviewItem,
+} from './components/MismatchReconcileModals';
+import {
   ArrowLeft,
   ArrowUpDown,
-  Building2,
   CheckCircle2,
-  CheckSquare,
   ChevronDown,
   ChevronUp,
   ClipboardList,
-  Clock,
   FileSpreadsheet,
   FileText,
   History,
-  KeyRound,
   Layers,
   Loader2,
   Lock,
   MapPin,
-  Minus,
   Package,
-  Plus,
   RefreshCw,
   RotateCcw,
   Scale,
   Search,
-  ShieldCheck,
-  Square,
   Table2,
   Tag,
   Warehouse,
-  X,
   XCircle,
 } from 'lucide-react';
-
-interface WarehouseLite {
-  id: string;
-  name: string;
-  code: string | null;
-}
 
 interface DpLite {
   id: string;
@@ -73,55 +58,6 @@ interface ManifestTypeLite {
   id: string;
   name: string;
   sort_order?: number;
-}
-
-interface StockRow {
-  id: string;
-  warehouse_id: string;
-  product_id: string;
-  quantity: number;
-  last_updated: string | null;
-  warehouses: WarehouseLite | null;
-  products: {
-    id: string;
-    name: string;
-    code: string | null;
-    unit_type: string | null;
-    product_type: string | null;
-    sort_order: number;
-  } | null;
-}
-
-interface TxCacheEntry {
-  loading: boolean;
-  error?: string;
-  transactions: StockTransactionItem[];
-  summary?: {
-    count: number;
-    total_in: number;
-    total_out: number;
-    net_balance: number;
-  };
-}
-
-interface MismatchPreviewItem {
-  key: string;
-  warehouse_id: string;
-  warehouse_name: string;
-  warehouse_code: string | null;
-  product_id: string;
-  product_name: string;
-  product_code: string | null;
-  product_type: string | null;
-  unit_type: string | null;
-  inventory_qty: number;
-  ledger_qty: number;
-  difference: number;
-  in_total: number;
-  out_total: number;
-  tx_count: number;
-  action_type: 'update' | 'insert' | 'zero_out' | 'dedupe';
-  duplicate_row_count: number;
 }
 
 type TxSortOption =
@@ -161,6 +97,20 @@ function getGmt6NowString(): string {
   return formatGmt6DateTime(new Date().toISOString()) + ' (GMT+6)';
 }
 
+function formatIsoDateLabel(iso?: string | null): string {
+  if (!iso) return '-';
+  const clean = String(iso).split('T')[0];
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return clean;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
 function subtractDaysIso(isoDate: string, days: number): string {
   const [y, m, d] = String(isoDate || '').split('-').map(Number);
   if (!y || !m || !d) return isoDate;
@@ -180,17 +130,18 @@ function buildAuthHeaders(): Record<string, string> {
       if (parsed?.id) headers['x-user-id'] = String(parsed.id);
     }
   } catch {
-    // সার্ভার HttpOnly কুকি দিয়ে অটো-অথেন্টিকেশন সম্পন্ন করবে
+    // HttpOnly cookie handles auth automatically
   }
   return headers;
 }
 
 export default function WarehouseStockAndHistoryPage() {
-  // 1st Tab: Transaction History (DEFAULT) | 2nd Tab: Current Stock
+  // 1st Tab: Transaction History (DEFAULT) | 2nd Tab: Current Stock Overview
   const [activeMainTab, setActiveMainTab] = useState<'transactions' | 'stock'>('transactions');
 
   // Shared Master Data
   const [inventory, setInventory] = useState<StockRow[]>([]);
+  const [liveInventory, setLiveInventory] = useState<StockRow[]>([]);
   const [warehouses, setWarehouses] = useState<WarehouseLite[]>([]);
   const [distributionPoints, setDistributionPoints] = useState<DpLite[]>([]);
   const [manifestTypesList, setManifestTypesList] = useState<ManifestTypeLite[]>([]);
@@ -198,18 +149,20 @@ export default function WarehouseStockAndHistoryPage() {
   const [monthStartGmt6, setMonthStartGmt6] = useState<string>('');
   const [noWhAssigned, setNoWhAssigned] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [exportingKind, setExportingKind] = useState<'excel' | 'pdf' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // =========================================================================
+  // Tab 2 Date & Warehouse States (lifted for Header + Mismatch Scope)
+  const [stockDate, setStockDate] = useState<string>('');
+  const [isHistoricalStock, setIsHistoricalStock] = useState<boolean>(false);
+  const [selectedWh, setSelectedWh] = useState<string>('');
+  const [stockCacheResetToken, setStockCacheResetToken] = useState<number>(0);
+
   // TAB 1: TRANSACTION HISTORY HUB (6 ARRANGEMENT SUB-TABS)
-  // =========================================================================
   const [txViewTab, setTxViewTab] = useState<TxHistoryViewTab>('general');
   const [allTxns, setAllTxns] = useState<StockTransactionItem[]>([]);
   const [txTabLoaded, setTxTabLoaded] = useState<boolean>(false);
   const [txTabLoading, setTxTabLoading] = useState<boolean>(false);
 
-  // Filters
   const [txFromDate, setTxFromDate] = useState<string>('');
   const [txToDate, setTxToDate] = useState<string>('');
   const [txDpFilter, setTxDpFilter] = useState<string>('ALL');
@@ -227,48 +180,21 @@ export default function WarehouseStockAndHistoryPage() {
   const [txSubTypeFilter, setTxSubTypeFilter] = useState<'ALL' | GranularTxSubType>('ALL');
   const [txSortBy, setTxSortBy] = useState<TxSortOption>('latest');
 
-  // Interactive Export Studio Modal for Tab 1
   const [exportModalOpen, setExportModalOpen] = useState<boolean>(false);
   const [exportModalFormat, setExportModalFormat] = useState<'excel' | 'pdf'>('excel');
 
-  // Collapse & Pagination States
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [groupPageByKey, setGroupPageByKey] = useState<Record<string, number>>({});
   const [groupVisiblePagesByKey, setGroupVisiblePagesByKey] = useState<Record<string, number>>({});
   const [flatPage, setFlatPage] = useState<number>(1);
   const [flatVisiblePages, setFlatVisiblePages] = useState<number>(INITIAL_VISIBLE_PAGES);
 
-  // =========================================================================
-  // TAB 2: CURRENT STOCK STATES
-  // =========================================================================
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [selectedWh, setSelectedWh] = useState<string>('');
-  const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
-  const [lowStockOnly, setLowStockOnly] = useState<boolean>(false);
-  const [includeTxInExport, setIncludeTxInExport] = useState<boolean>(false);
-
-  const [expandedRowKeys, setExpandedRowKeys] = useState<Record<string, boolean>>({});
-  const [txCache, setTxCache] = useState<Record<string, TxCacheEntry>>({});
-  const [txPageByKey, setTxPageByKey] = useState<Record<string, number>>({});
-  const [txVisiblePagesByKey, setTxVisiblePagesByKey] = useState<Record<string, number>>({});
-  const [txDirFilterByKey, setTxDirFilterByKey] = useState<Record<string, 'ALL' | 'IN' | 'OUT'>>(
-    {}
-  );
-
-  // =========================================================================
   // MASTER-PASSWORD-LOCKED CHECK MISMATCH & ADJUST STATES
-  // =========================================================================
   const [mismatchAuthOpen, setMismatchAuthOpen] = useState<boolean>(false);
   const [mismatchAuthPwd, setMismatchAuthPwd] = useState<string>('');
   const [mismatchAuthErr, setMismatchAuthErr] = useState<string>('');
   const [checkingMismatch, setCheckingMismatch] = useState<boolean>(false);
-  const [mismatchModal, setMismatchModal] = useState<{
-    checkedAt: string;
-    checkedPairs: number;
-    txScanned: number;
-    totalAbsDiff: number;
-    mismatches: MismatchPreviewItem[];
-  } | null>(null);
+  const [mismatchModal, setMismatchModal] = useState<MismatchModalData | null>(null);
   const [selectedMismatchKeys, setSelectedMismatchKeys] = useState<Set<string>>(new Set());
   const [adjustMasterPwd, setAdjustMasterPwd] = useState<string>('');
   const [adjustError, setAdjustError] = useState<string>('');
@@ -276,10 +202,9 @@ export default function WarehouseStockAndHistoryPage() {
 
   // Toast & Success Popup
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [successPopup, setSuccessPopup] = useState<{
-    title: string;
-    subtitle: string;
-  } | null>(null);
+  const [successPopup, setSuccessPopup] = useState<{ title: string; subtitle: string } | null>(
+    null
+  );
 
   const showNotice = useCallback((type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
@@ -300,48 +225,73 @@ export default function WarehouseStockAndHistoryPage() {
   }, []);
 
   // =========================================================================
-  // LOAD MASTER STOCK + TRANSACTION HISTORY
+  // FETCH STOCK (TODAY LIVE OR ANY HISTORICAL DATE) & TRANSACTIONS
   // =========================================================================
-  const fetchStockData = useCallback(async () => {
-    setIsLoading(true);
-    setErrorMsg('');
-    try {
-      const headers = buildAuthHeaders();
-      const res = await fetch('/api/warehouse/stock', { headers, cache: 'no-store' });
-      if (res.status === 401) {
-        window.location.replace('/login');
-        return;
-      }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load stock overview.');
+  const fetchStockData = useCallback(
+    async (dateOverride?: string) => {
+      setIsLoading(true);
+      setErrorMsg('');
+      try {
+        const headers = buildAuthHeaders();
+        const targetDate = dateOverride !== undefined ? dateOverride : stockDate;
+        const url = targetDate
+          ? `/api/warehouse/stock?stockDate=${encodeURIComponent(targetDate)}`
+          : '/api/warehouse/stock';
 
-      const allowedWhs: WarehouseLite[] = data.warehouses || [];
-      setWarehouses(allowedWhs);
-      setDistributionPoints(data.distribution_points || []);
-      setManifestTypesList(data.manifest_types || []);
-      setInventory(data.inventory || []);
-      setNoWhAssigned(Boolean(data.no_wh_assigned));
+        const res = await fetch(url, { headers, cache: 'no-store' });
+        if (res.status === 401) {
+          window.location.replace('/login');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to load stock overview.');
 
-      if (data.today_gmt6) {
-        setTodayGmt6(data.today_gmt6);
-        setTxToDate((prev) => prev || data.today_gmt6);
-      }
-      if (data.month_start_gmt6) {
-        setMonthStartGmt6(data.month_start_gmt6);
-        setTxFromDate((prev) => prev || data.month_start_gmt6);
-      }
+        const allowedWhs: WarehouseLite[] = data.warehouses || [];
+        const rows: StockRow[] = data.inventory || [];
+        const isHist = Boolean(data.is_historical);
 
-      setSelectedWh((prev) => {
-        if (allowedWhs.length === 1) return allowedWhs[0].id;
-        if (prev && !allowedWhs.some((w) => w.id === prev)) return '';
-        return prev;
-      });
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Unable to fetch warehouse stock.');
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
+        setWarehouses(allowedWhs);
+        setDistributionPoints(data.distribution_points || []);
+        setManifestTypesList(data.manifest_types || []);
+        setInventory(rows);
+        if (!isHist) setLiveInventory(rows);
+        setIsHistoricalStock(isHist);
+        setNoWhAssigned(Boolean(data.no_wh_assigned));
+
+        if (data.today_gmt6) {
+          setTodayGmt6(data.today_gmt6);
+          setTxToDate((prev) => prev || data.today_gmt6);
+        }
+        if (data.stock_date) {
+          setStockDate(data.stock_date);
+        } else if (data.today_gmt6) {
+          setStockDate((prev) => prev || data.today_gmt6);
+        }
+        if (data.month_start_gmt6) {
+          setMonthStartGmt6(data.month_start_gmt6);
+          setTxFromDate((prev) => prev || data.month_start_gmt6);
+        }
+
+        setSelectedWh((prev) => {
+          if (allowedWhs.length === 1) return allowedWhs[0].id;
+          if (prev && !allowedWhs.some((w) => w.id === prev)) return '';
+          return prev;
+        });
+      } catch (err: any) {
+        setErrorMsg(err?.message || 'Unable to fetch warehouse stock.');
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [stockDate]
+  );
+
+  const handleStockDateChange = (nextDate: string) => {
+    const chosen = nextDate || todayGmt6;
+    setStockDate(chosen);
+    setStockCacheResetToken((n) => n + 1);
+    fetchStockData(chosen);
+  };
 
   const fetchAllTransactions = useCallback(
     async (fromOverride?: string, toOverride?: string) => {
@@ -388,8 +338,8 @@ export default function WarehouseStockAndHistoryPage() {
   );
 
   useEffect(() => {
-    fetchStockData();
-  }, [fetchStockData]);
+    fetchStockData('');
+  }, []);
 
   useEffect(() => {
     if (!isLoading && !noWhAssigned && !txTabLoaded && !txTabLoading) {
@@ -449,20 +399,15 @@ export default function WarehouseStockAndHistoryPage() {
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) => {
-      if (a.sort !== b.sort) return a.sort - b.sort;
-      return a.name.localeCompare(b.name);
-    });
+    return Array.from(map.values()).sort((a, b) =>
+      a.sort !== b.sort ? a.sort - b.sort : a.name.localeCompare(b.name)
+    );
   }, [distributionPoints, allTxns]);
 
   const manifestTypeOptions = useMemo(() => {
     const set = new Set<string>();
-    manifestTypesList.forEach((mt) => {
-      if (mt.name) set.add(mt.name);
-    });
-    allTxns.forEach((tx) => {
-      if (tx.manifest_type) set.add(tx.manifest_type);
-    });
+    manifestTypesList.forEach((mt) => mt.name && set.add(mt.name));
+    allTxns.forEach((tx) => tx.manifest_type && set.add(tx.manifest_type));
     return Array.from(set).sort((a, b) => {
       if (a === 'Warehouse Ops') return 1;
       if (b === 'Warehouse Ops') return -1;
@@ -592,7 +537,6 @@ export default function WarehouseStockAndHistoryPage() {
     txSortBy,
   ]);
 
-  // Scoped Live Stock Qty for the new "Total Stock Qty" KPI Card in Tab 1
   const scopedLiveStockUnits = useMemo(() => {
     const codeTokens = txCodeFilter
       .toLowerCase()
@@ -600,7 +544,6 @@ export default function WarehouseStockAndHistoryPage() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    // If a DP is selected, restrict live stock to warehouses linked to that DP
     let allowedDpWhIds: Set<string> | null = null;
     if (txDpFilter !== 'ALL') {
       const dpObj = distributionPoints.find((d) => d.id === txDpFilter);
@@ -611,7 +554,7 @@ export default function WarehouseStockAndHistoryPage() {
       }
     }
 
-    return inventory.reduce((sum, row) => {
+    return liveInventory.reduce((sum, row) => {
       if (txWhFilter !== 'ALL' && row.warehouse_id !== txWhFilter) return sum;
       if (allowedDpWhIds && allowedDpWhIds.size > 0 && !allowedDpWhIds.has(row.warehouse_id)) {
         return sum;
@@ -622,7 +565,7 @@ export default function WarehouseStockAndHistoryPage() {
       if (codeTokens.length > 0 && !codeTokens.some((tok) => pCode.includes(tok))) return sum;
       return sum + (Number(row.quantity) || 0);
     }, 0);
-  }, [inventory, txWhFilter, txDpFilter, distributionPoints, txSelectedProducts, txCodeFilter]);
+  }, [liveInventory, txWhFilter, txDpFilter, distributionPoints, txSelectedProducts, txCodeFilter]);
 
   const txTabSummary = useMemo(() => {
     let totalIn = 0;
@@ -642,7 +585,6 @@ export default function WarehouseStockAndHistoryPage() {
     };
   }, [filteredAndSortedTxns]);
 
-  // VIEW 2: DP-WISE GROUPING
   const dpGroupedTransactions = useMemo(() => {
     const map = new Map<
       string,
@@ -656,7 +598,6 @@ export default function WarehouseStockAndHistoryPage() {
         items: StockTransactionItem[];
       }
     >();
-
     for (const tx of filteredAndSortedTxns) {
       let grp = map.get(tx.dp_id);
       if (!grp) {
@@ -675,14 +616,11 @@ export default function WarehouseStockAndHistoryPage() {
       if (tx.direction === 'IN') grp.totalIn += tx.quantity;
       else grp.totalOut += tx.quantity;
     }
-
-    return Array.from(map.values()).sort((a, b) => {
-      if (a.dpSort !== b.dpSort) return a.dpSort - b.dpSort;
-      return a.dpName.localeCompare(b.dpName);
-    });
+    return Array.from(map.values()).sort((a, b) =>
+      a.dpSort !== b.dpSort ? a.dpSort - b.dpSort : a.dpName.localeCompare(b.dpName)
+    );
   }, [filteredAndSortedTxns]);
 
-  // VIEW 3 (NEW): WAREHOUSE-WISE GROUPING (WH-Wise)
   const whGroupedTransactions = useMemo(() => {
     const map = new Map<
       string,
@@ -695,7 +633,6 @@ export default function WarehouseStockAndHistoryPage() {
         items: StockTransactionItem[];
       }
     >();
-
     for (const tx of filteredAndSortedTxns) {
       let grp = map.get(tx.warehouse_id);
       if (!grp) {
@@ -713,7 +650,6 @@ export default function WarehouseStockAndHistoryPage() {
       if (tx.direction === 'IN') grp.totalIn += tx.quantity;
       else grp.totalOut += tx.quantity;
     }
-
     return Array.from(map.values()).sort((a, b) => {
       const codeCmp = String(a.whCode || '').localeCompare(String(b.whCode || ''), undefined, {
         numeric: true,
@@ -722,7 +658,6 @@ export default function WarehouseStockAndHistoryPage() {
     });
   }, [filteredAndSortedTxns]);
 
-  // VIEW 4: PRODUCT-WISE GROUPING
   const productGroupedTransactions = useMemo(() => {
     const map = new Map<
       string,
@@ -737,7 +672,6 @@ export default function WarehouseStockAndHistoryPage() {
         items: StockTransactionItem[];
       }
     >();
-
     for (const tx of filteredAndSortedTxns) {
       let grp = map.get(tx.product_id);
       if (!grp) {
@@ -757,7 +691,6 @@ export default function WarehouseStockAndHistoryPage() {
       if (tx.direction === 'IN') grp.totalIn += tx.quantity;
       else grp.totalOut += tx.quantity;
     }
-
     return Array.from(map.values()).sort((a, b) => {
       const c = String(a.productCode || '').localeCompare(String(b.product_code || ''), undefined, {
         numeric: true,
@@ -766,7 +699,6 @@ export default function WarehouseStockAndHistoryPage() {
     });
   }, [filteredAndSortedTxns]);
 
-  // VIEW 5: DP -> MANIFEST 2-LEVEL HIERARCHY
   const dpManifestGrouped = useMemo(() => {
     return dpGroupedTransactions.map((dpGrp) => {
       const mMap = new Map<
@@ -781,7 +713,6 @@ export default function WarehouseStockAndHistoryPage() {
           items: StockTransactionItem[];
         }
       >();
-
       for (const tx of dpGrp.items) {
         const mKey = `${dpGrp.dpId}__${tx.manifest_id || tx.manifest_title}`;
         let mGrp = mMap.get(mKey);
@@ -801,7 +732,6 @@ export default function WarehouseStockAndHistoryPage() {
         if (tx.direction === 'IN') mGrp.totalIn += tx.quantity;
         else mGrp.totalOut += tx.quantity;
       }
-
       const manifests = Array.from(mMap.values()).sort((a, b) => {
         const aOps = a.manifestId ? 0 : 1;
         const bOps = b.manifestId ? 0 : 1;
@@ -809,12 +739,10 @@ export default function WarehouseStockAndHistoryPage() {
         const tCmp = a.manifestType.localeCompare(b.manifestType);
         return tCmp !== 0 ? tCmp : a.manifestTitle.localeCompare(b.manifestTitle);
       });
-
       return { ...dpGrp, manifests };
     });
   }, [dpGroupedTransactions]);
 
-  // VIEW 6: MANIFEST TYPE + DP + MANIFEST FLAT
   const manifestTypeFlatRows = useMemo(() => {
     if (txSortBy !== 'latest') return filteredAndSortedTxns;
     return [...filteredAndSortedTxns].sort((a, b) => {
@@ -852,107 +780,12 @@ export default function WarehouseStockAndHistoryPage() {
   ]);
 
   // =========================================================================
-  // TAB 2 (CURRENT STOCK) DERIVED DATA & COMPACT MINI LEDGER LOADER
+  // MASTER-PASSWORD-LOCKED CHECK MISMATCH & ADJUST HANDLERS
   // =========================================================================
-  const filteredInventory = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return inventory.filter((item) => {
-      if (selectedWh && item.warehouse_id !== selectedWh) return false;
-      const pType = String(item.products?.product_type || '').toUpperCase();
-      if (categoryFilter === 'LPG' && !pType.includes('LPG')) return false;
-      if (categoryFilter === 'NFI' && pType.includes('LPG')) return false;
-      if (lowStockOnly && item.quantity >= 10) return false;
-      if (q) {
-        const hit =
-          (item.products?.name || '').toLowerCase().includes(q) ||
-          (item.products?.code || '').toLowerCase().includes(q) ||
-          (item.warehouses?.name || '').toLowerCase().includes(q) ||
-          (item.warehouses?.code || '').toLowerCase().includes(q);
-        if (!hit) return false;
-      }
-      return true;
-    });
-  }, [inventory, selectedWh, categoryFilter, lowStockOnly, searchQuery]);
-
-  const totalUniqueItems = filteredInventory.length;
-  const totalUnits = useMemo(
-    () => filteredInventory.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0),
-    [filteredInventory]
-  );
-  const lowStockCount = useMemo(
-    () => filteredInventory.filter((item) => item.quantity < 10).length,
-    [filteredInventory]
-  );
-
   const selectedWhLabel = selectedWh
     ? warehouses.find((w) => w.id === selectedWh)?.name || 'Selected Warehouse'
     : `All Assigned Warehouses (${warehouses.length})`;
 
-  const loadTransactionsForRow = async (warehouseId: string, productId: string, force = false) => {
-    const rowKey = `${warehouseId}__${productId}`;
-    if (!force && txCache[rowKey] && !txCache[rowKey].loading && !txCache[rowKey].error) return;
-
-    setTxCache((prev) => ({
-      ...prev,
-      [rowKey]: {
-        loading: true,
-        transactions: prev[rowKey]?.transactions || [],
-        summary: prev[rowKey]?.summary,
-      },
-    }));
-
-    try {
-      const headers = buildAuthHeaders();
-      const res = await fetch(
-        `/api/warehouse/stock?mode=transactions&warehouseId=${encodeURIComponent(
-          warehouseId
-        )}&productId=${encodeURIComponent(productId)}`,
-        { headers, cache: 'no-store' }
-      );
-      if (res.status === 401) {
-        window.location.replace('/login');
-        return;
-      }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load transactions.');
-
-      setTxCache((prev) => ({
-        ...prev,
-        [rowKey]: {
-          loading: false,
-          transactions: data.transactions || [],
-          summary: data.summary,
-        },
-      }));
-    } catch (err: any) {
-      setTxCache((prev) => ({
-        ...prev,
-        [rowKey]: {
-          loading: false,
-          error: err?.message || 'Unable to load transactions.',
-          transactions: [],
-        },
-      }));
-    }
-  };
-
-  const handleToggleRowTransactions = (item: StockRow) => {
-    const rowKey = `${item.warehouse_id}__${item.product_id}`;
-    const nextOpen = !expandedRowKeys[rowKey];
-    setExpandedRowKeys((prev) => ({ ...prev, [rowKey]: nextOpen }));
-    if (nextOpen) {
-      setTxPageByKey((prev) => ({ ...prev, [rowKey]: prev[rowKey] || 1 }));
-      setTxVisiblePagesByKey((prev) => ({
-        ...prev,
-        [rowKey]: prev[rowKey] || INITIAL_VISIBLE_PAGES,
-      }));
-      loadTransactionsForRow(item.warehouse_id, item.product_id, false);
-    }
-  };
-
-  // =========================================================================
-  // MASTER-PASSWORD-PROTECTED CHECK MISMATCH & ADJUST HANDLERS
-  // =========================================================================
   const handleOpenMismatchGate = () => {
     setMismatchAuthPwd('');
     setMismatchAuthErr('');
@@ -1012,10 +845,6 @@ export default function WarehouseStockAndHistoryPage() {
   const handleConfirmAdjustMismatch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mismatchModal || selectedMismatchKeys.size === 0) return;
-    if (!adjustMasterPwd.trim()) {
-      setAdjustError('Please enter the Common Master Password.');
-      return;
-    }
 
     setIsAdjusting(true);
     setAdjustError('');
@@ -1044,8 +873,8 @@ export default function WarehouseStockAndHistoryPage() {
       setMismatchModal(null);
       setAdjustMasterPwd('');
       setMismatchAuthPwd('');
-      setTxCache({});
-      await fetchStockData();
+      setStockCacheResetToken((n) => n + 1);
+      await fetchStockData(stockDate);
       if (txTabLoaded) await fetchAllTransactions();
 
       setSuccessPopup({
@@ -1061,558 +890,7 @@ export default function WarehouseStockAndHistoryPage() {
     }
   };
 
-  // =========================================================================
-  // TAB 2 (CURRENT STOCK) EXPORTS (TRUE EXCEL DATE/TIME + SIGN COLUMN + UNSIGNED QTY)
-  // =========================================================================
-  const fetchBulkTransactionsForExport = async (): Promise<
-    Record<string, StockTransactionItem[]>
-  > => {
-    const keys = filteredInventory.map((item) => `${item.warehouse_id}__${item.product_id}`);
-    const headers = { 'Content-Type': 'application/json', ...buildAuthHeaders() };
-    const res = await fetch('/api/warehouse/stock', {
-      method: 'POST',
-      headers,
-      cache: 'no-store',
-      body: JSON.stringify({
-        action: 'get_bulk_transactions',
-        payload: { warehouse_id: selectedWh || undefined, keys },
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to load transactions for export.');
-    return data.transactions_by_key || {};
-  };
-
-  const handleExportStockExcel = async () => {
-    if (filteredInventory.length === 0) return;
-    setExportingKind('excel');
-    try {
-      const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'NGO Distribution System';
-      workbook.created = new Date();
-
-      const thinBorder: any = {
-        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-      };
-      const strongBorder: any = {
-        top: { style: 'medium', color: { argb: 'FF0F172A' } },
-        left: { style: 'thin', color: { argb: 'FF334155' } },
-        bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
-        right: { style: 'thin', color: { argb: 'FF334155' } },
-      };
-
-      // Sheet 1: Current Stock
-      const sheet = workbook.addWorksheet('Current Stock', {
-        views: [{ state: 'frozen', ySplit: 3 }],
-        pageSetup: { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
-      });
-
-      sheet.columns = [
-        { key: 'sl', width: 7 },
-        { key: 'wh_code', width: 11 },
-        { key: 'wh_name', width: 28 },
-        { key: 'prod_code', width: 14 },
-        { key: 'prod_name', width: 34 },
-        { key: 'qty', width: 16 },
-        { key: 'unit', width: 10 },
-        { key: 'upd_date', width: 14 },
-        { key: 'upd_time', width: 12 },
-      ];
-
-      const r1 = sheet.addRow([`WAREHOUSE CURRENT STOCK OVERVIEW — ${selectedWhLabel}`]);
-      sheet.mergeCells('A1:I1');
-      r1.height = 26;
-      sheet.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
-      sheet.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
-      sheet.getCell('A1').alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-
-      const r2 = sheet.addRow([
-        `Filter: ${categoryFilter}${lowStockOnly ? ' • Low Stock (<10)' : ''}  |  Items: ${totalUniqueItems}  |  Total Units: ${totalUnits.toLocaleString()}  |  Generated: ${getGmt6NowString()}`,
-      ]);
-      sheet.mergeCells('A2:I2');
-      r2.height = 19;
-      sheet.getCell('A2').font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FFE2E8F0' } };
-      sheet.getCell('A2').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
-      sheet.getCell('A2').alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-
-      const headRow = sheet.addRow([
-        'SL',
-        'WH Code',
-        'Warehouse Name',
-        'Product Code',
-        'Product Name',
-        'Available Stock',
-        'Unit',
-        'Updated Date',
-        'Updated Time',
-      ]);
-      headRow.height = 28;
-      headRow.eachCell((cell, cn) => {
-        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: cn === 6 ? 'FF047857' : 'FF1E293B' },
-        };
-        cell.alignment = {
-          vertical: 'middle',
-          horizontal: cn === 3 || cn === 5 ? 'left' : cn === 6 ? 'right' : 'center',
-        };
-        cell.border = strongBorder;
-      });
-
-      const firstRow = 4;
-      filteredInventory.forEach((item, idx) => {
-        const row = sheet.addRow([
-          idx + 1,
-          item.warehouses?.code || '-',
-          item.warehouses?.name || 'Unknown',
-          item.products?.code || '-',
-          item.products?.name || 'Unknown',
-          item.quantity,
-          item.products?.unit_type || 'pcs',
-          toExcelGmt6Date(item.last_updated),
-          toExcelGmt6Time(item.last_updated),
-        ]);
-        row.height = 22;
-        const isEven = idx % 2 === 0;
-        row.eachCell((cell, cn) => {
-          cell.border = thinBorder;
-          cell.fill = {
-            type: 'pattern',
-            pattern: 'solid',
-            fgColor: { argb: cn === 6 ? (isEven ? 'FFF0FDF4' : 'FFDCFCE7') : isEven ? 'FFFFFFFF' : 'FFF8FAFC' },
-          };
-          cell.font = {
-            name: cn === 2 || cn === 4 ? 'Consolas' : 'Calibri',
-            size: 10,
-            bold: cn === 5 || cn === 6 || cn === 2 || cn === 4,
-            color: { argb: cn === 6 ? (item.quantity < 10 ? 'FFBE123C' : 'FF047857') : 'FF0F172A' },
-          };
-          cell.alignment = {
-            vertical: 'middle',
-            horizontal: cn === 3 || cn === 5 ? 'left' : cn === 6 ? 'right' : 'center',
-          };
-          if (cn === 6) cell.numFmt = '#,##0';
-          if (cn === 8 && cell.value instanceof Date) cell.numFmt = 'dd-mmm-yyyy';
-          if (cn === 9 && typeof cell.value === 'number') cell.numFmt = 'hh:mm AM/PM';
-        });
-      });
-
-      const lastRow = firstRow + filteredInventory.length - 1;
-      sheet.autoFilter = { from: { row: 3, column: 1 }, to: { row: lastRow, column: 9 } };
-
-      const totRow = sheet.addRow([
-        'TOTAL',
-        '',
-        `${filteredInventory.length} Stock Line(s)`,
-        '',
-        '',
-        { formula: `SUBTOTAL(109,F${firstRow}:F${lastRow})`, result: totalUnits },
-        '',
-        '',
-        '',
-      ]);
-      totRow.height = 26;
-      totRow.eachCell((cell, cn) => {
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
-        cell.border = strongBorder;
-        cell.font = {
-          name: 'Calibri',
-          size: 10.5,
-          bold: true,
-          color: { argb: cn === 6 ? 'FF34D399' : 'FFFFFFFF' },
-        };
-        cell.alignment = { vertical: 'middle', horizontal: cn === 6 ? 'right' : 'center' };
-        if (cn === 6) cell.numFmt = '#,##0';
-      });
-
-      // Optional Sheet 2: Last Transactions (with True Excel Date/Time + Sign (+/-) + Unsigned Qty)
-      if (includeTxInExport) {
-        const txMap = await fetchBulkTransactionsForExport();
-        const txSheet = workbook.addWorksheet('Last Transactions', {
-          views: [{ state: 'frozen', ySplit: 3 }],
-          pageSetup: { paperSize: 8, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
-        });
-        txSheet.columns = [
-          { key: 'sl', width: 7 },
-          { key: 'date', width: 14 },
-          { key: 'time', width: 12 },
-          { key: 'dp', width: 24 },
-          { key: 'wh', width: 24 },
-          { key: 'code', width: 12 },
-          { key: 'prod', width: 28 },
-          { key: 'type', width: 22 },
-          { key: 'manifest', width: 28 },
-          { key: 'sign', width: 10 },
-          { key: 'qty', width: 13 },
-          { key: 'bal', width: 14 },
-          { key: 'remarks', width: 26 },
-        ];
-
-        const tr1 = txSheet.addRow([`LAST TRANSACTIONS HISTORY — ${selectedWhLabel}`]);
-        txSheet.mergeCells('A1:M1');
-        tr1.height = 26;
-        txSheet.getCell('A1').font = { name: 'Calibri', size: 12, bold: true, color: { argb: 'FFFFFFFF' } };
-        txSheet.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
-        txSheet.getCell('A1').alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-
-        const tr2 = txSheet.addRow([`Generated: ${getGmt6NowString()}`]);
-        txSheet.mergeCells('A2:M2');
-        tr2.height = 18;
-        txSheet.getCell('A2').font = { name: 'Calibri', size: 9, italic: true, color: { argb: 'FFE2E8F0' } };
-        txSheet.getCell('A2').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
-
-        const tHead = txSheet.addRow([
-          'SL',
-          'Date (GMT+6)',
-          'Time (GMT+6)',
-          'DP',
-          'Warehouse',
-          'Code',
-          'Product',
-          'Detailed Type',
-          'Manifest',
-          'Sign (+/-)',
-          'Quantity',
-          'Balance',
-          'Remarks',
-        ]);
-        tHead.height = 28;
-        tHead.eachCell((cell) => {
-          cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
-          cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-          cell.border = strongBorder;
-        });
-
-        let sl = 1;
-        for (const item of filteredInventory) {
-          const k = `${item.warehouse_id}__${item.product_id}`;
-          for (const tx of txMap[k] || []) {
-            const isIn = tx.direction === 'IN';
-            const r = txSheet.addRow([
-              sl++,
-              toExcelGmt6Date(tx.created_at),
-              toExcelGmt6Time(tx.created_at),
-              tx.dp_name,
-              item.warehouses?.name || 'Unknown',
-              item.products?.code || '-',
-              item.products?.name || 'Unknown',
-              tx.display_type,
-              tx.manifest_title,
-              isIn ? '+' : '-',
-              Math.abs(Number(tx.quantity) || 0),
-              tx.running_balance,
-              tx.remarks,
-            ]);
-            r.height = 21;
-            r.eachCell((cell, cn) => {
-              cell.border = thinBorder;
-              cell.font = {
-                name: cn === 6 ? 'Consolas' : 'Calibri',
-                size: 10,
-                bold: cn === 10 || cn === 11 || cn === 12,
-                color: {
-                  argb:
-                    cn === 10 || cn === 11
-                      ? isIn
-                        ? 'FF047857'
-                        : 'FFBE123C'
-                      : cn === 12
-                      ? 'FF3730A3'
-                      : 'FF0F172A',
-                },
-              };
-              cell.alignment = {
-                vertical: 'middle',
-                horizontal: cn === 11 || cn === 12 ? 'right' : cn === 4 || cn === 5 || cn === 7 || cn === 9 || cn === 13 ? 'left' : 'center',
-              };
-              if (cn === 2 && cell.value instanceof Date) cell.numFmt = 'dd-mmm-yyyy';
-              if (cn === 3 && typeof cell.value === 'number') cell.numFmt = 'hh:mm AM/PM';
-              if (cn === 11 || cn === 12) cell.numFmt = '#,##0';
-            });
-          }
-        }
-        if (sl > 1) {
-          txSheet.autoFilter = { from: { row: 3, column: 1 }, to: { row: 3 + sl - 1, column: 13 } };
-        }
-      }
-
-      const buffer = await workbook.xlsx.writeBuffer();
-      saveAs(
-        new Blob([buffer], {
-          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        }),
-        `Current_Stock_${includeTxInExport ? 'With_Transactions_' : ''}${
-          todayGmt6 || new Date().toISOString().slice(0, 10)
-        }.xlsx`
-      );
-      showNotice('ok', 'Current Stock Excel exported with native Excel dates!');
-    } catch (err: any) {
-      showNotice('err', err?.message || 'Excel export failed.');
-    } finally {
-      setExportingKind(null);
-    }
-  };
-
-  const handleExportStockPDF = async () => {
-    if (filteredInventory.length === 0) return;
-    setExportingKind('pdf');
-    try {
-      const txMap = includeTxInExport ? await fetchBulkTransactionsForExport() : null;
-      const doc = new jsPDF('landscape');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(14);
-      doc.setTextColor(15, 23, 42);
-      doc.text(`Warehouse Current Stock Report — ${selectedWhLabel}`, 14, 15);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8.5);
-      doc.setTextColor(100, 116, 139);
-      doc.text(
-        `Filter: ${categoryFilter} | Items: ${totalUniqueItems} | Total Units: ${totalUnits.toLocaleString()} | Generated: ${getGmt6NowString()}`,
-        14,
-        21
-      );
-
-      const tableRows = filteredInventory.map((item, idx) => [
-        idx + 1,
-        `${item.warehouses?.name || 'Unknown'}${
-          item.warehouses?.code ? ` [${item.warehouses.code}]` : ''
-        }`,
-        item.products?.name || 'Unknown',
-        item.products?.code || '-',
-        `${item.quantity.toLocaleString()} ${item.products?.unit_type || 'pcs'}`,
-        formatGmt6DateTime(item.last_updated),
-      ]);
-
-      autoTable(doc, {
-        head: [['SL', 'Warehouse', 'Product Name', 'Code', 'Available Stock', 'Last Updated (GMT+6)']],
-        body: tableRows,
-        foot: [['', 'GRAND TOTAL', `${totalUniqueItems} Item(s)`, '', totalUnits.toLocaleString(), '']],
-        startY: 25,
-        theme: 'grid',
-        styles: { fontSize: 8, cellPadding: 2.4, overflow: 'linebreak', textColor: [15, 23, 42] },
-        headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
-        footStyles: { fillColor: [220, 252, 231], textColor: [15, 23, 42], fontStyle: 'bold' },
-        alternateRowStyles: { fillColor: [248, 250, 252] },
-        columnStyles: {
-          0: { halign: 'center', cellWidth: 12 },
-          3: { halign: 'center', cellWidth: 24 },
-          4: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105], cellWidth: 34 },
-          5: { halign: 'center', cellWidth: 42 },
-        },
-      });
-
-      if (includeTxInExport && txMap) {
-        const txBody: any[] = [];
-        const txDirections: ('IN' | 'OUT')[] = [];
-        let txSl = 1;
-        for (const item of filteredInventory) {
-          const k = `${item.warehouse_id}__${item.product_id}`;
-          for (const tx of txMap[k] || []) {
-            txDirections.push(tx.direction);
-            txBody.push([
-              txSl++,
-              tx.dp_name,
-              item.warehouses?.name || 'Unknown',
-              `${item.products?.name || 'Unknown'} (${item.products?.code || '-'})`,
-              formatGmt6DateTime(tx.created_at),
-              tx.display_type,
-              tx.manifest_title,
-              tx.direction === 'IN' ? '+' : '-',
-              Math.abs(Number(tx.quantity) || 0).toLocaleString(),
-              tx.running_balance.toLocaleString(),
-            ]);
-          }
-        }
-        if (txBody.length > 0) {
-          doc.addPage();
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(13);
-          doc.text(`Last Transactions History — ${selectedWhLabel}`, 14, 14);
-          autoTable(doc, {
-            head: [['SL', 'DP', 'Warehouse', 'Product', 'Date (GMT+6)', 'Detailed Type', 'Manifest', 'Sign', 'Qty', 'Bal.']],
-            body: txBody,
-            startY: 20,
-            theme: 'grid',
-            styles: { fontSize: 6.6, cellPadding: 1.6, overflow: 'linebreak' },
-            headStyles: { fillColor: [55, 48, 163], textColor: [255, 255, 255], fontStyle: 'bold' },
-            columnStyles: {
-              7: { halign: 'center', fontStyle: 'bold' },
-              8: { halign: 'right', fontStyle: 'bold' },
-              9: { halign: 'right', fontStyle: 'bold' },
-            },
-            didParseCell: (data) => {
-              if (data.section === 'body' && (data.column.index === 7 || data.column.index === 8)) {
-                const dir = txDirections[data.row.index];
-                data.cell.styles.textColor = dir === 'IN' ? [5, 150, 105] : [225, 29, 72];
-              }
-            },
-          });
-        }
-      }
-
-      doc.save(
-        `Current_Stock_${includeTxInExport ? 'With_Transactions_' : ''}${
-          todayGmt6 || new Date().toISOString().slice(0, 10)
-        }.pdf`
-      );
-      showNotice('ok', 'Current Stock PDF exported successfully!');
-    } catch (err: any) {
-      showNotice('err', err?.message || 'PDF export failed.');
-    } finally {
-      setExportingKind(null);
-    }
-  };
-
-  // Tab 2 Folding Compact Mini Summary Panel (100% fits inside parent table without breaking width)
-  const renderFoldingTransactions = (item: StockRow) => {
-    const rowKey = `${item.warehouse_id}__${item.product_id}`;
-    const entry = txCache[rowKey];
-    const dirFilter = txDirFilterByKey[rowKey] || 'ALL';
-    const currentPage = txPageByKey[rowKey] || 1;
-    const visiblePageLimit = txVisiblePagesByKey[rowKey] || INITIAL_VISIBLE_PAGES;
-
-    if (!entry || entry.loading) {
-      return (
-        <div className="py-6 flex items-center justify-center gap-2 text-indigo-700 text-xs font-extrabold">
-          <Loader2 size={15} className="animate-spin" />
-          <span>Loading recent stock transactions...</span>
-        </div>
-      );
-    }
-
-    if (entry.error) {
-      return (
-        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center justify-between gap-2">
-          <span>⚠️ {entry.error}</span>
-          <button
-            type="button"
-            onClick={() => loadTransactionsForRow(item.warehouse_id, item.product_id, true)}
-            className="px-3 py-1 rounded-lg bg-rose-600 text-white font-black cursor-pointer"
-          >
-            Retry
-          </button>
-        </div>
-      );
-    }
-
-    const filteredTxns = entry.transactions.filter((t) =>
-      dirFilter === 'ALL' ? true : t.direction === dirFilter
-    );
-    const totalPages = Math.max(1, Math.ceil(filteredTxns.length / TX_PER_PAGE));
-    const safePage = Math.min(currentPage, totalPages);
-    const startIdx = (safePage - 1) * TX_PER_PAGE;
-    const pageRows = filteredTxns.slice(startIdx, startIdx + TX_PER_PAGE);
-    const hasLedgerMismatch =
-      entry.summary !== undefined && entry.summary.net_balance !== item.quantity;
-
-    const goToPage = (p: number) => {
-      const clamped = Math.max(1, Math.min(totalPages, p));
-      setTxPageByKey((prev) => ({ ...prev, [rowKey]: clamped }));
-      if (clamped > visiblePageLimit) {
-        setTxVisiblePagesByKey((prev) => ({ ...prev, [rowKey]: Math.ceil(clamped / 5) * 5 }));
-      }
-    };
-
-    const handleLoadMore = () => {
-      const nextLimit = Math.min(totalPages, visiblePageLimit + 5);
-      setTxVisiblePagesByKey((prev) => ({ ...prev, [rowKey]: nextLimit }));
-      if (safePage === Math.min(totalPages, visiblePageLimit) && safePage < nextLimit) {
-        setTxPageByKey((prev) => ({ ...prev, [rowKey]: safePage + 1 }));
-      }
-    };
-
-    return (
-      <div className="p-3 sm:p-3.5 bg-gradient-to-br from-indigo-50/75 via-slate-50 to-cyan-50/40 border-t border-indigo-200 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="inline-flex items-center gap-1 font-black text-indigo-950">
-              <History size={13} className="text-indigo-600" />
-              <span>Summary Ledger ({entry.summary?.count || 0})</span>
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-900 border border-emerald-200 font-extrabold tabular-nums">
-              IN: {(entry.summary?.total_in || 0).toLocaleString()}
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-200 font-extrabold tabular-nums">
-              OUT: {(entry.summary?.total_out || 0).toLocaleString()}
-            </span>
-            <span
-              className={`px-2 py-0.5 rounded-full border font-black tabular-nums ${
-                hasLedgerMismatch
-                  ? 'bg-amber-100 text-amber-950 border-amber-400'
-                  : 'bg-indigo-100 text-indigo-950 border-indigo-200'
-              }`}
-            >
-              Net: {(entry.summary?.net_balance || 0).toLocaleString()}
-              {hasLedgerMismatch
-                ? ` (Diff: ${(entry.summary?.net_balance || 0) - item.quantity})`
-                : ' ✓'}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-[10.5px]">
-            <div className="inline-flex rounded-lg bg-white p-0.5 border border-indigo-200">
-              {(['ALL', 'IN', 'OUT'] as const).map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => {
-                    setTxDirFilterByKey((prev) => ({ ...prev, [rowKey]: d }));
-                    setTxPageByKey((prev) => ({ ...prev, [rowKey]: 1 }));
-                    setTxVisiblePagesByKey((prev) => ({ ...prev, [rowKey]: INITIAL_VISIBLE_PAGES }));
-                  }}
-                  className={`px-2 py-0.5 rounded-md font-black transition cursor-pointer ${
-                    dirFilter === d
-                      ? d === 'IN'
-                        ? 'bg-emerald-600 text-white'
-                        : d === 'OUT'
-                        ? 'bg-rose-600 text-white'
-                        : 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  {d}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => loadTransactionsForRow(item.warehouse_id, item.product_id, true)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-extrabold cursor-pointer"
-            >
-              <RefreshCw size={10} />
-              <span>Reload</span>
-            </button>
-          </div>
-        </div>
-
-        {pageRows.length === 0 ? (
-          <div className="p-5 text-center text-xs font-bold text-slate-500 bg-white rounded-xl border border-dashed border-slate-300">
-            No transactions recorded for this filter.
-          </div>
-        ) : (
-          <CompactStockMiniLedger rows={pageRows} startIdx={startIdx} />
-        )}
-
-        <PaginationBar
-          totalItems={filteredTxns.length}
-          perPage={TX_PER_PAGE}
-          currentPage={safePage}
-          visiblePageLimit={visiblePageLimit}
-          onGoToPage={goToPage}
-          onLoadMorePages={handleLoadMore}
-        />
-      </div>
-    );
-  };
-
-  // Pagination helper for Tab 1 grouped cards
+  // Pagination Helper for Tab 1 Grouped Cards
   const getGroupPaging = (gKey: string, totalLen: number) => {
     const gPage = groupPageByKey[gKey] || 1;
     const gVis = groupVisiblePagesByKey[gKey] || INITIAL_VISIBLE_PAGES;
@@ -1670,11 +948,6 @@ export default function WarehouseStockAndHistoryPage() {
     setTxSubTypeFilter('ALL');
     setTxSortBy('latest');
   };
-
-  const allMismatchesSelected =
-    mismatchModal !== null &&
-    mismatchModal.mismatches.length > 0 &&
-    selectedMismatchKeys.size === mismatchModal.mismatches.length;
 
   const periodLabel =
     txFromDate || txToDate ? `${txFromDate || 'Start'} → ${txToDate || 'Latest'}` : 'All Dates';
@@ -1742,8 +1015,7 @@ export default function WarehouseStockAndHistoryPage() {
                 Warehouse Transactions &amp; Stock Hub
               </h1>
               <p className="text-[11px] text-indigo-200/85 font-semibold hidden sm:block truncate">
-                6-View Transaction History (General, DP, WH, Product, Manifest &amp; Type) + Live
-                Inventory &amp; Protected Adjustment
+                6-View Transaction History + Date-Wise Stock Snapshot &amp; Protected Adjustment
               </p>
             </div>
           </div>
@@ -1767,8 +1039,8 @@ export default function WarehouseStockAndHistoryPage() {
                 if (activeMainTab === 'transactions') {
                   fetchAllTransactions();
                 } else {
-                  setTxCache({});
-                  fetchStockData();
+                  setStockCacheResetToken((n) => n + 1);
+                  fetchStockData(stockDate);
                 }
               }}
               disabled={activeMainTab === 'transactions' ? txTabLoading : isLoading}
@@ -1816,7 +1088,7 @@ export default function WarehouseStockAndHistoryPage() {
           </div>
         ) : (
           <>
-            {/* MAIN 2-TAB SWITCHER: 1ST = TRANSACTION HISTORY | 2ND = CURRENT STOCK */}
+            {/* MAIN 2-TAB SWITCHER */}
             <div className="bg-white rounded-2xl border border-slate-200 p-1.5 shadow-sm flex flex-wrap gap-2">
               <button
                 type="button"
@@ -1852,7 +1124,10 @@ export default function WarehouseStockAndHistoryPage() {
                 }`}
               >
                 <Package size={16} />
-                <span>2. Current Stock Overview</span>
+                <span>
+                  2. Current Stock Overview
+                  {isHistoricalStock && stockDate ? ` (${formatIsoDateLabel(stockDate)})` : ''}
+                </span>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[11px] font-black ${
                     activeMainTab === 'stock'
@@ -1860,7 +1135,7 @@ export default function WarehouseStockAndHistoryPage() {
                       : 'bg-indigo-100 text-indigo-800'
                   }`}
                 >
-                  {totalUniqueItems}
+                  {inventory.length}
                 </span>
               </button>
             </div>
@@ -1870,7 +1145,7 @@ export default function WarehouseStockAndHistoryPage() {
             {/* ============================================================== */}
             {activeMainTab === 'transactions' && (
               <div className="space-y-4 animate-in fade-in duration-200">
-                {/* Updated 6-Card KPI Strip (Products ONLY + NEW Total Stock Qty Card) */}
+                {/* 6 KPI Cards: Products + Total Stock Qty */}
                 <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
                   <div className="bg-white rounded-2xl border border-slate-200 border-t-4 border-t-indigo-600 p-3.5 shadow-xs">
                     <p className="text-[10px] font-black text-slate-500 uppercase">Transactions</p>
@@ -1921,7 +1196,7 @@ export default function WarehouseStockAndHistoryPage() {
                   </div>
                 </div>
 
-                {/* 6 TRANSACTION ARRANGEMENT SUB-TABS (INCLUDING NEW WH-WISE) */}
+                {/* 6 TRANSACTION ARRANGEMENT SUB-TABS */}
                 <div className="bg-white rounded-2xl border-2 border-indigo-200/80 p-2 shadow-sm grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-1.5">
                   {(
                     [
@@ -2430,7 +1705,9 @@ export default function WarehouseStockAndHistoryPage() {
                 {txTabLoading ? (
                   <div className="bg-white rounded-2xl border border-slate-200 p-14 text-center flex flex-col items-center gap-2 text-indigo-700 font-extrabold text-sm">
                     <Loader2 size={26} className="animate-spin" />
-                    <span>Loading transaction history with DP, WH, Manifest &amp; Partner details...</span>
+                    <span>
+                      Loading transaction history with DP, WH, Manifest &amp; Partner details...
+                    </span>
                   </div>
                 ) : filteredAndSortedTxns.length === 0 ? (
                   <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-2">
@@ -2443,7 +1720,6 @@ export default function WarehouseStockAndHistoryPage() {
                     </p>
                   </div>
                 ) : txViewTab === 'general' || txViewTab === 'manifest_type_flat' ? (
-                  /* VIEW 1 (GENERAL) & VIEW 6 (MANIFEST TYPE + DP + MANIFEST FLAT) */
                   <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
                     <TransactionTableView
                       rows={flatPageRows}
@@ -2482,7 +1758,6 @@ export default function WarehouseStockAndHistoryPage() {
                     )}
                   </div>
                 ) : txViewTab === 'dp_wise' ? (
-                  /* VIEW 2: DP-WISE GROUPED */
                   <div className="space-y-4">
                     {dpGroupedTransactions.map((grp) => {
                       const gKey = `dp_${grp.dpId}`;
@@ -2575,7 +1850,6 @@ export default function WarehouseStockAndHistoryPage() {
                     })}
                   </div>
                 ) : txViewTab === 'wh_wise' ? (
-                  /* VIEW 3 (NEW): WAREHOUSE-WISE GROUPED (WH-WISE) */
                   <div className="space-y-4">
                     {whGroupedTransactions.map((grp) => {
                       const gKey = `wh_${grp.whId}`;
@@ -2668,7 +1942,6 @@ export default function WarehouseStockAndHistoryPage() {
                     })}
                   </div>
                 ) : txViewTab === 'product_wise' ? (
-                  /* VIEW 4: PRODUCT-WISE GROUPED */
                   <div className="space-y-4">
                     {productGroupedTransactions.map((grp) => {
                       const gKey = `prod_${grp.productId}`;
@@ -2766,7 +2039,6 @@ export default function WarehouseStockAndHistoryPage() {
                     })}
                   </div>
                 ) : (
-                  /* VIEW 5: DP -> MANIFEST 2-LEVEL HIERARCHY */
                   <div className="space-y-5">
                     {dpManifestGrouped.map((dpGrp) => {
                       const dpKey = `dpm_${dpGrp.dpId}`;
@@ -2918,408 +2190,28 @@ export default function WarehouseStockAndHistoryPage() {
             )}
 
             {/* ============================================================== */}
-            {/* TAB 2: CURRENT STOCK OVERVIEW (COMPACT "+" MINI SUMMARY LEDGER) */}
+            {/* TAB 2: CURRENT / HISTORICAL DATE STOCK OVERVIEW                */}
             {/* ============================================================== */}
             {activeMainTab === 'stock' && (
-              <div className="space-y-5 animate-in fade-in duration-200">
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-                  <div className="bg-white rounded-2xl border border-slate-200 border-t-4 border-t-indigo-600 p-4 shadow-xs">
-                    <p className="text-[10px] font-black text-slate-500 uppercase tracking-wider">
-                      Total Stock Lines
-                    </p>
-                    <p className="text-2xl sm:text-3xl font-black text-indigo-700 mt-1 tabular-nums">
-                      {totalUniqueItems.toLocaleString()}
-                    </p>
-                  </div>
-
-                  <div className="bg-white rounded-2xl border border-emerald-200 border-t-4 border-t-emerald-500 p-4 shadow-xs">
-                    <p className="text-[10px] font-black text-emerald-700 uppercase tracking-wider">
-                      Total Available Units
-                    </p>
-                    <p className="text-2xl sm:text-3xl font-black text-emerald-600 mt-1 tabular-nums">
-                      {totalUnits.toLocaleString()}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setLowStockOnly((v) => !v)}
-                    className={`rounded-2xl border-2 border-t-4 p-4 text-left shadow-xs transition cursor-pointer ${
-                      lowStockOnly
-                        ? 'bg-gradient-to-br from-rose-600 to-red-600 text-white border-rose-700 border-t-rose-900'
-                        : lowStockCount > 0
-                        ? 'bg-rose-50/80 border-rose-200 border-t-rose-500 hover:border-rose-400'
-                        : 'bg-white border-slate-200 border-t-slate-400'
-                    }`}
-                  >
-                    <p
-                      className={`text-[10px] font-black uppercase tracking-wider ${
-                        lowStockOnly ? 'text-rose-100' : 'text-rose-600'
-                      }`}
-                    >
-                      Low Stock (&lt; 10) {lowStockOnly ? '• Filtered' : ''}
-                    </p>
-                    <p
-                      className={`text-2xl sm:text-3xl font-black mt-1 tabular-nums ${
-                        lowStockOnly
-                          ? 'text-white'
-                          : lowStockCount > 0
-                          ? 'text-rose-600'
-                          : 'text-slate-400'
-                      }`}
-                    >
-                      {lowStockCount.toLocaleString()}
-                    </p>
-                  </button>
-
-                  <div className="bg-gradient-to-br from-slate-950 via-indigo-950 to-slate-900 text-white rounded-2xl border border-indigo-800 p-4 shadow-sm">
-                    <p className="text-[10px] font-black text-indigo-300 uppercase tracking-wider">
-                      Assigned Warehouses
-                    </p>
-                    <p className="text-2xl sm:text-3xl font-black text-cyan-300 mt-1 tabular-nums">
-                      {warehouses.length}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Tab 2 Filters & Exports */}
-                <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4">
-                  <div className="flex flex-col xl:flex-row gap-3 justify-between items-stretch xl:items-center">
-                    <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 flex-1">
-                      <div className="relative flex-1 min-w-[210px]">
-                        <Search
-                          size={15}
-                          className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                        />
-                        <input
-                          type="text"
-                          placeholder="Search Warehouse, Product Name, Code..."
-                          value={searchQuery}
-                          onChange={(e) => setSearchQuery(e.target.value)}
-                          className="w-full pl-10 pr-8 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 focus:bg-white transition"
-                        />
-                        {searchQuery && (
-                          <button
-                            type="button"
-                            onClick={() => setSearchQuery('')}
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                          >
-                            <X size={14} />
-                          </button>
-                        )}
-                      </div>
-
-                      <select
-                        value={selectedWh}
-                        onChange={(e) => setSelectedWh(e.target.value)}
-                        className="sm:w-64 px-3.5 py-2.5 bg-indigo-50/50 border-2 border-indigo-200 rounded-xl text-xs font-extrabold text-slate-900 outline-none focus:border-indigo-600 cursor-pointer"
-                      >
-                        {warehouses.length > 1 && (
-                          <option value="">All Assigned Warehouses ({warehouses.length})</option>
-                        )}
-                        {warehouses.map((w) => (
-                          <option key={w.id} value={w.id}>
-                            {w.code ? `[${w.code}] ` : ''}
-                            {w.name}
-                          </option>
-                        ))}
-                      </select>
-
-                      <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200 text-xs self-start">
-                        {(['ALL', 'LPG', 'NFI'] as const).map((cat) => (
-                          <button
-                            key={cat}
-                            type="button"
-                            onClick={() => setCategoryFilter(cat)}
-                            className={`px-3 py-1.5 rounded-lg font-extrabold transition cursor-pointer ${
-                              categoryFilter === cat
-                                ? cat === 'LPG'
-                                  ? 'bg-gradient-to-r from-orange-600 to-amber-500 text-white shadow-xs'
-                                  : cat === 'NFI'
-                                  ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white shadow-xs'
-                                  : 'bg-slate-900 text-white shadow-xs'
-                                : 'text-slate-700 hover:bg-white'
-                            }`}
-                          >
-                            {cat === 'ALL' ? 'All' : cat}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0 pt-2 xl:pt-0 border-t xl:border-t-0 border-slate-100">
-                      <label
-                        className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-extrabold cursor-pointer select-none transition ${
-                          includeTxInExport
-                            ? 'bg-indigo-50 border-indigo-400 text-indigo-950'
-                            : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={includeTxInExport}
-                          onChange={(e) => setIncludeTxInExport(e.target.checked)}
-                          className="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
-                        />
-                        <span>Include Last Transactions</span>
-                      </label>
-
-                      <button
-                        type="button"
-                        onClick={handleExportStockExcel}
-                        disabled={filteredInventory.length === 0 || exportingKind !== null}
-                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:brightness-110 text-white text-xs font-black rounded-xl shadow-sm disabled:opacity-40 cursor-pointer"
-                      >
-                        {exportingKind === 'excel' ? (
-                          <Loader2 size={14} className="animate-spin" />
-                        ) : (
-                          <FileSpreadsheet size={14} />
-                        )}
-                        <span>{exportingKind === 'excel' ? 'Exporting...' : 'Excel (Stock)'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={handleExportStockPDF}
-                        disabled={filteredInventory.length === 0 || exportingKind !== null}
-                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-gradient-to-r from-rose-600 to-red-600 hover:brightness-110 text-white text-xs font-black rounded-xl shadow-sm disabled:opacity-40 cursor-pointer"
-                      >
-                        {exportingKind === 'pdf' ? (
-                          <Loader2 size={14} className="animate-spin" />
-                        ) : (
-                          <FileText size={14} />
-                        )}
-                        <span>{exportingKind === 'pdf' ? 'Exporting...' : 'PDF (Stock)'}</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Tab 2 Desktop Table (table-fixed w-full so + expansion NEVER overflows) */}
-                <div className="hidden md:block bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-                  <table className="w-full table-fixed text-left border-collapse">
-                    <thead>
-                      <tr className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white text-[11px] font-black uppercase tracking-wider">
-                        <th className="py-3.5 px-2.5 text-center w-[6%]">SL</th>
-                        <th className="py-3.5 px-3 w-[23%]">Warehouse</th>
-                        <th className="py-3.5 px-3 w-[25%]">Product Name</th>
-                        <th className="py-3.5 px-2.5 text-center w-[10%]">Code</th>
-                        <th className="py-3.5 px-3 text-right w-[14%]">Available Stock</th>
-                        <th className="py-3.5 px-2.5 text-center w-[8%]">History</th>
-                        <th className="py-3.5 px-3 text-right w-[14%]">Last Updated</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200/75 bg-white">
-                      {isLoading ? (
-                        <tr>
-                          <td colSpan={7} className="py-16 text-center">
-                            <div className="inline-flex items-center gap-2 text-indigo-700 font-extrabold text-sm">
-                              <Loader2 size={20} className="animate-spin" />
-                              <span>Loading live warehouse stock...</span>
-                            </div>
-                          </td>
-                        </tr>
-                      ) : filteredInventory.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={7}
-                            className="py-14 text-center text-sm text-slate-500 font-bold"
-                          >
-                            No stock available matching your current filters.
-                          </td>
-                        </tr>
-                      ) : (
-                        filteredInventory.map((item, idx) => {
-                          const rowKey = `${item.warehouse_id}__${item.product_id}`;
-                          const isExpanded = Boolean(expandedRowKeys[rowKey]);
-                          const isLow = item.quantity < 10;
-
-                          return (
-                            <React.Fragment key={item.id}>
-                              <tr
-                                className={`transition-colors group ${
-                                  isExpanded
-                                    ? 'bg-indigo-50/70'
-                                    : isLow
-                                    ? 'bg-rose-50/35 hover:bg-rose-50/70'
-                                    : idx % 2 === 0
-                                    ? 'bg-white hover:bg-indigo-50/35'
-                                    : 'bg-slate-50/50 hover:bg-indigo-50/35'
-                                }`}
-                              >
-                                <td className="py-3 px-2.5 text-center align-middle">
-                                  <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-slate-100 text-slate-600 text-[11px] font-black">
-                                    {idx + 1}
-                                  </span>
-                                </td>
-                                <td className="py-3 px-3 align-middle">
-                                  <div className="flex items-start gap-2">
-                                    <span className="w-7 h-7 rounded-lg bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center shrink-0 mt-0.5">
-                                      <Building2 size={14} />
-                                    </span>
-                                    <div className="min-w-0">
-                                      <p className="font-extrabold text-slate-900 text-xs leading-snug break-words">
-                                        {item.warehouses?.name || 'Unknown'}
-                                      </p>
-                                      {item.warehouses?.code && (
-                                        <span className="inline-block text-[9.5px] font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.2 rounded mt-0.5">
-                                          {item.warehouses.code}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                </td>
-                                <td className="py-3 px-3 align-middle">
-                                  <p className="font-extrabold text-slate-900 text-xs sm:text-sm group-hover:text-indigo-700 transition-colors leading-snug break-words">
-                                    {item.products?.name || 'Unknown'}
-                                  </p>
-                                </td>
-                                <td className="py-3 px-2.5 text-center align-middle">
-                                  <span className="inline-block font-mono text-[11px] font-extrabold text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-lg">
-                                    {item.products?.code || '-'}
-                                  </span>
-                                </td>
-                                <td className="py-3 px-3 text-right align-middle">
-                                  <div className="flex flex-col items-end">
-                                    <div className="flex items-baseline gap-1">
-                                      <span
-                                        className={`font-black text-xl tabular-nums ${
-                                          isLow ? 'text-rose-600' : 'text-emerald-600'
-                                        }`}
-                                      >
-                                        {item.quantity.toLocaleString()}
-                                      </span>
-                                      <span className="text-[9.5px] font-black text-slate-500 uppercase">
-                                        {item.products?.unit_type || 'pcs'}
-                                      </span>
-                                    </div>
-                                    {isLow && (
-                                      <span className="text-[8.5px] font-black bg-rose-100 text-rose-700 px-1.5 py-0.2 rounded-full border border-rose-200 mt-0.5 uppercase">
-                                        Low Stock
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="py-3 px-2.5 text-center align-middle">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleRowTransactions(item)}
-                                    className={`w-8 h-8 rounded-xl inline-flex items-center justify-center font-black shadow-xs transition-all duration-200 cursor-pointer ${
-                                      isExpanded
-                                        ? 'bg-gradient-to-br from-rose-600 to-orange-500 text-white shadow-md rotate-180'
-                                        : 'bg-gradient-to-br from-indigo-600 to-cyan-600 hover:brightness-110 text-white'
-                                    }`}
-                                    title={isExpanded ? 'Hide Summary' : 'Show Compact Summary'}
-                                  >
-                                    {isExpanded ? (
-                                      <Minus size={15} strokeWidth={3} />
-                                    ) : (
-                                      <Plus size={15} strokeWidth={3} />
-                                    )}
-                                  </button>
-                                </td>
-                                <td className="py-3 px-3 text-right align-middle">
-                                  <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-slate-600 bg-slate-100/80 border border-slate-200/80 px-2 py-1 rounded-lg">
-                                    <Clock size={11} className="text-slate-400 shrink-0" />
-                                    <span className="truncate">
-                                      {formatGmt6DateTime(item.last_updated)}
-                                    </span>
-                                  </span>
-                                </td>
-                              </tr>
-                              {isExpanded && (
-                                <tr>
-                                  <td colSpan={7} className="p-0">
-                                    {renderFoldingTransactions(item)}
-                                  </td>
-                                </tr>
-                              )}
-                            </React.Fragment>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* Tab 2 Mobile Cards */}
-                <div className="md:hidden space-y-3">
-                  {filteredInventory.map((item, idx) => {
-                    const rowKey = `${item.warehouse_id}__${item.product_id}`;
-                    const isExpanded = Boolean(expandedRowKeys[rowKey]);
-                    const isLow = item.quantity < 10;
-
-                    return (
-                      <div
-                        key={item.id}
-                        className={`bg-white rounded-2xl border shadow-xs overflow-hidden ${
-                          isLow ? 'border-rose-300' : 'border-slate-200'
-                        }`}
-                      >
-                        <div className="p-4 space-y-3">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] font-black bg-slate-900 text-white px-2 py-0.5 rounded-md">
-                                  #{idx + 1}
-                                </span>
-                                <span className="text-[10px] font-mono font-bold bg-slate-100 border border-slate-200 text-slate-700 px-2 py-0.5 rounded-md">
-                                  Code: {item.products?.code || '-'}
-                                </span>
-                              </div>
-                              <h3 className="font-black text-slate-900 text-sm leading-snug">
-                                {item.products?.name || 'Unknown'}
-                              </h3>
-                              <p className="text-xs font-bold text-indigo-700 flex items-center gap-1">
-                                <Building2 size={12} />
-                                <span>{item.warehouses?.name || 'Unknown'}</span>
-                              </p>
-                            </div>
-                            <div className="text-right shrink-0">
-                              <span
-                                className={`block font-black text-2xl tabular-nums leading-none ${
-                                  isLow ? 'text-rose-600' : 'text-emerald-600'
-                                }`}
-                              >
-                                {item.quantity.toLocaleString()}
-                              </span>
-                              <span className="text-[10px] font-bold text-slate-500 uppercase">
-                                {item.products?.unit_type || 'pcs'}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-slate-500 inline-flex items-center gap-1">
-                              <Clock size={11} />
-                              {formatGmt6DateTime(item.last_updated)}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleToggleRowTransactions(item)}
-                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black text-white cursor-pointer ${
-                                isExpanded
-                                  ? 'bg-gradient-to-r from-rose-600 to-orange-500'
-                                  : 'bg-gradient-to-r from-indigo-600 to-cyan-600'
-                              }`}
-                            >
-                              {isExpanded ? <Minus size={13} /> : <Plus size={13} />}
-                              <span>{isExpanded ? 'Hide' : 'Summary'}</span>
-                            </button>
-                          </div>
-                        </div>
-                        {isExpanded && renderFoldingTransactions(item)}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+              <CurrentStockTab
+                inventory={inventory}
+                warehouses={warehouses}
+                selectedWh={selectedWh}
+                onSelectedWhChange={setSelectedWh}
+                stockDate={stockDate}
+                todayGmt6={todayGmt6}
+                isHistoricalStock={isHistoricalStock}
+                isLoading={isLoading}
+                cacheResetToken={stockCacheResetToken}
+                onStockDateChange={handleStockDateChange}
+                onNotice={showNotice}
+              />
             )}
           </>
         )}
       </div>
 
-      {/* INTERACTIVE TRANSACTION EXPORT STUDIO MODAL */}
+      {/* MODALS */}
       <TransactionExportModal
         open={exportModalOpen}
         initialFormat={exportModalFormat}
@@ -3341,396 +2233,46 @@ export default function WarehouseStockAndHistoryPage() {
         }}
       />
 
-      {/* MASTER PASSWORD GATE MODAL FOR "CHECK MISMATCH & ADJUST" */}
-      {mismatchAuthOpen && (
-        <div
-          className="fixed inset-0 z-[125] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
-          onClick={() => !checkingMismatch && setMismatchAuthOpen(false)}
-        >
-          <div
-            className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden border border-amber-200 animate-in zoom-in-95"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 bg-gradient-to-r from-slate-950 via-amber-950 to-rose-950 text-white flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-300 flex items-center justify-center shrink-0">
-                  <Lock size={18} />
-                </span>
-                <div>
-                  <h3 className="text-sm sm:text-base font-black">
-                    Protected: Check Mismatch &amp; Adjust
-                  </h3>
-                  <p className="text-[11px] text-amber-200/85 font-semibold">
-                    Common Master Password required for ledger reconciliation
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={checkingMismatch}
-                onClick={() => setMismatchAuthOpen(false)}
-                className="p-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer"
-              >
-                <X size={15} />
-              </button>
-            </div>
+      <MismatchPasswordGateModal
+        open={mismatchAuthOpen}
+        password={mismatchAuthPwd}
+        error={mismatchAuthErr}
+        loading={checkingMismatch}
+        onPasswordChange={(val) => {
+          setMismatchAuthPwd(val);
+          setMismatchAuthErr('');
+        }}
+        onClose={() => setMismatchAuthOpen(false)}
+        onSubmit={handleVerifyAndCheckMismatch}
+      />
 
-            <form onSubmit={handleVerifyAndCheckMismatch} className="p-5 space-y-4">
-              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-950 leading-relaxed">
-                🔒 This action audits live warehouse inventory against the complete transaction
-                ledger and allows stock adjustments. Enter the <strong>Common Master Password</strong>{' '}
-                to proceed.
-              </div>
+      <MismatchPreviewAdjustModal
+        data={mismatchModal}
+        scopeLabel={selectedWhLabel}
+        selectedKeys={selectedMismatchKeys}
+        adjustError={adjustError}
+        isAdjusting={isAdjusting}
+        onToggleKey={(key) =>
+          setSelectedMismatchKeys((prev) => {
+            const next = new Set(prev);
+            if (next.has(key)) next.delete(key);
+            else next.add(key);
+            return next;
+          })
+        }
+        onToggleAll={() => {
+          if (!mismatchModal) return;
+          if (selectedMismatchKeys.size === mismatchModal.mismatches.length) {
+            setSelectedMismatchKeys(new Set());
+          } else {
+            setSelectedMismatchKeys(new Set(mismatchModal.mismatches.map((m) => m.key)));
+          }
+        }}
+        onClose={() => setMismatchModal(null)}
+        onConfirmAdjust={handleConfirmAdjustMismatch}
+      />
 
-              <div>
-                <label className="block text-[10.5px] font-black uppercase text-slate-600 mb-1.5">
-                  Common Master Password *
-                </label>
-                <div className="relative">
-                  <KeyRound
-                    size={15}
-                    className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"
-                  />
-                  <input
-                    type="password"
-                    autoFocus
-                    required
-                    value={mismatchAuthPwd}
-                    onChange={(e) => {
-                      setMismatchAuthPwd(e.target.value);
-                      setMismatchAuthErr('');
-                    }}
-                    placeholder="Enter Common Master Password..."
-                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-white border-2 border-slate-300 focus:border-amber-500 text-sm font-black text-slate-900 outline-none"
-                  />
-                </div>
-              </div>
-
-              {mismatchAuthErr && (
-                <div className="px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 text-xs font-extrabold">
-                  ⚠️ {mismatchAuthErr}
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={checkingMismatch}
-                  onClick={() => setMismatchAuthOpen(false)}
-                  className="px-4 py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={checkingMismatch || !mismatchAuthPwd.trim()}
-                  className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:brightness-110 text-white text-xs font-black shadow-md disabled:opacity-45 cursor-pointer"
-                >
-                  {checkingMismatch ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <Scale size={14} />
-                  )}
-                  <span>{checkingMismatch ? 'Verifying & Scanning...' : 'Unlock & Check Mismatch'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* CHECK MISMATCH & ADJUST RESULT MODAL */}
-      {mismatchModal && (
-        <div
-          className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-4"
-          onClick={() => !isAdjusting && setMismatchModal(null)}
-        >
-          <div
-            className="bg-white w-full max-w-5xl rounded-3xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[90vh]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 bg-gradient-to-r from-slate-950 via-indigo-950 to-orange-950 text-white flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-400/50 text-amber-300 flex items-center justify-center shrink-0">
-                  <Scale size={20} />
-                </div>
-                <div>
-                  <h3 className="text-base sm:text-lg font-black">
-                    Inventory vs Transaction Ledger Reconciliation
-                  </h3>
-                  <p className="text-[11px] text-indigo-200 font-semibold">
-                    Scope: {selectedWhLabel} • Checked at {mismatchModal.checkedAt}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={isAdjusting}
-                onClick={() => setMismatchModal(null)}
-                className="p-2 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs shrink-0">
-              <div className="bg-white rounded-xl border border-slate-200 px-3 py-2">
-                <span className="block text-[10px] font-black uppercase text-slate-500">
-                  WH × Product Checked
-                </span>
-                <span className="text-base font-black text-slate-900 tabular-nums">
-                  {mismatchModal.checkedPairs.toLocaleString()}
-                </span>
-              </div>
-              <div className="bg-white rounded-xl border border-slate-200 px-3 py-2">
-                <span className="block text-[10px] font-black uppercase text-slate-500">
-                  Transactions Scanned
-                </span>
-                <span className="text-base font-black text-indigo-700 tabular-nums">
-                  {mismatchModal.txScanned.toLocaleString()}
-                </span>
-              </div>
-              <div className="bg-white rounded-xl border border-slate-200 px-3 py-2">
-                <span className="block text-[10px] font-black uppercase text-slate-500">
-                  Mismatches Found
-                </span>
-                <span
-                  className={`text-base font-black tabular-nums ${
-                    mismatchModal.mismatches.length > 0 ? 'text-rose-600' : 'text-emerald-600'
-                  }`}
-                >
-                  {mismatchModal.mismatches.length.toLocaleString()}
-                </span>
-              </div>
-              <div className="bg-white rounded-xl border border-slate-200 px-3 py-2">
-                <span className="block text-[10px] font-black uppercase text-slate-500">
-                  Total Abs. Variance
-                </span>
-                <span className="text-base font-black text-amber-700 tabular-nums">
-                  {mismatchModal.totalAbsDiff.toLocaleString()}
-                </span>
-              </div>
-            </div>
-
-            <div className="p-5 overflow-y-auto flex-1 space-y-4">
-              {mismatchModal.mismatches.length === 0 ? (
-                <div className="py-12 text-center space-y-3">
-                  <div className="w-16 h-16 mx-auto rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center ring-8 ring-emerald-50">
-                    <ShieldCheck size={34} />
-                  </div>
-                  <h4 className="text-lg font-black text-slate-900">
-                    100% Matched — Zero Inventory Mismatch!
-                  </h4>
-                  <p className="text-xs font-semibold text-slate-500 max-w-md mx-auto">
-                    Every item in inventory matches the exact transaction ledger balance.
-                  </p>
-                </div>
-              ) : (
-                <>
-                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs font-bold text-amber-950 flex items-start gap-2">
-                    <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
-                    <span>
-                      Review mismatched rows below. Adjusting sets inventory quantity equal to the
-                      exact <strong>Ledger Calculated Stock</strong>.
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (allMismatchesSelected) setSelectedMismatchKeys(new Set());
-                      else setSelectedMismatchKeys(new Set(mismatchModal.mismatches.map((m) => m.key)));
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-indigo-100 text-slate-800 text-xs font-extrabold cursor-pointer"
-                  >
-                    {allMismatchesSelected ? (
-                      <CheckSquare size={14} className="text-indigo-600" />
-                    ) : (
-                      <Square size={14} className="text-slate-400" />
-                    )}
-                    <span>
-                      Selected: {selectedMismatchKeys.size} / {mismatchModal.mismatches.length}
-                    </span>
-                  </button>
-
-                  <div className="border border-slate-200 rounded-2xl overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs min-w-[760px]">
-                      <thead className="bg-slate-900 text-white text-[10px] uppercase tracking-wider">
-                        <tr>
-                          <th className="py-2.5 px-3 text-center w-10">✓</th>
-                          <th className="py-2.5 px-3">Warehouse</th>
-                          <th className="py-2.5 px-3">Product &amp; Code</th>
-                          <th className="py-2.5 px-3 text-center">Fix Action</th>
-                          <th className="py-2.5 px-3 text-right">Current Inv</th>
-                          <th className="py-2.5 px-3 text-right">Ledger True</th>
-                          <th className="py-2.5 px-3 text-right">Diff</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {mismatchModal.mismatches.map((m) => {
-                          const checked = selectedMismatchKeys.has(m.key);
-                          return (
-                            <tr
-                              key={m.key}
-                              onClick={() =>
-                                setSelectedMismatchKeys((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(m.key)) next.delete(m.key);
-                                  else next.add(m.key);
-                                  return next;
-                                })
-                              }
-                              className={`cursor-pointer ${
-                                checked ? 'bg-indigo-50/40' : 'opacity-50'
-                              }`}
-                            >
-                              <td className="py-2.5 px-3 text-center">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  readOnly
-                                  className="w-4 h-4 accent-indigo-600 pointer-events-none"
-                                />
-                              </td>
-                              <td className="py-2.5 px-3 font-extrabold text-slate-900">
-                                {m.warehouse_name}
-                              </td>
-                              <td className="py-2.5 px-3">
-                                <span className="font-extrabold text-slate-900 block">
-                                  {m.product_name}
-                                </span>
-                                <span className="text-[10px] font-mono text-slate-500">
-                                  Code: {m.product_code || '-'} • {m.tx_count} txns
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-3 text-center">
-                                <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-black uppercase border bg-amber-50 text-amber-900 border-amber-300">
-                                  {m.action_type}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-bold text-slate-600 tabular-nums">
-                                {m.inventory_qty.toLocaleString()}
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-black text-emerald-700 tabular-nums">
-                                {m.ledger_qty.toLocaleString()}
-                              </td>
-                              <td
-                                className={`py-2.5 px-3 text-right font-black tabular-nums ${
-                                  m.difference > 0 ? 'text-emerald-600' : 'text-rose-600'
-                                }`}
-                              >
-                                {m.difference > 0
-                                  ? `+${m.difference.toLocaleString()}`
-                                  : m.difference.toLocaleString()}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              )}
-            </div>
-
-            <div className="px-5 py-4 bg-slate-50 border-t border-slate-200 shrink-0">
-              {mismatchModal.mismatches.length === 0 ? (
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setMismatchModal(null)}
-                    className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer"
-                  >
-                    Great, Close
-                  </button>
-                </div>
-              ) : (
-                <form onSubmit={handleConfirmAdjustMismatch} className="space-y-3">
-                  {adjustError && (
-                    <div className="px-3.5 py-2 rounded-xl bg-rose-100 border border-rose-300 text-rose-900 text-xs font-extrabold">
-                      ⚠️ {adjustError}
-                    </div>
-                  )}
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-                    <span className="text-xs font-bold text-emerald-800 inline-flex items-center gap-1.5">
-                      <ShieldCheck size={15} className="text-emerald-600" />
-                      Master Password verified — ready to synchronize selected items
-                    </span>
-                    <div className="flex items-center gap-2 justify-end">
-                      <button
-                        type="button"
-                        disabled={isAdjusting}
-                        onClick={() => setMismatchModal(null)}
-                        className="px-4 py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={isAdjusting || selectedMismatchKeys.size === 0}
-                        className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:brightness-110 text-white text-xs font-black shadow-md disabled:opacity-45 cursor-pointer"
-                      >
-                        {isAdjusting ? (
-                          <Loader2 size={14} className="animate-spin" />
-                        ) : (
-                          <Package size={14} />
-                        )}
-                        <span>
-                          {isAdjusting
-                            ? 'Adjusting Database...'
-                            : `Final Confirm & Adjust (${selectedMismatchKeys.size})`}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                </form>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* BIG GREEN TICK SUCCESS POPUP */}
-      {successPopup && (
-        <div
-          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
-          onClick={() => setSuccessPopup(null)}
-        >
-          <div
-            className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden border border-emerald-200 animate-in zoom-in-95"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="pt-7 pb-5 px-6 bg-gradient-to-b from-emerald-50 to-white flex flex-col items-center text-center">
-              <div className="w-20 h-20 rounded-full bg-emerald-100 flex items-center justify-center ring-8 ring-emerald-50 shadow-inner mb-4">
-                <div className="w-14 h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-lg">
-                  <svg
-                    className="w-9 h-9"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={3}
-                    viewBox="0 0 24 24"
-                  >
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                  </svg>
-                </div>
-              </div>
-              <h3 className="text-xl font-black text-slate-900">{successPopup.title}</h3>
-              <p className="text-xs font-semibold text-slate-600 mt-1.5 leading-relaxed">
-                {successPopup.subtitle}
-              </p>
-            </div>
-            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={() => setSuccessPopup(null)}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md cursor-pointer"
-              >
-                OK, Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <GreenTickSuccessModal popup={successPopup} onClose={() => setSuccessPopup(null)} />
     </div>
   );
 }

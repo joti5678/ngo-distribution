@@ -7,8 +7,12 @@ import {
   createSessionToken,
   extractClientIp,
 } from '@/lib/authSession';
+import { writeSecurityAuditLog } from '@/lib/auditLogger';
 
 export async function POST(req: NextRequest) {
+  const clientIp = extractClientIp(req);
+  const userAgent = (req.headers.get('user-agent') || 'Unknown Device').slice(0, 300);
+
   try {
     const body = await req.json();
     const email = String(body?.email || '').toLowerCase().trim();
@@ -29,6 +33,15 @@ export async function POST(req: NextRequest) {
       .maybeSingle();
 
     if (error || !user) {
+      await writeSecurityAuditLog(supabase, {
+        event_type: 'LOGIN_FAILED',
+        severity: 'WARN',
+        actor_email: email,
+        target_email: email,
+        ip_address: clientIp,
+        user_agent: userAgent,
+        summary: `Failed login attempt for unknown email "${email}".`,
+      });
       return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
     }
 
@@ -56,10 +69,34 @@ export async function POST(req: NextRequest) {
     }
 
     if (!isPasswordValid) {
+      await writeSecurityAuditLog(supabase, {
+        event_type: 'LOGIN_FAILED',
+        severity: 'WARN',
+        actor_user_id: user.id,
+        actor_email: user.email,
+        actor_name: user.full_name || user.email,
+        target_user_id: user.id,
+        target_email: user.email,
+        ip_address: clientIp,
+        user_agent: userAgent,
+        summary: 'Failed login attempt (wrong password).',
+      });
       return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
     }
 
     if (user.status === 'Pending') {
+      await writeSecurityAuditLog(supabase, {
+        event_type: 'LOGIN_BLOCKED',
+        severity: 'WARN',
+        actor_user_id: user.id,
+        actor_email: user.email,
+        actor_name: user.full_name || user.email,
+        target_user_id: user.id,
+        target_email: user.email,
+        ip_address: clientIp,
+        user_agent: userAgent,
+        summary: 'Login blocked — account status is Pending approval.',
+      });
       return NextResponse.json(
         { error: 'Your account is pending Admin approval. Please wait.' },
         { status: 403 }
@@ -67,6 +104,18 @@ export async function POST(req: NextRequest) {
     }
 
     if (user.status !== 'Active') {
+      await writeSecurityAuditLog(supabase, {
+        event_type: 'LOGIN_BLOCKED',
+        severity: 'WARN',
+        actor_user_id: user.id,
+        actor_email: user.email,
+        actor_name: user.full_name || user.email,
+        target_user_id: user.id,
+        target_email: user.email,
+        ip_address: clientIp,
+        user_agent: userAgent,
+        summary: `Login blocked — account status is "${user.status}".`,
+      });
       return NextResponse.json(
         { error: `Your account is currently ${user.status}. Please contact support.` },
         { status: 403 }
@@ -92,8 +141,6 @@ export async function POST(req: NextRequest) {
     // user_sessions টেবিলে IP ও ডিভাইসসহ নতুন সেশন রেকর্ড তৈরি
     const nowIso = new Date().toISOString();
     const expiresIso = new Date(Date.now() + SESSION_ABSOLUTE_SECONDS * 1000).toISOString();
-    const clientIp = extractClientIp(req);
-    const userAgent = (req.headers.get('user-agent') || 'Unknown Device').slice(0, 300);
 
     let sessionId: string | undefined = undefined;
     try {
@@ -119,8 +166,23 @@ export async function POST(req: NextRequest) {
       console.error('Session tracking insert warning:', sessErr);
     }
 
+    await writeSecurityAuditLog(supabase, {
+      event_type: 'LOGIN_SUCCESS',
+      severity: 'INFO',
+      actor_user_id: user.id,
+      actor_email: user.email,
+      actor_name: user.full_name || user.email,
+      target_user_id: user.id,
+      target_email: user.email,
+      ip_address: clientIp,
+      user_agent: userAgent,
+      summary: `Signed in successfully as ${roleName}.`,
+      metadata: sessionId ? { session_id: sessionId } : null,
+    });
+
     const sessionUser = {
       ...safeProfile,
+      role: roleName,
       assigned_wh_ids: assignedWhIds,
       assigned_dp_ids: assignedDpIds,
     };
@@ -140,7 +202,6 @@ export async function POST(req: NextRequest) {
       expires_at: expiresIso,
     });
 
-    // ১. সিকিউর HttpOnly সাইন্ড কুকি (সর্বোচ্চ ১০ ঘণ্টা)
     response.cookies.set(AUTH_COOKIE_NAME, signedToken, {
       httpOnly: true,
       sameSite: 'lax',
@@ -149,7 +210,6 @@ export async function POST(req: NextRequest) {
       maxAge: SESSION_ABSOLUTE_SECONDS,
     });
 
-    // ২. ফ্রন্টএন্ড ডিসপ্লের জন্য password_hash ছাড়া user_session কুকি
     response.cookies.set('user_session', JSON.stringify(sessionUser), {
       httpOnly: false,
       sameSite: 'strict',

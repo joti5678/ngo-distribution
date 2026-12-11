@@ -102,3 +102,54 @@ input[type='number'] {
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background-color: rgba(99, 102, 241, 0.6);
 }
+
+/* === Sporty Animated User Badges (Reusable across Users, Profile & Sidebar) === */
+@keyframes badge-gradient-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes badge-shimmer-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+  }
+  45%,
+  100% {
+    transform: translateX(260%) skewX(-22deg);
+  }
+}
+
+@keyframes badge-aura-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.42), 0 0 14px rgba(99, 102, 241, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.25), 0 0 22px rgba(251, 191, 36, 0.55);
+  }
+}
+
+.badge-flow-border {
+  background-size: 260% 260%;
+  animation: badge-gradient-flow 3.6s ease infinite;
+}
+
+.badge-flow-fast {
+  background-size: 300% 300%;
+  animation: badge-gradient-flow 2.4s linear infinite;
+}
+
+.badge-shimmer-bar {
+  animation: badge-shimmer-sweep 3.2s ease-in-out infinite;
+}
+
+.badge-mythic-glow {
+  animation: badge-aura-pulse 2.8s ease-in-out infinite;
+}

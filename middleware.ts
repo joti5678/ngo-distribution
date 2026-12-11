@@ -12,6 +12,21 @@ interface VerifiedPayload {
   exp: number;
 }
 
+interface MenuRow {
+  id: string;
+  path: string;
+  parent_id: string | null;
+  is_parent: boolean;
+  is_active: boolean;
+}
+
+function normalizePath(path?: string | null): string {
+  const cleaned = String(path || '').trim();
+  if (!cleaned) return '';
+  if (cleaned === '/') return '/';
+  return cleaned.replace(/\/+$/, '');
+}
+
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -44,7 +59,10 @@ async function verifyTokenEdge(token?: string | null): Promise<VerifiedPayload |
 
   try {
     const enc = new TextEncoder();
-    const keyHash = await crypto.subtle.digest('SHA-256', enc.encode(`dp-auth-session-v1:${secret}`));
+    const keyHash = await crypto.subtle.digest(
+      'SHA-256',
+      enc.encode(`dp-auth-session-v1:${secret}`)
+    );
     const hmacKey = await crypto.subtle.importKey(
       'raw',
       keyHash,
@@ -84,6 +102,7 @@ function clearAndRedirectLogin(req: NextRequest, reason?: string) {
 
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
+  const normalizedPathname = normalizePath(pathname);
 
   if (
     pathname.startsWith('/_next') ||
@@ -93,7 +112,7 @@ export async function middleware(req: NextRequest) {
     return NextResponse.next();
   }
 
-  const isPublicPath = pathname === '/login' || pathname === '/';
+  const isPublicPath = normalizedPathname === '/login' || normalizedPathname === '/';
   const rawToken = req.cookies.get(AUTH_COOKIE_NAME)?.value;
   const verified = await verifyTokenEdge(rawToken);
 
@@ -101,7 +120,6 @@ export async function middleware(req: NextRequest) {
     if (!isPublicPath) {
       return clearAndRedirectLogin(req);
     }
-    // পাবলিক পেজে পুরনো মেয়াদোত্তীর্ণ কুকি থাকলে পরিষ্কার করে দিন
     const res = NextResponse.next();
     if (rawToken || req.cookies.get('user_session')?.value) {
       res.cookies.set(AUTH_COOKIE_NAME, '', { path: '/', maxAge: 0 });
@@ -153,7 +171,10 @@ export async function middleware(req: NextRequest) {
       }
       const expMs = new Date(sess.expires_at).getTime();
       const lastActMs = new Date(sess.last_active_at).getTime();
-      if ((!isNaN(expMs) && expMs <= nowMs) || (!isNaN(lastActMs) && nowMs - lastActMs > SESSION_IDLE_MS)) {
+      if (
+        (!isNaN(expMs) && expMs <= nowMs) ||
+        (!isNaN(lastActMs) && nowMs - lastActMs > SESSION_IDLE_MS)
+      ) {
         return isPublicPath ? NextResponse.next() : clearAndRedirectLogin(req, 'timeout');
       }
     }
@@ -173,16 +194,16 @@ export async function middleware(req: NextRequest) {
     }
 
     // ৩. সব লগইন করা ইউজারের জন্য সাধারণ রুট
-    if (pathname === '/dashboard' || pathname === '/profile') {
+    if (normalizedPathname === '/dashboard' || normalizedPathname === '/profile') {
       return NextResponse.next();
     }
 
-    // ৪. রোল-ভিত্তিক মেনু অ্যাক্সেস যাচাই (সার্ভিস রোল কী দিয়ে — RLS-সেফ)
+    // ৪. রোল-ভিত্তিক মেনু অ্যাক্সেস যাচাই (Active + Inactive সব রুট এনে Hidden বাইপাস বন্ধ করা)
     const [menusRes, accessRes] = await Promise.all([
-      fetch(`${supabaseUrl}/rest/v1/app_menus?is_active=eq.true&select=id,path,parent_id`, {
-        headers: dbHeaders,
-        cache: 'no-store',
-      }),
+      fetch(
+        `${supabaseUrl}/rest/v1/app_menus?select=id,path,parent_id,is_parent,is_active`,
+        { headers: dbHeaders, cache: 'no-store' }
+      ),
       profile.role_id
         ? fetch(
             `${supabaseUrl}/rest/v1/role_route_access?role_id=eq.${encodeURIComponent(
@@ -193,29 +214,57 @@ export async function middleware(req: NextRequest) {
         : Promise.resolve(null),
     ]);
 
-    const allMenus = menusRes.ok ? await menusRes.json() : [];
+    const rawMenus = menusRes.ok ? await menusRes.json() : [];
     const access = accessRes && accessRes.ok ? await accessRes.json() : [];
 
-    if (!Array.isArray(allMenus) || allMenus.length === 0) {
+    if (!Array.isArray(rawMenus) || rawMenus.length === 0 || !Array.isArray(access) || access.length === 0) {
       return NextResponse.redirect(new URL('/dashboard', req.url));
     }
 
-    const sortedMenus = [...allMenus].sort(
-      (a: any, b: any) => String(b.path || '').length - String(a.path || '').length
-    );
+    const allMenus: MenuRow[] = rawMenus.map((m: any) => ({
+      id: String(m.id),
+      path: normalizePath(m.path),
+      parent_id: m.parent_id ? String(m.parent_id) : null,
+      is_parent: Boolean(m.is_parent),
+      is_active: m.is_active !== false,
+    }));
 
-    const currentMenu = sortedMenus.find(
-      (m: any) => pathname === m.path || pathname.startsWith(`${m.path}/`)
-    );
+    const menuById = new Map<string, MenuRow>();
+    allMenus.forEach((m) => menuById.set(m.id, m));
 
-    if (!currentMenu || !Array.isArray(access) || access.length === 0) {
+    // সবসময় চাইল্ড পেজকে অগ্রাধিকার + দীর্ঘতম পাথ আগে ম্যাচ করা
+    const childMenus = allMenus
+      .filter((m) => !m.is_parent && m.path)
+      .sort((a, b) => b.path.length - a.path.length);
+    const parentMenus = allMenus
+      .filter((m) => m.is_parent && m.path)
+      .sort((a, b) => b.path.length - a.path.length);
+
+    let matchedMenu: MenuRow | undefined =
+      childMenus.find((m) => normalizedPathname === m.path) ||
+      childMenus.find((m) => m.path !== '/' && normalizedPathname.startsWith(`${m.path}/`)) ||
+      parentMenus.find((m) => normalizedPathname === m.path) ||
+      parentMenus.find((m) => m.path !== '/' && normalizedPathname.startsWith(`${m.path}/`));
+
+    if (!matchedMenu) {
       return NextResponse.redirect(new URL('/dashboard', req.url));
     }
 
-    const allowedIds = access.map((a: any) => String(a.menu_id));
-    const isExactAccess = allowedIds.includes(String(currentMenu.id));
+    // মেনু বা তার প্যারেন্ট ফোল্ডার Hidden/Inactive থাকলে সরাসরি ব্লক
+    if (!matchedMenu.is_active) {
+      return NextResponse.redirect(new URL('/dashboard', req.url));
+    }
+    if (matchedMenu.parent_id) {
+      const parentObj = menuById.get(matchedMenu.parent_id);
+      if (parentObj && !parentObj.is_active) {
+        return NextResponse.redirect(new URL('/dashboard', req.url));
+      }
+    }
+
+    const allowedIds = new Set<string>(access.map((a: any) => String(a.menu_id)));
+    const isExactAccess = allowedIds.has(matchedMenu.id);
     const isParentAccess =
-      Boolean(currentMenu.parent_id) && allowedIds.includes(String(currentMenu.parent_id));
+      Boolean(matchedMenu.parent_id) && allowedIds.has(String(matchedMenu.parent_id));
 
     if (isExactAccess || isParentAccess) {
       return NextResponse.next();
