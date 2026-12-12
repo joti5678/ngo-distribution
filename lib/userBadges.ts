@@ -1,10 +1,22 @@
 export type BadgeCategory =
-  | 'Command & Admin'
-  | 'Distribution Ops'
-  | 'Warehouse & Stock'
-  | 'Audit & Field';
+  | 'Royal & Elite'
+  | 'Operations & Field'
+  | 'Logistics & Energy'
+  | 'Neon & Cyber';
 
-export type BadgeTier = 'MYTHIC' | 'LEGENDARY' | 'EPIC' | 'RARE' | 'PRO';
+export type BadgeAnimationType =
+  | 'prism'
+  | 'flame'
+  | 'cyber'
+  | 'electric'
+  | 'ocean'
+  | 'aurora'
+  | 'radar'
+  | 'glint'
+  | 'plasma'
+  | 'emerald';
+
+export type BadgeEmblemShape = 'crown' | 'shield' | 'hexagon' | 'circle' | 'squircle';
 
 export type BadgeIconKey =
   | 'Crown'
@@ -34,389 +46,479 @@ export type BadgeIconKey =
 
 export interface UserBadgeDefinition {
   key: string;
+  /** Visual theme / emblem name (used only inside Badge Picker & logs — never forced as designation) */
   label: string;
-  shortLabel: string;
-  tagline: string;
   category: BadgeCategory;
-  tier: BadgeTier;
+  animationType: BadgeAnimationType;
+  animationLabel: string;
+  shape: BadgeEmblemShape;
   icon: BadgeIconKey;
   /** Animated outer gradient border */
   borderGradient: string;
-  /** Inner pill background */
+  /** Avatar emblem background */
+  avatarBg: string;
+  /** Pill inner background */
   innerBg: string;
-  /** Text & icon highlight classes */
+  /** Subtle user card surface tint */
+  cardSurfaceClass: string;
+  /** Text & icon color classes */
   textClass: string;
   iconClass: string;
-  /** Glow & animation intensity */
-  animated: 'fast' | 'smooth' | 'subtle';
   shimmer?: boolean;
-  mythicGlow?: boolean;
+  floatIcon?: boolean;
 }
 
 export const BADGE_CATEGORIES: BadgeCategory[] = [
-  'Command & Admin',
-  'Distribution Ops',
-  'Warehouse & Stock',
-  'Audit & Field',
+  'Royal & Elite',
+  'Operations & Field',
+  'Logistics & Energy',
+  'Neon & Cyber',
 ];
+
+export const ANIMATION_BADGE_CLASS: Record<BadgeAnimationType, string> = {
+  prism: 'ub-anim-prism',
+  flame: 'ub-anim-flame',
+  cyber: 'ub-anim-cyber',
+  electric: 'ub-anim-electric',
+  ocean: 'ub-anim-ocean',
+  aurora: 'ub-anim-aurora',
+  radar: 'ub-anim-radar',
+  glint: 'ub-anim-glint',
+  plasma: 'ub-anim-plasma',
+  emerald: 'ub-anim-emerald',
+};
+
+export const ANIMATION_CARD_CLASS: Record<BadgeAnimationType, string> = {
+  prism: 'ub-card-prism',
+  flame: 'ub-card-flame',
+  cyber: 'ub-card-cyber',
+  electric: 'ub-card-electric',
+  ocean: 'ub-card-ocean',
+  aurora: 'ub-card-aurora',
+  radar: 'ub-card-radar',
+  glint: 'ub-card-glint',
+  plasma: 'ub-card-plasma',
+  emerald: 'ub-card-emerald',
+};
 
 export const USER_BADGES: UserBadgeDefinition[] = [
-  // ==================== 1. COMMAND & ADMIN (4) ====================
+  // ==================== 1. ROYAL & ELITE (6) ====================
   {
-    key: 'super_admin_sovereign',
-    label: 'Supreme Admin',
-    shortLabel: 'Supreme Admin',
-    tagline: 'System Founder & Root Commander',
-    category: 'Command & Admin',
-    tier: 'MYTHIC',
+    key: 'royal_crown',
+    label: 'Royal Crown',
+    category: 'Royal & Elite',
+    animationType: 'prism',
+    animationLabel: 'Prism Glow',
+    shape: 'crown',
     icon: 'Crown',
-    borderGradient:
-      'from-amber-400 via-fuchsia-500 via-50% to-cyan-400',
+    borderGradient: 'from-amber-400 via-fuchsia-500 to-cyan-400',
+    avatarBg: 'bg-gradient-to-br from-slate-950 via-indigo-950 to-amber-950',
     innerBg: 'bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-amber-50/40 via-white to-fuchsia-50/30',
     textClass: 'text-amber-200',
-    iconClass: 'text-amber-400 drop-shadow-[0_0_6px_rgba(251,191,36,0.85)]',
-    animated: 'fast',
+    iconClass: 'text-amber-400 drop-shadow-[0_0_6px_rgba(251,191,36,0.9)]',
     shimmer: true,
-    mythicGlow: true,
+    floatIcon: true,
   },
   {
-    key: 'system_admin',
-    label: 'System Admin',
-    shortLabel: 'Admin',
-    tagline: 'Core Operations & Access Administrator',
-    category: 'Command & Admin',
-    tier: 'LEGENDARY',
-    icon: 'ShieldCheck',
-    borderGradient: 'from-indigo-500 via-cyan-400 to-violet-500',
-    innerBg: 'bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950',
-    textClass: 'text-cyan-200',
-    iconClass: 'text-cyan-400',
-    animated: 'fast',
+    key: 'gold_medal',
+    label: 'Golden Crest',
+    category: 'Royal & Elite',
+    animationType: 'glint',
+    animationLabel: 'Metallic Glint',
+    shape: 'shield',
+    icon: 'Award',
+    borderGradient: 'from-yellow-300 via-amber-500 to-orange-400',
+    avatarBg: 'bg-gradient-to-br from-amber-950 via-slate-950 to-yellow-950',
+    innerBg: 'bg-gradient-to-r from-slate-950 via-amber-950/90 to-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-amber-50/35 via-white to-yellow-50/30',
+    textClass: 'text-amber-200',
+    iconClass: 'text-yellow-300 drop-shadow-[0_0_5px_rgba(253,224,71,0.8)]',
     shimmer: true,
   },
   {
-    key: 'platform_architect',
-    label: 'Platform Architect',
-    shortLabel: 'Architect',
-    tagline: 'Automation & Workflow Builder',
-    category: 'Command & Admin',
-    tier: 'LEGENDARY',
-    icon: 'Zap',
-    borderGradient: 'from-violet-500 via-pink-500 to-amber-400',
-    innerBg: 'bg-slate-950',
+    key: 'starlight_emblem',
+    label: 'Starlight Crest',
+    category: 'Royal & Elite',
+    animationType: 'aurora',
+    animationLabel: 'Aurora Drift',
+    shape: 'circle',
+    icon: 'Star',
+    borderGradient: 'from-violet-500 via-fuchsia-400 to-amber-300',
+    avatarBg: 'bg-gradient-to-br from-violet-950 via-slate-950 to-fuchsia-950',
+    innerBg: 'bg-gradient-to-r from-slate-950 via-violet-950 to-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-violet-50/35 via-white to-fuchsia-50/25',
     textClass: 'text-fuchsia-200',
-    iconClass: 'text-pink-400',
-    animated: 'fast',
+    iconClass: 'text-amber-300',
+    shimmer: true,
+    floatIcon: true,
+  },
+  {
+    key: 'sovereign_shield',
+    label: 'Aegis Shield',
+    category: 'Royal & Elite',
+    animationType: 'electric',
+    animationLabel: 'Electric Pulse',
+    shape: 'shield',
+    icon: 'ShieldCheck',
+    borderGradient: 'from-indigo-500 via-cyan-400 to-blue-600',
+    avatarBg: 'bg-gradient-to-br from-indigo-950 via-slate-950 to-cyan-950',
+    innerBg: 'bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-indigo-50/35 via-white to-cyan-50/30',
+    textClass: 'text-cyan-200',
+    iconClass: 'text-cyan-300',
     shimmer: true,
   },
   {
-    key: 'security_guardian',
-    label: 'Security Guardian',
-    shortLabel: 'Security',
-    tagline: 'RBAC & Forensic Audit Shield',
-    category: 'Command & Admin',
-    tier: 'EPIC',
+    key: 'crimson_key',
+    label: 'Crimson Vault',
+    category: 'Royal & Elite',
+    animationType: 'plasma',
+    animationLabel: 'Plasma Beat',
+    shape: 'hexagon',
     icon: 'KeyRound',
-    borderGradient: 'from-rose-500 via-orange-400 to-red-600',
-    innerBg: 'bg-slate-950',
+    borderGradient: 'from-rose-500 via-red-500 to-amber-400',
+    avatarBg: 'bg-gradient-to-br from-rose-950 via-slate-950 to-red-950',
+    innerBg: 'bg-gradient-to-r from-slate-950 via-rose-950 to-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-rose-50/30 via-white to-orange-50/25',
     textClass: 'text-rose-200',
     iconClass: 'text-rose-400',
-    animated: 'smooth',
     shimmer: true,
+  },
+  {
+    key: 'aurora_spark',
+    label: 'Aurora Spark',
+    category: 'Royal & Elite',
+    animationType: 'aurora',
+    animationLabel: 'Aurora Drift',
+    shape: 'squircle',
+    icon: 'Sparkles',
+    borderGradient: 'from-pink-500 via-purple-500 to-cyan-400',
+    avatarBg: 'bg-gradient-to-br from-fuchsia-950 via-slate-950 to-indigo-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-pink-50/25 via-white to-indigo-50/25',
+    textClass: 'text-pink-200',
+    iconClass: 'text-pink-400',
+    floatIcon: true,
   },
 
-  // ==================== 2. DISTRIBUTION OPS (6) ====================
+  // ==================== 2. OPERATIONS & FIELD (6) ====================
   {
-    key: 'distribution_manager',
-    label: 'Distribution Manager',
-    shortLabel: 'Dist. Manager',
-    tagline: 'Multi-Camp Distribution Leadership',
-    category: 'Distribution Ops',
-    tier: 'LEGENDARY',
-    icon: 'Award',
-    borderGradient: 'from-emerald-400 via-amber-400 to-teal-500',
-    innerBg: 'bg-gradient-to-r from-slate-950 via-emerald-950 to-slate-950',
-    textClass: 'text-emerald-200',
-    iconClass: 'text-amber-300',
-    animated: 'fast',
-    shimmer: true,
-  },
-  {
-    key: 'camp_ops_lead',
-    label: 'Camp Ops Lead',
-    shortLabel: 'Camp Lead',
-    tagline: 'Camp Distribution Point Commander',
-    category: 'Distribution Ops',
-    tier: 'EPIC',
+    key: 'ocean_compass',
+    label: 'Ocean Compass',
+    category: 'Operations & Field',
+    animationType: 'ocean',
+    animationLabel: 'Ocean Wave',
+    shape: 'circle',
     icon: 'Compass',
-    borderGradient: 'from-sky-400 via-indigo-500 to-cyan-400',
+    borderGradient: 'from-sky-400 via-blue-500 to-cyan-300',
+    avatarBg: 'bg-gradient-to-br from-sky-950 via-slate-950 to-blue-950',
     innerBg: 'bg-slate-900',
+    cardSurfaceClass: 'bg-gradient-to-r from-sky-50/35 via-white to-cyan-50/30',
     textClass: 'text-sky-200',
     iconClass: 'text-sky-400',
-    animated: 'smooth',
+    floatIcon: true,
   },
   {
-    key: 'distribution_officer',
-    label: 'Distribution Officer',
-    shortLabel: 'Dist. Officer',
-    tagline: 'Daily Distribution & Beneficiary Ops',
-    category: 'Distribution Ops',
-    tier: 'PRO',
+    key: 'cobalt_pin',
+    label: 'Field Beacon',
+    category: 'Operations & Field',
+    animationType: 'radar',
+    animationLabel: 'Radar Ripple',
+    shape: 'squircle',
     icon: 'MapPin',
     borderGradient: 'from-blue-500 via-cyan-400 to-indigo-500',
+    avatarBg: 'bg-gradient-to-br from-blue-950 via-slate-950 to-indigo-950',
     innerBg: 'bg-slate-900',
+    cardSurfaceClass: 'bg-gradient-to-r from-blue-50/30 via-white to-indigo-50/25',
     textClass: 'text-blue-200',
-    iconClass: 'text-cyan-400',
-    animated: 'smooth',
+    iconClass: 'text-cyan-300',
   },
   {
-    key: 'dp_focal',
-    label: 'DP Focal Point',
-    shortLabel: 'DP Focal',
-    tagline: 'Point-Level Operations & Reporting',
-    category: 'Distribution Ops',
-    tier: 'PRO',
+    key: 'emerald_target',
+    label: 'Precision Target',
+    category: 'Operations & Field',
+    animationType: 'radar',
+    animationLabel: 'Radar Ripple',
+    shape: 'circle',
     icon: 'Target',
-    borderGradient: 'from-teal-400 via-emerald-500 to-cyan-500',
-    innerBg: 'bg-slate-900',
-    textClass: 'text-teal-200',
+    borderGradient: 'from-emerald-400 via-teal-400 to-cyan-400',
+    avatarBg: 'bg-gradient-to-br from-emerald-950 via-slate-950 to-teal-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-emerald-50/35 via-white to-teal-50/25',
+    textClass: 'text-emerald-200',
     iconClass: 'text-emerald-400',
-    animated: 'smooth',
   },
   {
-    key: 'manifest_controller',
-    label: 'Manifest Controller',
-    shortLabel: 'Manifest Pro',
-    tagline: 'GDT Target & Manifest Sequencing',
-    category: 'Distribution Ops',
-    tier: 'EPIC',
+    key: 'violet_clipboard',
+    label: 'Manifest Crest',
+    category: 'Operations & Field',
+    animationType: 'cyber',
+    animationLabel: 'Cyber Scan',
+    shape: 'squircle',
     icon: 'ClipboardCheck',
     borderGradient: 'from-purple-500 via-indigo-400 to-fuchsia-500',
+    avatarBg: 'bg-gradient-to-br from-purple-950 via-slate-950 to-indigo-950',
     innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-purple-50/30 via-white to-indigo-50/25',
     textClass: 'text-violet-200',
-    iconClass: 'text-violet-400',
-    animated: 'smooth',
+    iconClass: 'text-violet-300',
     shimmer: true,
   },
   {
-    key: 'field_supervisor',
-    label: 'Field Supervisor',
-    shortLabel: 'Supervisor',
-    tagline: 'On-Site Team & Queue Coordination',
-    category: 'Distribution Ops',
-    tier: 'RARE',
-    icon: 'Star',
-    borderGradient: 'from-amber-400 via-orange-500 to-yellow-400',
+    key: 'mint_verified',
+    label: 'Verified Seal',
+    category: 'Operations & Field',
+    animationType: 'emerald',
+    animationLabel: 'Emerald Breath',
+    shape: 'shield',
+    icon: 'CheckCircle2',
+    borderGradient: 'from-emerald-500 via-lime-400 to-teal-400',
+    avatarBg: 'bg-gradient-to-br from-emerald-950 via-slate-950 to-green-950',
     innerBg: 'bg-slate-900',
-    textClass: 'text-amber-200',
-    iconClass: 'text-amber-400',
-    animated: 'smooth',
-  },
-
-  // ==================== 3. WAREHOUSE & STOCK (7) ====================
-  {
-    key: 'warehouse_master',
-    label: 'Warehouse Master',
-    shortLabel: 'WH Master',
-    tagline: 'Central & Camp Warehouse Authority',
-    category: 'Warehouse & Stock',
-    tier: 'LEGENDARY',
-    icon: 'Warehouse',
-    borderGradient: 'from-cyan-400 via-blue-500 to-emerald-400',
-    innerBg: 'bg-gradient-to-r from-slate-950 via-cyan-950 to-slate-950',
-    textClass: 'text-cyan-200',
-    iconClass: 'text-cyan-300',
-    animated: 'fast',
-    shimmer: true,
-  },
-  {
-    key: 'lpg_specialist',
-    label: 'LPG Operations Pro',
-    shortLabel: 'LPG Pro',
-    tagline: 'LPG Cylinder Refill & Backlog Lead',
-    category: 'Warehouse & Stock',
-    tier: 'EPIC',
-    icon: 'Flame',
-    borderGradient: 'from-orange-500 via-rose-500 to-amber-400',
-    innerBg: 'bg-gradient-to-r from-slate-950 via-orange-950 to-slate-950',
-    textClass: 'text-orange-200',
-    iconClass: 'text-orange-400',
-    animated: 'fast',
-    shimmer: true,
-  },
-  {
-    key: 'nfi_coordinator',
-    label: 'NFI & CRI Lead',
-    shortLabel: 'NFI / CRI',
-    tagline: 'Non-Food & Core Relief Kit Control',
-    category: 'Warehouse & Stock',
-    tier: 'EPIC',
-    icon: 'Boxes',
-    borderGradient: 'from-emerald-400 via-lime-400 to-teal-500',
-    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-emerald-50/30 via-white to-lime-50/25',
     textClass: 'text-emerald-200',
     iconClass: 'text-lime-400',
-    animated: 'smooth',
   },
   {
-    key: 'stock_keeper',
-    label: 'Stock Keeper',
-    shortLabel: 'Stock Keeper',
-    tagline: 'Warehouse Stock Entry & Balance',
-    category: 'Warehouse & Stock',
-    tier: 'PRO',
-    icon: 'Package',
-    borderGradient: 'from-indigo-400 via-blue-500 to-sky-400',
+    key: 'azure_check',
+    label: 'Field Badge',
+    category: 'Operations & Field',
+    animationType: 'ocean',
+    animationLabel: 'Ocean Wave',
+    shape: 'squircle',
+    icon: 'UserCheck',
+    borderGradient: 'from-cyan-400 via-sky-500 to-indigo-400',
+    avatarBg: 'bg-gradient-to-br from-cyan-950 via-slate-950 to-sky-950',
     innerBg: 'bg-slate-900',
-    textClass: 'text-indigo-200',
-    iconClass: 'text-sky-400',
-    animated: 'subtle',
-  },
-  {
-    key: 'dispatch_commander',
-    label: 'Dispatch & Transfer',
-    shortLabel: 'Transfer Lead',
-    tagline: 'Inter-Camp Stock Transfer Ops',
-    category: 'Warehouse & Stock',
-    tier: 'RARE',
-    icon: 'Truck',
-    borderGradient: 'from-cyan-500 via-sky-400 to-blue-600',
-    innerBg: 'bg-slate-900',
+    cardSurfaceClass: 'bg-gradient-to-r from-cyan-50/30 via-white to-sky-50/25',
     textClass: 'text-cyan-200',
-    iconClass: 'text-cyan-400',
-    animated: 'smooth',
-  },
-  {
-    key: 'contingency_lead',
-    label: 'Contingency Lead',
-    shortLabel: 'Contingency',
-    tagline: 'Emergency Buffer & Reserve Stock',
-    category: 'Warehouse & Stock',
-    tier: 'EPIC',
-    icon: 'ShieldAlert',
-    borderGradient: 'from-yellow-400 via-orange-500 to-rose-500',
-    innerBg: 'bg-slate-950',
-    textClass: 'text-amber-200',
-    iconClass: 'text-yellow-400',
-    animated: 'fast',
-  },
-  {
-    key: 'inventory_guardian',
-    label: 'Inventory Guardian',
-    shortLabel: 'Inv. Guard',
-    tagline: 'Zero-Gap Stock & Damage Control',
-    category: 'Warehouse & Stock',
-    tier: 'RARE',
-    icon: 'Layers',
-    borderGradient: 'from-teal-400 via-cyan-400 to-indigo-400',
-    innerBg: 'bg-slate-900',
-    textClass: 'text-teal-200',
-    iconClass: 'text-teal-300',
-    animated: 'subtle',
+    iconClass: 'text-sky-300',
   },
 
-  // ==================== 4. AUDIT & FIELD (7) ====================
+  // ==================== 3. LOGISTICS & ENERGY (6) ====================
   {
-    key: 'reconciliation_pro',
-    label: 'Reconciliation Pro',
-    shortLabel: 'Reconciler',
-    tagline: 'Ledger vs Physical Stock Auditor',
-    category: 'Audit & Field',
-    tier: 'EPIC',
+    key: 'inferno_flame',
+    label: 'Inferno Flame',
+    category: 'Logistics & Energy',
+    animationType: 'flame',
+    animationLabel: 'Flame Flicker',
+    shape: 'hexagon',
+    icon: 'Flame',
+    borderGradient: 'from-orange-500 via-rose-500 to-amber-300',
+    avatarBg: 'bg-gradient-to-br from-orange-950 via-slate-950 to-rose-950',
+    innerBg: 'bg-gradient-to-r from-slate-950 via-orange-950 to-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-orange-50/35 via-white to-rose-50/30',
+    textClass: 'text-orange-200',
+    iconClass: 'text-orange-400 drop-shadow-[0_0_6px_rgba(251,146,60,0.85)]',
+    shimmer: true,
+    floatIcon: true,
+  },
+  {
+    key: 'titanium_warehouse',
+    label: 'Titanium Depot',
+    category: 'Logistics & Energy',
+    animationType: 'glint',
+    animationLabel: 'Metallic Glint',
+    shape: 'hexagon',
+    icon: 'Warehouse',
+    borderGradient: 'from-cyan-400 via-blue-500 to-emerald-400',
+    avatarBg: 'bg-gradient-to-br from-cyan-950 via-slate-950 to-emerald-950',
+    innerBg: 'bg-gradient-to-r from-slate-950 via-cyan-950 to-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-cyan-50/35 via-white to-emerald-50/25',
+    textClass: 'text-cyan-200',
+    iconClass: 'text-cyan-300',
+    shimmer: true,
+  },
+  {
+    key: 'jade_crates',
+    label: 'Jade Relief Box',
+    category: 'Logistics & Energy',
+    animationType: 'emerald',
+    animationLabel: 'Emerald Breath',
+    shape: 'squircle',
+    icon: 'Boxes',
+    borderGradient: 'from-emerald-400 via-green-400 to-teal-500',
+    avatarBg: 'bg-gradient-to-br from-emerald-950 via-slate-950 to-teal-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-emerald-50/30 via-white to-teal-50/25',
+    textClass: 'text-emerald-200',
+    iconClass: 'text-emerald-400',
+  },
+  {
+    key: 'cobalt_cube',
+    label: 'Cobalt Parcel',
+    category: 'Logistics & Energy',
+    animationType: 'ocean',
+    animationLabel: 'Ocean Wave',
+    shape: 'squircle',
+    icon: 'Package',
+    borderGradient: 'from-indigo-400 via-blue-500 to-sky-400',
+    avatarBg: 'bg-gradient-to-br from-indigo-950 via-slate-950 to-blue-950',
+    innerBg: 'bg-slate-900',
+    cardSurfaceClass: 'bg-gradient-to-r from-indigo-50/30 via-white to-sky-50/25',
+    textClass: 'text-indigo-200',
+    iconClass: 'text-sky-400',
+  },
+  {
+    key: 'turbo_fleet',
+    label: 'Turbo Dispatch',
+    category: 'Logistics & Energy',
+    animationType: 'cyber',
+    animationLabel: 'Cyber Scan',
+    shape: 'hexagon',
+    icon: 'Truck',
+    borderGradient: 'from-cyan-500 via-sky-400 to-blue-600',
+    avatarBg: 'bg-gradient-to-br from-sky-950 via-slate-950 to-blue-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-sky-50/30 via-white to-blue-50/25',
+    textClass: 'text-sky-200',
+    iconClass: 'text-cyan-400',
+    shimmer: true,
+  },
+  {
+    key: 'solar_buffer',
+    label: 'Solar Buffer',
+    category: 'Logistics & Energy',
+    animationType: 'flame',
+    animationLabel: 'Flame Flicker',
+    shape: 'shield',
+    icon: 'ShieldAlert',
+    borderGradient: 'from-yellow-400 via-orange-500 to-rose-500',
+    avatarBg: 'bg-gradient-to-br from-amber-950 via-slate-950 to-orange-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-amber-50/35 via-white to-orange-50/25',
+    textClass: 'text-amber-200',
+    iconClass: 'text-yellow-400',
+  },
+
+  // ==================== 4. NEON & CYBER (6) ====================
+  {
+    key: 'neon_bolt',
+    label: 'Electric Bolt',
+    category: 'Neon & Cyber',
+    animationType: 'electric',
+    animationLabel: 'Electric Flash',
+    shape: 'hexagon',
+    icon: 'Zap',
+    borderGradient: 'from-violet-500 via-cyan-400 to-pink-500',
+    avatarBg: 'bg-gradient-to-br from-violet-950 via-slate-950 to-cyan-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-violet-50/30 via-white to-cyan-50/30',
+    textClass: 'text-cyan-200',
+    iconClass: 'text-yellow-300 drop-shadow-[0_0_6px_rgba(253,224,71,0.85)]',
+    shimmer: true,
+    floatIcon: true,
+  },
+  {
+    key: 'cyber_radar',
+    label: 'Cyber Radar',
+    category: 'Neon & Cyber',
+    animationType: 'radar',
+    animationLabel: 'Radar Ripple',
+    shape: 'circle',
+    icon: 'Radar',
+    borderGradient: 'from-cyan-400 via-emerald-400 to-teal-500',
+    avatarBg: 'bg-gradient-to-br from-teal-950 via-slate-950 to-emerald-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-teal-50/35 via-white to-emerald-50/25',
+    textClass: 'text-teal-200',
+    iconClass: 'text-emerald-400',
+    shimmer: true,
+  },
+  {
+    key: 'prism_scale',
+    label: 'Prism Balance',
+    category: 'Neon & Cyber',
+    animationType: 'prism',
+    animationLabel: 'Prism Glow',
+    shape: 'shield',
     icon: 'Scale',
     borderGradient: 'from-emerald-400 via-violet-500 to-cyan-400',
+    avatarBg: 'bg-gradient-to-br from-indigo-950 via-slate-950 to-emerald-950',
     innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-emerald-50/30 via-white to-violet-50/25',
     textClass: 'text-emerald-200',
     iconClass: 'text-cyan-300',
-    animated: 'fast',
     shimmer: true,
   },
   {
-    key: 'cuboid_auditor',
-    label: 'CUBOID Sync Lead',
-    shortLabel: 'CUBOID Sync',
-    tagline: 'Donor Portal Cross-Check Specialist',
-    category: 'Audit & Field',
-    tier: 'EPIC',
-    icon: 'Radar',
-    borderGradient: 'from-cyan-400 via-teal-400 to-emerald-500',
-    innerBg: 'bg-slate-950',
-    textClass: 'text-cyan-200',
-    iconClass: 'text-emerald-400',
-    animated: 'smooth',
-    shimmer: true,
-  },
-  {
-    key: 'data_analyst',
-    label: 'Reporting & BI Lead',
-    shortLabel: 'BI Analyst',
-    tagline: 'Analytics, Exports & KPI Insights',
-    category: 'Audit & Field',
-    tier: 'PRO',
+    key: 'bi_matrix',
+    label: 'Neon Analytics',
+    category: 'Neon & Cyber',
+    animationType: 'cyber',
+    animationLabel: 'Cyber Scan',
+    shape: 'squircle',
     icon: 'BarChart3',
     borderGradient: 'from-indigo-500 via-sky-400 to-blue-600',
-    innerBg: 'bg-slate-900',
+    avatarBg: 'bg-gradient-to-br from-indigo-950 via-slate-950 to-sky-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-indigo-50/30 via-white to-sky-50/25',
     textClass: 'text-sky-200',
-    iconClass: 'text-indigo-300',
-    animated: 'smooth',
+    iconClass: 'text-sky-400',
+    shimmer: true,
   },
   {
-    key: 'quality_inspector',
-    label: 'Quality Inspector',
-    shortLabel: 'QA Inspector',
-    tagline: 'Compliance & Stock Integrity Check',
-    category: 'Audit & Field',
-    tier: 'RARE',
-    icon: 'CheckCircle2',
-    borderGradient: 'from-emerald-500 via-green-400 to-teal-400',
-    innerBg: 'bg-slate-900',
-    textClass: 'text-emerald-200',
-    iconClass: 'text-emerald-400',
-    animated: 'subtle',
-  },
-  {
-    key: 'rapid_response',
-    label: 'Rapid Response',
-    shortLabel: 'Rapid Ops',
-    tagline: 'Urgent Field Support & Dispatch',
-    category: 'Audit & Field',
-    tier: 'EPIC',
+    key: 'plasma_pulse',
+    label: 'Plasma Pulse',
+    category: 'Neon & Cyber',
+    animationType: 'plasma',
+    animationLabel: 'Plasma Beat',
+    shape: 'circle',
     icon: 'Activity',
     borderGradient: 'from-rose-500 via-pink-500 to-orange-400',
+    avatarBg: 'bg-gradient-to-br from-rose-950 via-slate-950 to-pink-950',
     innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-rose-50/35 via-white to-pink-50/25',
     textClass: 'text-rose-200',
     iconClass: 'text-pink-400',
-    animated: 'fast',
+    floatIcon: true,
   },
   {
-    key: 'verification_officer',
-    label: 'Verification Officer',
-    shortLabel: 'Verifier',
-    tagline: 'Daily Report & Handover Verification',
-    category: 'Audit & Field',
-    tier: 'PRO',
-    icon: 'UserCheck',
-    borderGradient: 'from-sky-400 via-blue-500 to-cyan-400',
-    innerBg: 'bg-slate-900',
-    textClass: 'text-sky-200',
-    iconClass: 'text-sky-300',
-    animated: 'subtle',
-  },
-  {
-    key: 'operations_member',
-    label: 'Operations Member',
-    shortLabel: 'Ops Member',
-    tagline: 'Verified Distribution Team Member',
-    category: 'Audit & Field',
-    tier: 'PRO',
-    icon: 'Sparkles',
-    borderGradient: 'from-slate-400 via-indigo-400 to-slate-400',
-    innerBg: 'bg-slate-900',
-    textClass: 'text-slate-200',
-    iconClass: 'text-indigo-300',
-    animated: 'subtle',
+    key: 'quantum_layers',
+    label: 'Quantum Stack',
+    category: 'Neon & Cyber',
+    animationType: 'glint',
+    animationLabel: 'Metallic Glint',
+    shape: 'hexagon',
+    icon: 'Layers',
+    borderGradient: 'from-teal-400 via-cyan-400 to-indigo-500',
+    avatarBg: 'bg-gradient-to-br from-slate-950 via-teal-950 to-indigo-950',
+    innerBg: 'bg-slate-950',
+    cardSurfaceClass: 'bg-gradient-to-r from-teal-50/30 via-white to-indigo-50/25',
+    textClass: 'text-teal-200',
+    iconClass: 'text-cyan-300',
+    shimmer: true,
   },
 ];
+
+// Backward-compatible map for any previously saved DB keys
+const LEGACY_KEY_ALIAS: Record<string, string> = {
+  super_admin_sovereign: 'royal_crown',
+  system_admin: 'sovereign_shield',
+  platform_architect: 'neon_bolt',
+  security_guardian: 'crimson_key',
+  distribution_manager: 'gold_medal',
+  camp_ops_lead: 'ocean_compass',
+  distribution_officer: 'cobalt_pin',
+  dp_focal: 'emerald_target',
+  manifest_controller: 'violet_clipboard',
+  field_supervisor: 'starlight_emblem',
+  warehouse_master: 'titanium_warehouse',
+  lpg_specialist: 'inferno_flame',
+  nfi_coordinator: 'jade_crates',
+  stock_keeper: 'cobalt_cube',
+  dispatch_commander: 'turbo_fleet',
+  contingency_lead: 'solar_buffer',
+  inventory_guardian: 'quantum_layers',
+  reconciliation_pro: 'prism_scale',
+  cuboid_auditor: 'cyber_radar',
+  data_analyst: 'bi_matrix',
+  quality_inspector: 'mint_verified',
+  rapid_response: 'plasma_pulse',
+  verification_officer: 'azure_check',
+  operations_member: 'aurora_spark',
+};
 
 export const USER_BADGE_MAP: Record<string, UserBadgeDefinition> = Object.fromEntries(
   USER_BADGES.map((b) => [b.key, b])
@@ -424,29 +526,32 @@ export const USER_BADGE_MAP: Record<string, UserBadgeDefinition> = Object.fromEn
 
 export function getBadgeByKey(key?: string | null): UserBadgeDefinition | null {
   if (!key) return null;
-  return USER_BADGE_MAP[String(key).trim()] || null;
+  const clean = String(key).trim();
+  if (USER_BADGE_MAP[clean]) return USER_BADGE_MAP[clean];
+  const mapped = LEGACY_KEY_ALIAS[clean];
+  return mapped ? USER_BADGE_MAP[mapped] || null : null;
 }
 
-/** Smart default badge based on the user's system role when no custom badge_key is saved */
+/** Smart visual theme default when a user has no custom badge_key chosen yet */
 export function getDefaultBadgeForRole(roleName?: string | null): UserBadgeDefinition {
   const up = String(roleName || '').trim().toUpperCase();
-  if (up.includes('SUPER ADMIN')) return USER_BADGE_MAP.super_admin_sovereign;
-  if (up === 'ADMIN' || up.includes('WEB ADMIN')) return USER_BADGE_MAP.system_admin;
+  if (up.includes('SUPER ADMIN')) return USER_BADGE_MAP.royal_crown;
+  if (up === 'ADMIN' || up.includes('WEB ADMIN')) return USER_BADGE_MAP.sovereign_shield;
   if (up.includes('WAREHOUSE') && (up.includes('MANAGER') || up.includes('LEAD'))) {
-    return USER_BADGE_MAP.warehouse_master;
+    return USER_BADGE_MAP.titanium_warehouse;
   }
-  if (up.includes('WAREHOUSE') || up.includes('STOCK')) return USER_BADGE_MAP.stock_keeper;
-  if (up.includes('MANAGER')) return USER_BADGE_MAP.distribution_manager;
-  if (up.includes('LPG')) return USER_BADGE_MAP.lpg_specialist;
-  if (up.includes('NFI') || up.includes('CRI')) return USER_BADGE_MAP.nfi_coordinator;
-  if (up.includes('AUDIT') || up.includes('RECONCIL')) return USER_BADGE_MAP.reconciliation_pro;
+  if (up.includes('WAREHOUSE') || up.includes('STOCK')) return USER_BADGE_MAP.cobalt_cube;
+  if (up.includes('MANAGER')) return USER_BADGE_MAP.gold_medal;
+  if (up.includes('LPG')) return USER_BADGE_MAP.inferno_flame;
+  if (up.includes('NFI') || up.includes('CRI')) return USER_BADGE_MAP.jade_crates;
+  if (up.includes('AUDIT') || up.includes('RECONCIL')) return USER_BADGE_MAP.prism_scale;
   if (up.includes('REPORT') || up.includes('ANALYST') || up.includes('VIEWER')) {
-    return USER_BADGE_MAP.data_analyst;
+    return USER_BADGE_MAP.bi_matrix;
   }
-  if (up.includes('SUPERVISOR')) return USER_BADGE_MAP.field_supervisor;
-  if (up.includes('FOCAL')) return USER_BADGE_MAP.dp_focal;
-  if (up.includes('OFFICER')) return USER_BADGE_MAP.distribution_officer;
-  return USER_BADGE_MAP.operations_member;
+  if (up.includes('SUPERVISOR')) return USER_BADGE_MAP.starlight_emblem;
+  if (up.includes('FOCAL')) return USER_BADGE_MAP.emerald_target;
+  if (up.includes('OFFICER')) return USER_BADGE_MAP.cobalt_pin;
+  return USER_BADGE_MAP.aurora_spark;
 }
 
 export function resolveUserBadge(
@@ -456,33 +561,19 @@ export function resolveUserBadge(
   return getBadgeByKey(badgeKey) || getDefaultBadgeForRole(roleName);
 }
 
-/** Returns sporty card accent styles for prestigious badges (usable on Users & Profile pages) */
+/** EVERY badge gets its own unique animated outer card border & surface tint */
 export function getUserCardAccent(badge: UserBadgeDefinition): {
-  isPrestige: boolean;
   frameClass: string;
-  avatarRingClass: string;
+  surfaceClass: string;
+  badgeAnimClass: string;
 } {
-  if (badge.tier === 'MYTHIC') {
-    return {
-      isPrestige: true,
-      frameClass:
-        'bg-gradient-to-r from-amber-400 via-fuchsia-500 to-cyan-400 badge-flow-fast p-[2px] rounded-2xl shadow-md',
-      avatarRingClass:
-        'bg-gradient-to-br from-amber-400 via-fuchsia-500 to-cyan-400 badge-flow-fast p-[2px] rounded-xl shadow-md',
-    };
-  }
-  if (badge.tier === 'LEGENDARY') {
-    return {
-      isPrestige: true,
-      frameClass:
-        'bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 badge-flow-border p-[1.5px] rounded-2xl shadow-sm',
-      avatarRingClass:
-        'bg-gradient-to-br from-indigo-500 via-cyan-400 to-emerald-400 badge-flow-border p-[2px] rounded-xl shadow-sm',
-    };
-  }
+  const cardAnim = ANIMATION_CARD_CLASS[badge.animationType];
+  const badgeAnim = ANIMATION_BADGE_CLASS[badge.animationType];
+  const borderPad = badge.key === 'royal_crown' ? 'p-[2px]' : 'p-[1.5px]';
+
   return {
-    isPrestige: false,
-    frameClass: '',
-    avatarRingClass: `bg-gradient-to-br ${badge.borderGradient} p-[1.5px] rounded-xl`,
+    frameClass: `bg-gradient-to-r ${badge.borderGradient} ${cardAnim} ${borderPad} rounded-2xl shadow-sm`,
+    surfaceClass: badge.cardSurfaceClass,
+    badgeAnimClass: badgeAnim,
   };
 }

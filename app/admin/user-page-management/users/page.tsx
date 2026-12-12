@@ -25,7 +25,6 @@ import {
   Lock,
   LogOut,
   Minus,
-  Monitor,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -45,7 +44,12 @@ import {
 } from 'lucide-react';
 import { exportStyledExcelWorkbook } from '@/lib/styledExcel';
 import { getUserCardAccent, resolveUserBadge } from '@/lib/userBadges';
-import { UserBadge, UserBadgePickerModal } from '@/app/components/UserBadge';
+import {
+  OnlineStatusLight,
+  UserBadge,
+  UserBadgeAvatar,
+  UserBadgePickerModal,
+} from '@/app/components/UserBadge';
 import {
   GlobalAuditLogModal,
   SessionLogItem,
@@ -112,18 +116,6 @@ function getGmt6NowDisplay(): string {
   return `${dd}/${mm}/${yyyy}, ${hh12}:${min} ${ampm} (GMT+6)`;
 }
 
-function formatGmt6Date(iso?: string | null): string {
-  if (!iso) return '-';
-  const dt = new Date(iso);
-  if (isNaN(dt.getTime())) return '-';
-  return dt.toLocaleDateString('en-GB', {
-    timeZone: 'Asia/Dhaka',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
-}
-
 function toExcelGmt6Date(iso?: string | null): Date | string {
   if (!iso) return '-';
   const dt = new Date(iso);
@@ -169,7 +161,7 @@ export default function UserManagementPage() {
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [onlineOnly, setOnlineOnly] = useState(false);
 
-  // Sporty Badge Studio Picker Modal
+  // Badge Avatar, Theme & Editable Designation Picker Modal
   const [badgePickerUser, setBadgePickerUser] = useState<UserRecord | null>(null);
   const [savingBadge, setSavingBadge] = useState(false);
 
@@ -379,23 +371,42 @@ export default function UserManagementPage() {
     if (nextOpen) loadUserLogs(userId, false);
   };
 
-  // Save Sporty Badge from Badge Studio Modal
-  const handleSaveUserBadge = async (badgeKey: string | null) => {
+  // Save Badge Avatar, Theme & Editable Designation
+  const handleSaveUserBadge = async ({
+    badgeKey,
+    designation,
+  }: {
+    badgeKey: string | null;
+    designation: string;
+  }) => {
     if (!badgePickerUser) return;
     setSavingBadge(true);
     try {
       const targetId = badgePickerUser.id;
-      const res = await callApi('update_badge', { id: targetId, badge_key: badgeKey });
+      const res = await callApi('update_badge', {
+        id: targetId,
+        badge_key: badgeKey,
+        designation,
+      });
       setUsers((prev) =>
-        prev.map((u) => (u.id === targetId ? { ...u, badge_key: res.badge_key ?? null } : u))
+        prev.map((u) =>
+          u.id === targetId
+            ? {
+                ...u,
+                badge_key: res.badge_key ?? null,
+                designation:
+                  typeof res.designation === 'string' ? res.designation : designation,
+              }
+            : u
+        )
       );
       setBadgePickerUser(null);
-      showNotice('ok', res.message || 'User badge updated!');
+      showNotice('ok', res.message || 'Badge & designation updated!');
       if (expandedUserIds[targetId]) {
         await loadUserLogs(targetId, true);
       }
     } catch (err: any) {
-      showNotice('err', err?.message || 'Failed to update badge.');
+      showNotice('err', err?.message || 'Failed to update badge & designation.');
     } finally {
       setSavingBadge(false);
     }
@@ -803,7 +814,7 @@ export default function UserManagementPage() {
         .map((id) => whById.get(id)?.name || '')
         .join(' ')
         .toLowerCase();
-      const badgeLabel = resolveUserBadge(u.badge_key, u.user_roles?.role_name).label.toLowerCase();
+      const badgeTheme = resolveUserBadge(u.badge_key, u.user_roles?.role_name).label.toLowerCase();
 
       const matchSearch =
         !q ||
@@ -811,7 +822,7 @@ export default function UserManagementPage() {
         (u.email || '').toLowerCase().includes(q) ||
         (u.designation || '').toLowerCase().includes(q) ||
         (u.user_roles?.role_name || '').toLowerCase().includes(q) ||
-        badgeLabel.includes(q) ||
+        badgeTheme.includes(q) ||
         (u.phone || '').includes(q) ||
         (u.last_login_ip || '').toLowerCase().includes(q) ||
         (u.last_device_label || '').toLowerCase().includes(q) ||
@@ -880,8 +891,9 @@ export default function UserManagementPage() {
 
       sheet.columns = [
         { key: 'sl', width: 6 },
-        { key: 'full_name', width: 24 },
-        { key: 'badge', width: 20 },
+        { key: 'full_name', width: 23 },
+        { key: 'designation', width: 20 },
+        { key: 'badge_theme', width: 17 },
         { key: 'email', width: 26 },
         { key: 'phone', width: 14 },
         { key: 'role', width: 19 },
@@ -893,8 +905,8 @@ export default function UserManagementPage() {
         { key: 'joined', width: 14 },
       ];
 
-      const r1 = sheet.addRow(['SYSTEM USERS, BADGES, ACTIVE DEVICES & FACILITY ACCESS REGISTRY']);
-      sheet.mergeCells('A1:L1');
+      const r1 = sheet.addRow(['SYSTEM USERS, ACTIVE DEVICES & FACILITY ACCESS REGISTRY']);
+      sheet.mergeCells('A1:M1');
       r1.height = 26;
       sheet.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
       sheet.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
@@ -903,7 +915,7 @@ export default function UserManagementPage() {
       const r2 = sheet.addRow([
         `Total Listed: ${filteredUsers.length}  |  Online Devices: ${stats.onlineDevices}  |  Generated: ${getGmt6NowDisplay()}`,
       ]);
-      sheet.mergeCells('A2:L2');
+      sheet.mergeCells('A2:M2');
       r2.height = 19;
       sheet.getCell('A2').font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FFE2E8F0' } };
       sheet.getCell('A2').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
@@ -912,7 +924,8 @@ export default function UserManagementPage() {
       const head = sheet.addRow([
         'SL',
         'Full Name',
-        'Badge',
+        'Designation',
+        'Badge Theme',
         'Email',
         'Phone',
         'Role',
@@ -947,6 +960,7 @@ export default function UserManagementPage() {
         const row = sheet.addRow([
           idx + 1,
           u.full_name || 'N/A',
+          u.designation || '-',
           badgeObj.label,
           u.email,
           u.phone || '-',
@@ -964,10 +978,10 @@ export default function UserManagementPage() {
           cell.border = thinBorder;
           let bg = isEven ? 'FFFFFFFF' : 'FFF8FAFC';
           let color = 'FF0F172A';
-          if (cn === 9 && (u.active_device_count || 0) > 0) {
+          if (cn === 10 && (u.active_device_count || 0) > 0) {
             bg = 'FFECFDF5';
             color = 'FF047857';
-          } else if (cn === 11) {
+          } else if (cn === 12) {
             if (u.status === 'Active') {
               bg = 'FFECFDF5';
               color = 'FF047857';
@@ -981,27 +995,27 @@ export default function UserManagementPage() {
           }
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
           cell.font = {
-            name: cn === 4 ? 'Consolas' : 'Calibri',
+            name: cn === 5 ? 'Consolas' : 'Calibri',
             size: 10,
-            bold: cn === 2 || cn === 3 || cn === 6 || cn === 9 || cn === 11,
+            bold: cn === 2 || cn === 3 || cn === 7 || cn === 10 || cn === 12,
             color: { argb: color },
           };
           cell.alignment = {
             vertical: 'middle',
             horizontal:
-              cn === 1 || cn === 3 || cn === 5 || cn === 6 || cn === 9 || cn === 10 || cn === 11 || cn === 12
+              cn === 1 || cn === 4 || cn === 6 || cn === 7 || cn === 10 || cn === 11 || cn === 12 || cn === 13
                 ? 'center'
                 : 'left',
             wrapText: true,
           };
-          if (cn === 9) cell.numFmt = '#,##0';
-          if (cn === 12 && cell.value instanceof Date) cell.numFmt = 'dd-mmm-yyyy';
+          if (cn === 10) cell.numFmt = '#,##0';
+          if (cn === 13 && cell.value instanceof Date) cell.numFmt = 'dd-mmm-yyyy';
         });
       });
 
       sheet.autoFilter = {
         from: { row: 3, column: 1 },
-        to: { row: 3 + filteredUsers.length, column: 12 },
+        to: { row: 3 + filteredUsers.length, column: 13 },
       };
 
       const buffer = await workbook.xlsx.writeBuffer();
@@ -1023,7 +1037,7 @@ export default function UserManagementPage() {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(14);
     doc.setTextColor(15, 23, 42);
-    doc.text('System Users, Badges, Devices & Access Registry', 14, 15);
+    doc.text('System Users, Devices & Access Registry', 14, 15);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(100, 116, 139);
@@ -1034,11 +1048,11 @@ export default function UserManagementPage() {
     );
 
     autoTable(doc, {
-      head: [['SL', 'Full Name', 'Badge', 'Email', 'Role', 'DPs / WHs', 'Devices', 'Last Login (GMT+6)', 'Status']],
+      head: [['SL', 'Full Name', 'Designation', 'Email', 'Role', 'DPs / WHs', 'Devices', 'Last Login (GMT+6)', 'Status']],
       body: filteredUsers.map((u, idx) => [
         idx + 1,
         u.full_name || 'N/A',
-        resolveUserBadge(u.badge_key, u.user_roles?.role_name).label,
+        u.designation || '-',
         u.email,
         u.user_roles?.role_name || 'Unassigned',
         `${u.assigned_dp_ids?.length || 0} DP / ${u.assigned_wh_ids?.length || 0} WH`,
@@ -1111,7 +1125,7 @@ export default function UserManagementPage() {
                 User Management &amp; Security Hub
               </h1>
               <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-                Sporty animated badges, logged-in devices, forensic .log archives &amp; facility
+                Animated badge avatars, logged-in devices, forensic .log archives &amp; facility
                 access
               </p>
             </div>
@@ -1445,7 +1459,7 @@ export default function UserManagementPage() {
                       type="text"
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Search name, email, role, badge, IP, device, DP or WH..."
+                      placeholder="Search name, email, designation, role, theme, IP, DP or WH..."
                       className="w-full pl-9 pr-3 py-2 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
                     />
                   </div>
@@ -1495,12 +1509,12 @@ export default function UserManagementPage() {
                 </div>
               </div>
 
-              {/* Sporty User Cards List + Animated Prestige Borders + Folding Devices & Logs */}
+              {/* Sporty Animated User Cards — EVERY User Gets Unique Animated Card Border, Badge Avatar & Blinking Online/Offline Light */}
               <div className="p-3 sm:p-4 space-y-3 bg-slate-100/55">
                 {isLoading ? (
                   <div className="p-14 text-center text-xs font-bold text-slate-500 flex items-center justify-center gap-2 bg-white rounded-2xl border border-slate-200">
                     <Loader2 size={18} className="animate-spin text-indigo-600" />
-                    <span>Loading user directory, sporty badges &amp; live device sessions...</span>
+                    <span>Loading user directory, animated badge avatars &amp; live sessions...</span>
                   </div>
                 ) : filteredUsers.length === 0 ? (
                   <div className="p-14 text-center text-sm font-bold text-slate-400 bg-white rounded-2xl border border-slate-200">
@@ -1511,7 +1525,6 @@ export default function UserManagementPage() {
                     const isSelf = user.id === currentUserId;
                     const isExpanded = Boolean(expandedUserIds[user.id]);
                     const activeDevCount = Number(user.active_device_count || 0);
-                    const initial = (user.full_name || user.email || 'U').charAt(0).toUpperCase();
                     const dpLabels = (user.assigned_dp_ids || [])
                       .map((id) => dpById.get(id))
                       .filter(Boolean) as FacilityItem[];
@@ -1524,54 +1537,25 @@ export default function UserManagementPage() {
                       user.user_roles?.role_name
                     );
                     const cardAccent = getUserCardAccent(resolvedBadge);
-                    const isMythic = resolvedBadge.tier === 'MYTHIC';
+                    const manualDesignation = String(user.designation || '').trim();
 
                     return (
-                      <div
-                        key={user.id}
-                        className={
-                          cardAccent.isPrestige
-                            ? cardAccent.frameClass
-                            : 'rounded-2xl border border-slate-200 shadow-2xs'
-                        }
-                      >
+                      <div key={user.id} className={cardAccent.frameClass}>
                         <div
-                          className={`overflow-hidden ${
-                            cardAccent.isPrestige ? 'rounded-[14px]' : 'rounded-2xl'
-                          } ${
-                            isExpanded
-                              ? 'bg-indigo-50/40'
-                              : isMythic
-                              ? 'bg-gradient-to-r from-slate-950/[0.03] via-white to-amber-50/40'
-                              : 'bg-white'
+                          className={`rounded-[14px] overflow-hidden ${
+                            isExpanded ? 'bg-indigo-50/40' : cardAccent.surfaceClass
                           }`}
                         >
-                          <div className="p-4 hover:bg-slate-50/80 transition-colors flex flex-col xl:flex-row xl:items-center justify-between gap-3.5">
-                            {/* Left User Identity + Animated Badge + Live Status + Facilities */}
-                            <div className="flex items-start gap-3 min-w-0 flex-1">
-                              <div className="relative shrink-0">
-                                <div className={cardAccent.avatarRingClass}>
-                                  <div
-                                    className={`w-10 h-10 rounded-[10px] font-black text-sm flex items-center justify-center ${
-                                      isMythic
-                                        ? 'bg-gradient-to-br from-slate-950 via-indigo-950 to-slate-900 text-amber-300'
-                                        : 'bg-gradient-to-br from-indigo-600 to-cyan-600 text-white'
-                                    }`}
-                                  >
-                                    {initial}
-                                  </div>
-                                </div>
-                                <span
-                                  className={`w-3 h-3 rounded-full border-2 border-white absolute -bottom-0.5 -right-0.5 ${
-                                    activeDevCount > 0 ? 'bg-emerald-500' : 'bg-slate-300'
-                                  }`}
-                                  title={
-                                    activeDevCount > 0
-                                      ? `${activeDevCount} active device(s) online`
-                                      : 'Offline'
-                                  }
-                                />
-                              </div>
+                          <div className="p-4 hover:bg-white/60 transition-colors flex flex-col xl:flex-row xl:items-center justify-between gap-3.5">
+                            {/* Left: Animated Emblem Avatar + Name + Manual Designation Themed Pill */}
+                            <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                              <UserBadgeAvatar
+                                badgeKey={user.badge_key}
+                                roleName={user.user_roles?.role_name}
+                                size="md"
+                                online={activeDevCount > 0}
+                                onClick={() => setBadgePickerUser(user)}
+                              />
 
                               <div className="min-w-0 flex-1 space-y-1.5">
                                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1579,17 +1563,16 @@ export default function UserManagementPage() {
                                     {user.full_name || 'N/A'}
                                   </p>
 
-                                  {/* Clickable Sporty Animated Badge */}
-                                  <UserBadge
-                                    badgeKey={user.badge_key}
-                                    roleName={user.user_roles?.role_name}
-                                    size="sm"
-                                    showTier={
-                                      resolvedBadge.tier === 'MYTHIC' ||
-                                      resolvedBadge.tier === 'LEGENDARY'
-                                    }
-                                    onClick={() => setBadgePickerUser(user)}
-                                  />
+                                  {/* Shows ONLY the user's MANUAL designation styled in their chosen badge theme */}
+                                  {manualDesignation && (
+                                    <UserBadge
+                                      badgeKey={user.badge_key}
+                                      roleName={user.user_roles?.role_name}
+                                      label={manualDesignation}
+                                      size="sm"
+                                      onClick={() => setBadgePickerUser(user)}
+                                    />
+                                  )}
 
                                   {isSelf && (
                                     <span className="text-[9.5px] font-black uppercase px-2 py-0.5 rounded-full bg-indigo-600 text-white">
@@ -1601,17 +1584,17 @@ export default function UserManagementPage() {
                                   <button
                                     type="button"
                                     onClick={() => handleToggleUserLogs(user.id)}
-                                    className={`inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full border transition cursor-pointer ${
+                                    className={`inline-flex items-center gap-1.5 text-[10px] font-black px-2.5 py-0.5 rounded-full border transition cursor-pointer ${
                                       activeDevCount > 0
                                         ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                                        : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'
+                                        : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
                                     }`}
                                     title="Click to inspect logged-in devices & login history"
                                   >
-                                    <Monitor size={10} />
+                                    <OnlineStatusLight online={activeDevCount > 0} size="xs" />
                                     <span>
                                       {activeDevCount > 0
-                                        ? `${activeDevCount} Active Device${
+                                        ? `Online • ${activeDevCount} Device${
                                             activeDevCount === 1 ? '' : 's'
                                           }`
                                         : 'Offline'}
@@ -1658,16 +1641,11 @@ export default function UserManagementPage() {
                                   </span>
                                 </div>
 
-                                {/* System Role + Designation + DP & WH Chips */}
+                                {/* System Role + DP & WH Chips */}
                                 <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
                                   <span className="font-black px-2.5 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200">
                                     Role: {user.user_roles?.role_name || 'Unassigned'}
                                   </span>
-                                  {user.designation && (
-                                    <span className="font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
-                                      {user.designation}
-                                    </span>
-                                  )}
 
                                   <button
                                     type="button"
@@ -1713,12 +1691,12 @@ export default function UserManagementPage() {
                             </div>
 
                             {/* Right Actions */}
-                            <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0 pt-2 xl:pt-0 border-t xl:border-t-0 border-slate-100">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0 pt-2 xl:pt-0 border-t xl:border-t-0 border-slate-200/70">
                               <button
                                 type="button"
                                 onClick={() => setBadgePickerUser(user)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-amber-500/15 to-fuchsia-500/15 hover:from-amber-500/25 hover:to-fuchsia-500/25 text-amber-900 border border-amber-300 text-[11px] font-black transition cursor-pointer"
-                                title="Change Sporty Animated Badge"
+                                title={`Current Theme: ${resolvedBadge.label} (${resolvedBadge.animationLabel}) — Click to change badge or designation`}
                               >
                                 <Sparkles size={12} className="text-amber-600" />
                                 <span>Badge</span>
@@ -1756,7 +1734,7 @@ export default function UserManagementPage() {
                                       openSecureAction('STATUS', user, next);
                                     }
                                   }}
-                                  className="px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-[11px] font-bold text-slate-700 outline-none focus:border-indigo-500 cursor-pointer"
+                                  className="px-2 py-1.5 rounded-lg bg-white border border-slate-300 text-[11px] font-bold text-slate-700 outline-none focus:border-indigo-500 cursor-pointer"
                                 >
                                   {STATUS_OPTIONS.map((s) => (
                                     <option key={s} value={s}>
@@ -1780,7 +1758,7 @@ export default function UserManagementPage() {
                                 type="button"
                                 onClick={() => openEditModal(user)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-extrabold transition cursor-pointer"
-                                title="Edit User"
+                                title="Edit User & Designation"
                               >
                                 <Edit3 size={13} />
                                 <span>Edit</span>
@@ -1836,13 +1814,15 @@ export default function UserManagementPage() {
         )}
       </div>
 
-      {/* SPORTY BADGE STUDIO PICKER MODAL */}
+      {/* BADGE AVATAR, THEME & EDITABLE DESIGNATION STUDIO MODAL */}
       <UserBadgePickerModal
         open={Boolean(badgePickerUser)}
         userName={badgePickerUser?.full_name || badgePickerUser?.email || 'User'}
         userEmail={badgePickerUser?.email}
+        designation={badgePickerUser?.designation}
         roleName={badgePickerUser?.user_roles?.role_name}
         currentBadgeKey={badgePickerUser?.badge_key}
+        online={(badgePickerUser?.active_device_count || 0) > 0}
         saving={savingBadge}
         onClose={() => setBadgePickerUser(null)}
         onSave={handleSaveUserBadge}
@@ -1915,13 +1895,13 @@ export default function UserManagementPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[10.5px] font-black uppercase text-slate-500 mb-1">
-                    Designation
+                    Designation (Manual Label)
                   </label>
                   <input
                     type="text"
                     value={createDesignation}
                     onChange={(e) => setCreateDesignation(e.target.value)}
-                    placeholder="e.g. DP Focal"
+                    placeholder="e.g. DP Focal / WH Officer"
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 focus:bg-white"
                   />
                 </div>
@@ -2108,12 +2088,13 @@ export default function UserManagementPage() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[10.5px] font-black uppercase text-slate-500 mb-1">
-                    Designation
+                    Designation (Shown in Badge)
                   </label>
                   <input
                     type="text"
                     value={editDesignation}
                     onChange={(e) => setEditDesignation(e.target.value)}
+                    placeholder="e.g. Project Manager"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-500 text-xs font-bold text-slate-900 outline-none"
                   />
                 </div>

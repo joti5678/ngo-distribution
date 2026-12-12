@@ -539,7 +539,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ২বি. স্পোর্টি ইউজার ব্যাজ পরিবর্তন (Badge Studio থেকে ১-ক্লিক সেভ)
+    // ২বি. স্পোর্টি ইউজার ব্যাজ ও ডেজিগনেশন পরিবর্তন (Badge Studio থেকে ১-ক্লিক সেভ)
     if (action === 'update_badge') {
       const id = String(payload?.id || '').trim();
       if (!id) return NextResponse.json({ error: 'User ID is required.' }, { status: 400 });
@@ -549,20 +549,29 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Selected badge is invalid.' }, { status: 400 });
       }
       const nextBadgeKey = rawKey ? rawKey : null;
+      const hasDesignation = Boolean(payload && 'designation' in payload);
+      const nextDesignation = hasDesignation
+        ? String(payload.designation || '').trim() || null
+        : undefined;
 
       const { data: targetRow } = await supabase
         .from('profiles')
-        .select('email, full_name')
+        .select('email, full_name, designation')
         .eq('id', id)
         .maybeSingle();
 
+      const updateFields: Record<string, any> = { badge_key: nextBadgeKey };
+      if (hasDesignation) {
+        updateFields.designation = nextDesignation;
+      }
+
       const { error: updErr } = await supabase
         .from('profiles')
-        .update({ badge_key: nextBadgeKey })
+        .update(updateFields)
         .eq('id', id);
       if (updErr) throw updErr;
 
-      const badgeLabel = nextBadgeKey ? USER_BADGE_MAP[nextBadgeKey].label : 'Auto by Role';
+      const badgeLabel = nextBadgeKey ? USER_BADGE_MAP[nextBadgeKey].label : 'Default Theme';
       await writeSecurityAuditLog(supabase, {
         event_type: 'USER_BADGE_UPDATED',
         severity: 'INFO',
@@ -573,15 +582,20 @@ export async function POST(req: NextRequest) {
         target_email: targetRow?.email || null,
         ip_address: clientIp,
         user_agent: userAgent,
-        summary: `Updated sporty badge for "${targetRow?.full_name || id}" to "${badgeLabel}".`,
+        summary: `Updated badge theme for "${targetRow?.full_name || id}" to "${badgeLabel}"${
+          hasDesignation ? ` (Designation: "${nextDesignation || 'None'}")` : ''
+        }.`,
       });
 
       return NextResponse.json({
         ok: true,
         badge_key: nextBadgeKey,
-        message: nextBadgeKey
-          ? `Badge updated to "${badgeLabel}"!`
-          : 'Badge reset to automatic role default!',
+        designation: hasDesignation ? nextDesignation || '' : targetRow?.designation || '',
+        message: hasDesignation
+          ? `Saved "${badgeLabel}" theme & designation!`
+          : nextBadgeKey
+          ? `Badge theme updated to "${badgeLabel}"!`
+          : 'Badge reset to default theme!',
       });
     }
 
