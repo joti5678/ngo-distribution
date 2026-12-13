@@ -1,39 +1,72 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
-  StyledExcelColumn,
-  exportStyledExcelWorkbook,
-} from '@/lib/styledExcel';
+  WarehouseExportColumn,
+  exportWarehouseExcel,
+  exportWarehousePdf,
+} from '@/lib/warehouseExport';
+import {
+  WarehouseAnimationsStyle,
+  WarehouseLaserButton,
+  WarehouseMutationPayload,
+  WarehouseMutationSuccessModal,
+  WarehouseSuccessModal,
+  WarehouseSuccessPayload,
+} from '../components/WarehouseActionKit';
+import WarehouseProductBuilder, {
+  BuilderAvailableItem,
+  BuilderBagItem,
+} from '../components/WarehouseProductBuilder';
 import {
   AlertTriangle,
   ArrowLeft,
+  Building2,
   CheckCircle2,
   Edit3,
   Eye,
   FileSpreadsheet,
   FileText,
+  Flame,
   Loader2,
-  Plus,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 
-const INCIDENT_TYPES = [
-  'Damaged / Broken',
-  'Missing / Shortage (Gap)',
-  'Expired / Unusable',
-  'Cylinder Leaked / Defective (LPG)',
-  'Other Loss',
-];
+const INCIDENT_TYPE_OPTIONS = [
+  {
+    value: 'Damaged / Broken',
+    shortLabel: 'Damaged / Broken',
+    activeCls: 'bg-gradient-to-r from-rose-600 to-red-600 text-white border-rose-600 shadow-sm',
+  },
+  {
+    value: 'Missing / Shortage (Gap)',
+    shortLabel: 'Missing / Gap',
+    activeCls: 'bg-gradient-to-r from-amber-600 to-orange-600 text-white border-amber-600 shadow-sm',
+  },
+  {
+    value: 'Expired / Unusable',
+    shortLabel: 'Expired / Unusable',
+    activeCls: 'bg-gradient-to-r from-purple-600 to-fuchsia-600 text-white border-purple-600 shadow-sm',
+  },
+  {
+    value: 'Cylinder Leaked / Defective (LPG)',
+    shortLabel: 'LPG Leaked / Defective',
+    activeCls: 'bg-gradient-to-r from-orange-600 to-rose-600 text-white border-orange-600 shadow-sm',
+  },
+  {
+    value: 'Other Loss',
+    shortLabel: 'Other Loss',
+    activeCls: 'bg-gradient-to-r from-slate-800 to-slate-950 text-white border-slate-800 shadow-sm',
+  },
+] as const;
 
 interface WarehouseLite {
   id: string;
@@ -57,24 +90,22 @@ interface StockItem {
   };
 }
 
-interface BagItem {
-  product_id: string;
-  products: StockItem['products'];
-  max_qty: number;
-  loss_qty: number | '';
-}
-
 interface DamageLog {
   id: string;
+  archive_id?: string;
   warehouse_id: string;
   product_id: string;
   quantity: number;
+  balance_after?: number | null;
+  status?: 'Completed' | 'Cancelled' | string;
   reference_no: string | null;
   remarks: string | null;
   created_at: string;
   created_by_email?: string | null;
   updated_at?: string | null;
   updated_by_email?: string | null;
+  cancelled_at?: string | null;
+  cancelled_by_email?: string | null;
   warehouses?: { name: string; code: string | null } | null;
   products?: {
     name: string;
@@ -86,6 +117,15 @@ interface DamageLog {
 
 const NO_SPINNER_CLS =
   '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
+
+const CONFIRM_ROW_TINTS = [
+  'bg-rose-50/85 border-l-rose-500',
+  'bg-orange-50/85 border-l-orange-500',
+  'bg-amber-50/85 border-l-amber-500',
+  'bg-pink-50/85 border-l-pink-500',
+  'bg-violet-50/85 border-l-violet-500',
+  'bg-sky-50/85 border-l-sky-500',
+];
 
 function preventArrowStep(e: React.KeyboardEvent<HTMLInputElement>) {
   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();
@@ -174,30 +214,28 @@ export default function GapDamagePage() {
   // Form States
   const [entryDate, setEntryDate] = useState<string>('');
   const [selectedWh, setSelectedWh] = useState<string>('');
-  const [incidentType, setIncidentType] = useState<string>(INCIDENT_TYPES[0]);
+  const [incidentType, setIncidentType] = useState<string>(INCIDENT_TYPE_OPTIONS[0].value);
   const [reportedBy, setReportedBy] = useState<string>('');
   const [remarks, setRemarks] = useState<string>('');
   const [referenceNo, setReferenceNo] = useState<string>('');
 
-  // Builder States
-  const [bagItems, setBagItems] = useState<BagItem[]>([]);
+  // Reusable Builder States
+  const [bagItems, setBagItems] = useState<BuilderBagItem[]>([]);
   const [stockSearch, setStockSearch] = useState<string>('');
 
-  // Confirm & Success Popups (with Idempotency Key)
+  // Confirm, Graphical Create Success & Edit/Cancel Mutation Popups
   const [confirmSaveOpen, setConfirmSaveOpen] = useState<boolean>(false);
   const [pendingClientReqId, setPendingClientReqId] = useState<string>('');
-  const [successPopup, setSuccessPopup] = useState<{
-    warehouseName: string;
-    incidentType: string;
-    itemCount: number;
-    totalQty: number;
-    dateStr: string;
-  } | null>(null);
+  const [successPopup, setSuccessPopup] = useState<WarehouseSuccessPayload | null>(null);
+  const [mutationPopup, setMutationPopup] = useState<WarehouseMutationPayload | null>(null);
 
   // History Filters & Pagination
   const [tableSearch, setTableSearch] = useState<string>('');
   const [historyWhFilter, setHistoryWhFilter] = useState<string>('ALL');
   const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<'ALL' | 'Completed' | 'Cancelled'>(
+    'ALL'
+  );
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageChunk, setPageChunk] = useState<number>(0);
   const itemsPerPage = 5;
@@ -247,8 +285,10 @@ export default function GapDamagePage() {
         setEntryDate((prev) => prev || data.today_gmt6);
       }
 
-      if (allowedWhs.length === 1) {
-        setSelectedWh((prev) => prev || allowedWhs[0].id);
+      if (allowedWhs.length > 0) {
+        setSelectedWh((prev) =>
+          prev && allowedWhs.some((w) => w.id === prev) ? prev : allowedWhs[0].id
+        );
       }
     } catch (err: any) {
       showMessage(err?.message || 'Error fetching gap & damage data.', 'error');
@@ -265,7 +305,7 @@ export default function GapDamagePage() {
   useEffect(() => {
     setCurrentPage(1);
     setPageChunk(0);
-  }, [tableSearch, historyWhFilter, historyDateFilter]);
+  }, [tableSearch, historyWhFilter, historyDateFilter, historyStatusFilter]);
 
   const handleSelectWarehouse = (whId: string) => {
     setSelectedWh(whId);
@@ -278,41 +318,52 @@ export default function GapDamagePage() {
     return allInventory.filter((item) => item.warehouse_id === selectedWh && item.quantity > 0);
   }, [allInventory, selectedWh]);
 
-  const filteredStock = useMemo(() => {
+  const filteredAvailableItems: BuilderAvailableItem[] = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
-    if (!q) return availableStock;
-    return availableStock.filter(
-      (s) =>
-        s.products.name.toLowerCase().includes(q) ||
-        s.products.code.toLowerCase().includes(q) ||
-        s.products.product_type.toLowerCase().includes(q)
-    );
+    const list = !q
+      ? availableStock
+      : availableStock.filter(
+          (s) =>
+            s.products.name.toLowerCase().includes(q) ||
+            s.products.code.toLowerCase().includes(q) ||
+            s.products.product_type.toLowerCase().includes(q)
+        );
+    return list.map((s) => ({
+      id: s.id,
+      product_id: s.product_id,
+      name: s.products.name,
+      code: s.products.code,
+      unit_type: s.products.unit_type,
+      product_type: s.products.product_type,
+      available_qty: s.quantity,
+    }));
   }, [availableStock, stockSearch]);
 
-  const handleAddToBag = (stockItem: StockItem) => {
-    if (bagItems.some((item) => item.product_id === stockItem.product_id)) {
-      showMessage('Item is already in the deduction bag.', 'error');
-      return;
-    }
+  const handleAddToBag = (item: BuilderAvailableItem) => {
+    if (bagItems.some((b) => b.product_id === item.product_id)) return;
     setBagItems((prev) => [
       ...prev,
       {
-        product_id: stockItem.product_id,
-        products: stockItem.products,
-        max_qty: stockItem.quantity,
-        loss_qty: '',
+        product_id: item.product_id,
+        name: item.name,
+        code: item.code,
+        unit_type: item.unit_type,
+        product_type: item.product_type,
+        max_qty: item.available_qty ?? 0,
+        qty: '',
       },
     ]);
   };
 
+  // NO AUTO-CLAMP: keep user's typed value intact so WarehouseProductBuilder shows red border + alert
   const handleUpdateBagQty = (productId: string, qtyStr: string) => {
     setBagItems((prev) =>
       prev.map((item) => {
         if (item.product_id !== productId) return item;
-        if (qtyStr === '') return { ...item, loss_qty: '' };
-        const parsed = parseInt(qtyStr, 10) || 0;
-        const clamped = parsed > item.max_qty ? item.max_qty : parsed < 0 ? 0 : parsed;
-        return { ...item, loss_qty: clamped };
+        if (qtyStr === '') return { ...item, qty: '' };
+        const parsed = parseInt(qtyStr, 10);
+        if (isNaN(parsed)) return { ...item, qty: '' };
+        return { ...item, qty: Math.max(0, parsed) };
       })
     );
   };
@@ -320,6 +371,17 @@ export default function GapDamagePage() {
   const handleRemoveFromBag = (productId: string) => {
     setBagItems((prev) => prev.filter((i) => i.product_id !== productId));
   };
+
+  const overMaxBagItems = useMemo(
+    () =>
+      bagItems.filter(
+        (i) => typeof i.max_qty === 'number' && i.qty !== '' && Number(i.qty) > i.max_qty
+      ),
+    [bagItems]
+  );
+
+  const isEditOverMax =
+    !loadingEditStock && editQty !== '' && Number(editQty) > editMaxCapacity;
 
   const handleInitiateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -331,12 +393,15 @@ export default function GapDamagePage() {
       showMessage('Please select a warehouse and add at least one item.', 'error');
       return;
     }
-    if (bagItems.some((i) => !i.loss_qty || Number(i.loss_qty) <= 0)) {
+    if (bagItems.some((i) => !i.qty || Number(i.qty) <= 0)) {
       showMessage('Loss/Damage quantities must be greater than 0 for all items.', 'error');
       return;
     }
-    if (bagItems.some((i) => Number(i.loss_qty) > i.max_qty)) {
-      showMessage('Loss quantity cannot exceed available warehouse stock.', 'error');
+    if (overMaxBagItems.length > 0) {
+      showMessage(
+        `Cannot exceed available stock for ${overMaxBagItems.length} item(s). Fix highlighted red quantities first.`,
+        'error'
+      );
       return;
     }
     setPendingClientReqId(generateClientRequestId());
@@ -365,7 +430,7 @@ export default function GapDamagePage() {
             remarks: remarks.trim() || null,
             items: bagItems.map((i) => ({
               product_id: i.product_id,
-              quantity: Number(i.loss_qty),
+              quantity: Number(i.qty),
             })),
           },
         }),
@@ -380,15 +445,38 @@ export default function GapDamagePage() {
       if (!res.ok) throw new Error(data.error || 'Failed to record loss deduction.');
 
       const whName = warehouses.find((w) => w.id === selectedWh)?.name || 'Selected Warehouse';
-      const totalQty = bagItems.reduce((s, i) => s + (Number(i.loss_qty) || 0), 0);
+      const finalStocksMap: Record<string, number> =
+        data?.final_stocks && typeof data.final_stocks === 'object' ? data.final_stocks : {};
+
+      const totalQty = bagItems.reduce((s, i) => s + (Number(i.qty) || 0), 0);
+      const snapshotItems = bagItems.map((i) => ({
+        id: i.product_id,
+        name: i.name,
+        code: i.code,
+        qty: Number(i.qty) || 0,
+        unit: i.unit_type,
+        productType: i.product_type,
+        finalStock:
+          typeof finalStocksMap[i.product_id] === 'number'
+            ? finalStocksMap[i.product_id]
+            : null,
+      }));
+      const refSnapshot = referenceNo.trim() || null;
 
       setConfirmSaveOpen(false);
       setSuccessPopup({
-        warehouseName: whName,
-        incidentType,
-        itemCount: bagItems.length,
-        totalQty,
+        mode: 'damage',
+        title: 'Gap / Damage Loss Recorded!',
+        subtitle: `Deducted ${snapshotItems.length} item(s) atomically and updated warehouse balance.`,
         dateStr: formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`),
+        referenceNo: refSnapshot,
+        fromLabel: whName,
+        fromCaption: 'Deducted From Warehouse',
+        toLabel: incidentType,
+        toCaption: 'Incident Category',
+        totalQty,
+        qtySign: '-',
+        items: snapshotItems,
       });
 
       setBagItems([]);
@@ -407,6 +495,7 @@ export default function GapDamagePage() {
   };
 
   const openEditModal = async (txn: DamageLog) => {
+    if (txn.status === 'Cancelled') return;
     setEditingTxn(txn);
     setEditQty(txn.quantity);
     setEditRemarks(txn.remarks || '');
@@ -444,14 +533,14 @@ export default function GapDamagePage() {
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTxn) return;
+    if (!editingTxn || editingTxn.status === 'Cancelled') return;
 
     const newQty = Math.floor(Number(editQty));
     if (isNaN(newQty) || newQty <= 0) {
       showMessage('Quantity must be greater than 0.', 'error');
       return;
     }
-    if (!loadingEditStock && newQty > editMaxCapacity) {
+    if (isEditOverMax) {
       showMessage(`Cannot exceed maximum available capacity (${editMaxCapacity}).`, 'error');
       return;
     }
@@ -479,8 +568,35 @@ export default function GapDamagePage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update record.');
 
-      showMessage(data.message || 'Record updated and stock adjusted atomically.', 'success');
+      const oldQty = Number(data.old_quantity ?? editingTxn.quantity) || 0;
+      const stockDelta = Number(data.stock_delta ?? oldQty - newQty);
+      const finalBal = typeof data.balance_after === 'number' ? data.balance_after : null;
+
       setEditModalOpen(false);
+      setMutationPopup({
+        action: 'edit',
+        module: 'damage',
+        title: 'Damage Record Updated!',
+        subtitle: 'Loss quantity and warehouse stock balance have been re-adjusted atomically.',
+        txnCode: `TXN-${editingTxn.id.split('-')[0].toUpperCase()}`,
+        warehouseName: editingTxn.warehouses?.name || 'Warehouse',
+        dateStr: formatGmt6DisplayDate(editingTxn.created_at),
+        changes: [
+          {
+            itemName: editingTxn.products?.name || 'Product',
+            itemCode: editingTxn.products?.code || null,
+            unit: editingTxn.products?.unit_type || 'pcs',
+            oldQty,
+            newQty,
+            stockDeltaSign: stockDelta > 0 ? '+' : stockDelta < 0 ? '-' : '',
+            stockDeltaVal: Math.abs(stockDelta),
+            finalStock: finalBal,
+          },
+        ],
+        remarksBefore: editingTxn.remarks,
+        remarksAfter: editRemarks.trim() || null,
+      });
+
       await fetchGapDamageData();
     } catch (err: any) {
       showMessage(err?.message || 'Update failed.', 'error');
@@ -490,7 +606,7 @@ export default function GapDamagePage() {
   };
 
   const confirmRevert = async () => {
-    if (!txnToRevert) return;
+    if (!txnToRevert || txnToRevert.status === 'Cancelled') return;
     setIsSubmitting(true);
     try {
       const headers = buildAuthHeaders();
@@ -510,9 +626,35 @@ export default function GapDamagePage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to revert record.');
 
-      showMessage(data.message || 'Record deleted and stock restored safely.', 'success');
+      const restoredQty = Number(data.restored_quantity ?? txnToRevert.quantity) || 0;
+      const finalBal = typeof data.balance_after === 'number' ? data.balance_after : null;
+      const snapTxn = txnToRevert;
+
       setRevertModalOpen(false);
       setTxnToRevert(null);
+      setMutationPopup({
+        action: 'cancel',
+        module: 'damage',
+        title: 'Loss Cancelled & Stock Restored!',
+        subtitle:
+          'Incident archived as Cancelled for audit reference and deducted stock restored safely.',
+        txnCode: `TXN-${snapTxn.id.split('-')[0].toUpperCase()}`,
+        warehouseName: snapTxn.warehouses?.name || 'Warehouse',
+        dateStr: formatGmt6DisplayDate(snapTxn.created_at),
+        changes: [
+          {
+            itemName: snapTxn.products?.name || 'Product',
+            itemCode: snapTxn.products?.code || null,
+            unit: snapTxn.products?.unit_type || 'pcs',
+            oldQty: restoredQty,
+            newQty: 0,
+            stockDeltaSign: '+',
+            stockDeltaVal: restoredQty,
+            finalStock: finalBal,
+          },
+        ],
+      });
+
       await fetchGapDamageData();
     } catch (err: any) {
       showMessage(err?.message || 'Revert failed.', 'error');
@@ -526,6 +668,7 @@ export default function GapDamagePage() {
     const q = tableSearch.trim().toLowerCase();
     return damageLogs.filter((t) => {
       const txnId = `txn-${t.id.split('-')[0]}`.toLowerCase();
+      const statusNorm = t.status === 'Cancelled' ? 'Cancelled' : 'Completed';
       const matchSearch =
         !q ||
         txnId.includes(q) ||
@@ -537,12 +680,22 @@ export default function GapDamagePage() {
 
       const matchWh = historyWhFilter === 'ALL' || t.warehouse_id === historyWhFilter;
       const matchDate = !historyDateFilter || toGmt6DateKey(t.created_at) === historyDateFilter;
-      return matchSearch && matchWh && matchDate;
+      const matchStatus = historyStatusFilter === 'ALL' || statusNorm === historyStatusFilter;
+      return matchSearch && matchWh && matchDate && matchStatus;
     });
-  }, [damageLogs, tableSearch, historyWhFilter, historyDateFilter]);
+  }, [damageLogs, tableSearch, historyWhFilter, historyDateFilter, historyStatusFilter]);
 
   const filteredTotalLoss = useMemo(
-    () => filteredLogs.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0),
+    () =>
+      filteredLogs.reduce(
+        (sum, t) => sum + (t.status === 'Cancelled' ? 0 : Number(t.quantity) || 0),
+        0
+      ),
+    [filteredLogs]
+  );
+
+  const cancelledCountInView = useMemo(
+    () => filteredLogs.filter((t) => t.status === 'Cancelled').length,
     [filteredLogs]
   );
 
@@ -582,76 +735,88 @@ export default function GapDamagePage() {
     }
   };
 
-  // --- STYLED EXCEL & PDF EXPORTS ---
+  // --- STANDARDIZED EXCEL & PDF EXPORT CONFIG ---
+  const buildDamageExportConfig = () => {
+    const hasCancelled = filteredLogs.some((t) => t.status === 'Cancelled');
+
+    const columns: WarehouseExportColumn[] = [
+      { key: 'sl', header: 'SL', width: 6, align: 'center', pdfWidth: 8 },
+      { key: 'date', header: 'Date', width: 13, type: 'date', pdfWidth: 18 },
+      { key: 'time', header: 'Time', width: 12, type: 'time', pdfWidth: 15 },
+      { key: 'txn_id', header: 'TXN ID', width: 15, type: 'code', pdfWidth: 21 },
+      { key: 'ref_no', header: 'Ref No', width: 14, align: 'center', includeInPdf: false },
+      { key: 'warehouse', header: 'Warehouse', width: 24, align: 'left', pdfWidth: 32 },
+      { key: 'item_code', header: 'Item Code', width: 13, type: 'code', pdfWidth: 16 },
+      { key: 'item_name', header: 'Item Name', width: 30, align: 'left', pdfWidth: 38 },
+      { key: 'sign', header: 'Sign', width: 7, type: 'sign', pdfWidth: 9 },
+      { key: 'qty', header: 'Loss Qty', width: 13, type: 'number', sumTotal: true, pdfWidth: 15 },
+      ...(hasCancelled
+        ? [
+            {
+              key: 'cancelled_qty',
+              header: 'Cancelled Qty',
+              width: 14,
+              type: 'number' as const,
+              sumTotal: true,
+              pdfWidth: 16,
+            },
+          ]
+        : []),
+      { key: 'unit', header: 'Unit', width: 9, align: 'center', pdfWidth: 11 },
+      { key: 'final_stock', header: 'Final Stock', width: 13, type: 'number', pdfWidth: 16 },
+      { key: 'status', header: 'Status', width: 12, type: 'status', pdfWidth: 16 },
+      { key: 'remarks', header: 'Incident & Remarks', width: 32, align: 'left' },
+      { key: 'logged_by', header: 'Logged By', width: 22, align: 'left', includeInPdf: false },
+    ];
+
+    const rows = filteredLogs.map((t, idx) => {
+      const isCancelled = t.status === 'Cancelled';
+      const cancelNote =
+        isCancelled && t.cancelled_by_email ? ` (Cancelled by: ${t.cancelled_by_email})` : '';
+      return {
+        sl: idx + 1,
+        date: t.created_at,
+        time: t.created_at,
+        txn_id: `TXN-${t.id.split('-')[0].toUpperCase()}`,
+        ref_no: t.reference_no || '-',
+        warehouse: t.warehouses?.name || 'Unknown',
+        item_code: t.products?.code || '-',
+        item_name: t.products?.name || 'Unknown',
+        sign: isCancelled ? '+' : '-',
+        qty: isCancelled ? '' : t.quantity,
+        cancelled_qty: isCancelled ? t.quantity : '',
+        unit: t.products?.unit_type || 'pcs',
+        final_stock: typeof t.balance_after === 'number' ? t.balance_after : '',
+        status: isCancelled ? 'Cancelled' : 'Completed',
+        remarks: `${t.remarks || '-'}${cancelNote}`,
+        logged_by: t.created_by_email || 'System',
+      };
+    });
+
+    const whLabel =
+      historyWhFilter === 'ALL'
+        ? 'All Assigned Warehouses'
+        : warehouses.find((w) => w.id === historyWhFilter)?.name || 'Selected WH';
+
+    return {
+      fileNameBase: 'Warehouse_Gap_Damage_Report',
+      sheetName: 'Gap & Damage Audit',
+      title: 'Warehouse Gap, Damage & Loss — Audit Report',
+      subtitle: `Warehouse: ${whLabel}  |  Status: ${historyStatusFilter}  |  Date Filter: ${
+        historyDateFilter || 'All Dates'
+      }  |  Records: ${rows.length}`,
+      accentArgb: 'FFBE123C',
+      pdfHeaderRgb: [190, 18, 60] as [number, number, number],
+      columns,
+      rows,
+    };
+  };
+
   const handleExportExcel = async () => {
     if (filteredLogs.length === 0) return;
     setExportingExcel(true);
     try {
-      const cols: StyledExcelColumn[] = [
-        { key: 'sl', header: 'SL', width: 7, align: 'center' },
-        { key: 'date', header: 'Date (GMT+6)', width: 14, align: 'center' },
-        { key: 'time', header: 'Time (GMT+6)', width: 13, align: 'center' },
-        { key: 'txn_id', header: 'System TXN ID', width: 16, align: 'center' },
-        { key: 'ref_no', header: 'Ref / Report No', width: 16, align: 'center' },
-        { key: 'warehouse', header: 'Warehouse', width: 26, align: 'left' },
-        { key: 'prod_code', header: 'Product Code', width: 15, align: 'center' },
-        { key: 'product', header: 'Product Name', width: 32, align: 'left' },
-        { key: 'type', header: 'Category', width: 11, align: 'center' },
-        { key: 'qty', header: 'Deducted Qty (LOSS)', width: 17, align: 'right', numFmt: '#,##0' },
-        { key: 'unit', header: 'Unit', width: 10, align: 'center' },
-        { key: 'remarks', header: 'Incident & Remarks', width: 38, align: 'left' },
-        { key: 'logged_by', header: 'Logged By', width: 24, align: 'left' },
-        { key: 'updated_by', header: 'Last Updated By', width: 24, align: 'left' },
-      ];
-
-      const firstDataRow = 5;
-      const rows = filteredLogs.map((t, idx) => ({
-        sl: idx + 1,
-        date: formatGmt6DisplayDate(t.created_at),
-        time: formatGmt6DisplayTime(t.created_at),
-        txn_id: `TXN-${t.id.split('-')[0].toUpperCase()}`,
-        ref_no: t.reference_no || '-',
-        warehouse: t.warehouses?.name || 'Unknown',
-        prod_code: t.products?.code || '-',
-        product: t.products?.name || 'Unknown',
-        type: t.products?.product_type || '-',
-        qty: t.quantity,
-        unit: t.products?.unit_type || 'pcs',
-        remarks: t.remarks || '-',
-        logged_by: t.created_by_email || 'System',
-        updated_by: t.updated_by_email || '-',
-      }));
-      const lastRow = firstDataRow + rows.length - 1;
-
-      await exportStyledExcelWorkbook(`Gap_Damage_Report_${getTodayGmt6()}.xlsx`, [
-        {
-          sheetName: 'Gap & Damage Audit',
-          title: 'Warehouse Gap, Damage & Loss — Audit Report',
-          subtitle: `Warehouse: ${
-            historyWhFilter === 'ALL'
-              ? 'All Assigned Warehouses'
-              : warehouses.find((w) => w.id === historyWhFilter)?.name || 'Selected WH'
-          }  |  Date Filter: ${historyDateFilter || 'All Dates'}  |  Records: ${rows.length}`,
-          columns: cols,
-          rows,
-          totalsRow: {
-            sl: '',
-            date: 'GRAND TOTAL',
-            time: '',
-            txn_id: `${rows.length} Record(s)`,
-            ref_no: '',
-            warehouse: '',
-            prod_code: '',
-            product: '',
-            type: '',
-            qty: { formula: `SUM(J${firstDataRow}:J${lastRow})` },
-            unit: '',
-            remarks: '',
-            logged_by: '',
-            updated_by: '',
-          },
-        },
-      ]);
+      await exportWarehouseExcel(buildDamageExportConfig());
     } finally {
       setExportingExcel(false);
     }
@@ -659,69 +824,11 @@ export default function GapDamagePage() {
 
   const handleExportPDF = () => {
     if (filteredLogs.length === 0) return;
-    const doc = new jsPDF('landscape');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(14);
-    doc.setTextColor(30, 41, 59);
-    doc.text('Warehouse Gap, Damage & Loss — Audit Report', 14, 15);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9);
-    doc.setTextColor(100, 116, 139);
-    doc.text(
-      `Records: ${filteredLogs.length} | Date Filter: ${
-        historyDateFilter || 'All Dates'
-      } | Generated (GMT+6): ${formatGmt6DateTime(new Date().toISOString())}`,
-      14,
-      21
-    );
-
-    const tableRows = filteredLogs.map((t, idx) => {
-      const txnId = `TXN-${t.id.split('-')[0].toUpperCase()}`;
-      const createdAudit = `Log: ${t.created_by_email || 'System'}`;
-      const updatedAudit = t.updated_by_email ? `\nUpd: ${t.updated_by_email}` : '';
-      return [
-        idx + 1,
-        `${formatGmt6DisplayDate(t.created_at)}\n${formatGmt6DisplayTime(t.created_at)}`,
-        `${txnId}${t.reference_no ? `\nRef: ${t.reference_no}` : ''}`,
-        t.warehouses?.name || 'Unknown',
-        `${t.products?.name || 'Unknown'}\n[${t.products?.code || '-'}]`,
-        `-${t.quantity.toLocaleString()} ${t.products?.unit_type || ''}`,
-        t.remarks || '-',
-        `${createdAudit}${updatedAudit}`,
-      ];
-    });
-
-    autoTable(doc, {
-      head: [
-        [
-          'SL',
-          'Date & Time',
-          'TXN & Ref',
-          'Warehouse',
-          'Product Details',
-          'Qty (Loss)',
-          'Incident & Remarks',
-          'User Audit',
-        ],
-      ],
-      body: tableRows,
-      startY: 26,
-      theme: 'grid',
-      styles: { fontSize: 7.5, cellPadding: 2.3, overflow: 'linebreak', textColor: [15, 23, 42] },
-      headStyles: { fillColor: [225, 29, 72], textColor: [255, 255, 255], fontStyle: 'bold' },
-      alternateRowStyles: { fillColor: [255, 241, 242] },
-      columnStyles: {
-        0: { halign: 'center', cellWidth: 11 },
-        5: { halign: 'right', fontStyle: 'bold', textColor: [225, 29, 72] },
-      },
-    });
-
-    doc.save(`Gap_Damage_Report_${getTodayGmt6()}.pdf`);
+    exportWarehousePdf(buildDamageExportConfig());
   };
 
   const bagTotalLoss = useMemo(
-    () => bagItems.reduce((sum, item) => sum + (Number(item.loss_qty) || 0), 0),
+    () => bagItems.reduce((sum, item) => sum + (Number(item.qty) || 0), 0),
     [bagItems]
   );
 
@@ -729,6 +836,8 @@ export default function GapDamagePage() {
 
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      <WarehouseAnimationsStyle />
+
       {/* Floating Gradient Toast */}
       {msg.text && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
@@ -805,289 +914,122 @@ export default function GapDamagePage() {
           </div>
         ) : (
           <>
-            {/* Spacious 2-Row Settings Card (Zero Date Picker Congestion) */}
-            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-              {/* Row 1: Affected Warehouse + Spacious SportyDatePicker */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
-                <div className="lg:col-span-7">
-                  <label className="block text-[10.5px] font-black text-rose-700 uppercase tracking-wider mb-1.5">
-                    Affected Warehouse *
-                  </label>
-                  <select
-                    value={selectedWh}
-                    onChange={(e) => handleSelectWarehouse(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-rose-50/40 border-2 border-rose-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-rose-600 focus:bg-white cursor-pointer h-[48px]"
-                  >
-                    {warehouses.length > 1 && (
-                      <option value="">-- Choose Affected Warehouse --</option>
-                    )}
-                    {warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.code ? `[${w.code}] ` : ''}
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="lg:col-span-5">
-                  <SportyDatePicker
-                    label="Incident Date (GMT+6)"
-                    value={entryDate}
-                    onChange={setEntryDate}
-                    align="right"
-                    required
-                  />
-                </div>
-              </div>
-
-              {/* Row 2: Incident Type + Live Warehouse Context */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100 items-end">
-                <div>
-                  <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
-                    Incident / Loss Type
-                  </label>
-                  <select
-                    value={incidentType}
-                    onChange={(e) => setIncidentType(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-rose-500 focus:bg-white cursor-pointer"
-                  >
-                    {INCIDENT_TYPES.map((type) => (
-                      <option key={type} value={type}>
-                        {type}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="px-3.5 py-2.5 rounded-2xl bg-rose-50/60 border border-rose-200/80 flex items-center justify-between gap-2 text-xs">
-                  <span className="font-bold text-rose-900 flex items-center gap-1.5">
-                    <AlertTriangle size={14} className="text-rose-600 shrink-0" />
-                    <span>
+            {/* INTERACTIVE SPORTY TOP INCIDENT SETUP CARD (NO overflow-hidden SO FULL CALENDAR DISPLAYS) */}
+            <div className="relative z-20 rounded-3xl p-[2px] bg-gradient-to-r from-rose-500 via-orange-400 to-amber-500 wh-flow-border shadow-md">
+              <div className="rounded-[22px] bg-gradient-to-br from-rose-50/80 via-white to-amber-50/75">
+                <div className="rounded-t-[22px] px-4 sm:px-5 py-2.5 bg-gradient-to-r from-slate-950 via-rose-950 to-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-black tracking-wide">
+                    <Flame size={15} className="text-amber-300" />
+                    <span>Gap, Damage &amp; Loss Deduction Setup</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-bold">
+                    <span className="px-2.5 py-0.5 rounded-full bg-rose-500/25 border border-rose-400/40 text-rose-100">
                       {selectedWhObj
-                        ? `${availableStock.length} active product(s) available in ${selectedWhObj.name}`
-                        : 'Select an affected warehouse to view available stock'}
+                        ? `📍 ${selectedWhObj.name} (${availableStock.length} items)`
+                        : 'Select Affected Warehouse'}
                     </span>
-                  </span>
-                  <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-white text-rose-700 border border-rose-200 shrink-0">
-                    Atomic Out
-                  </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-amber-400/20 border border-amber-300/40 text-amber-200 uppercase">
+                      Atomic Stock Out
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-4 sm:p-5 space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+                    <div className="lg:col-span-7">
+                      <label className="flex items-center gap-1.5 text-[10.5px] font-black text-rose-800 uppercase tracking-wider mb-1.5">
+                        <Building2 size={13} className="text-rose-600" />
+                        <span>Affected Warehouse *</span>
+                      </label>
+                      <select
+                        value={selectedWh}
+                        onChange={(e) => handleSelectWarehouse(e.target.value)}
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-rose-300 rounded-2xl text-xs sm:text-sm text-slate-950 font-black outline-none focus:border-rose-600 focus:ring-2 focus:ring-rose-200 shadow-2xs cursor-pointer h-[48px] transition-all"
+                      >
+                        {warehouses.length === 0 && <option value="">No Warehouse Available</option>}
+                        {warehouses.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.code ? `[${w.code}] ` : ''}
+                            {w.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="lg:col-span-5">
+                      <SportyDatePicker
+                        label="Incident Date (GMT+6)"
+                        value={entryDate}
+                        onChange={setEntryDate}
+                        align="right"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  {/* Interactive Clickable Incident Type Pills */}
+                  <div className="pt-3.5 border-t border-rose-200/70 space-y-2">
+                    <label className="flex items-center gap-1.5 text-[10.5px] font-black text-slate-700 uppercase tracking-wider">
+                      <AlertTriangle size={13} className="text-rose-600" />
+                      <span>Incident / Loss Category</span>
+                    </label>
+                    <div className="flex flex-wrap gap-2 p-1.5 rounded-2xl bg-slate-200/75 border border-slate-300/75">
+                      {INCIDENT_TYPE_OPTIONS.map((opt) => {
+                        const active = incidentType === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setIncidentType(opt.value)}
+                            className={`flex-1 min-w-[130px] py-2 px-3 rounded-xl text-[11px] sm:text-xs font-extrabold border transition-all cursor-pointer ${
+                              active
+                                ? opt.activeCls
+                                : 'bg-white/95 text-slate-800 border-slate-200/80 hover:bg-white hover:border-rose-300'
+                            }`}
+                          >
+                            {opt.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
 
-            {/* 2-Column Interactive Builder */}
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row min-h-[560px] overflow-hidden">
-              {/* Left Column: Catalog-Ordered Available Stock */}
-              <div className="w-full md:w-1/2 flex flex-col border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 min-h-[360px]">
-                <div className="p-4 border-b border-slate-200 bg-white shrink-0">
-                  <div className="flex items-center justify-between mb-2.5">
-                    <h4 className="font-black text-slate-800 text-xs uppercase tracking-wide">
-                      Available Stock in Warehouse
-                    </h4>
-                    {selectedWh && (
-                      <span className="text-[10px] font-bold text-slate-500">
-                        {filteredStock.length} item(s)
-                      </span>
-                    )}
-                  </div>
-                  <div className="relative">
-                    <Search
-                      size={14}
-                      className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    />
-                    <input
-                      type="text"
-                      placeholder="Search available items by name or code..."
-                      value={stockSearch}
-                      onChange={(e) => setStockSearch(e.target.value)}
-                      disabled={!selectedWh}
-                      className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500 focus:bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
-                    />
-                    {stockSearch && (
-                      <button
-                        type="button"
-                        onClick={() => setStockSearch('')}
-                        className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
-                        title="Clear search"
-                      >
-                        <X size={14} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[500px] custom-scrollbar">
-                  {isLoading ? (
-                    <div className="p-10 flex flex-col items-center justify-center gap-2 text-slate-400">
-                      <Loader2 size={24} className="animate-spin text-rose-600" />
-                      <span className="text-xs font-bold">Loading warehouse stock...</span>
-                    </div>
-                  ) : !selectedWh ? (
-                    <div className="text-center p-8 text-slate-400 text-xs font-bold border-2 border-dashed border-slate-200 rounded-xl m-2">
-                      Select an affected warehouse above to view available stock.
-                    </div>
-                  ) : filteredStock.length === 0 ? (
-                    <div className="text-center p-8 text-slate-400 text-xs font-bold">
-                      No matching available stock in this warehouse.
-                    </div>
-                  ) : (
-                    filteredStock.map((stock) => {
-                      const alreadyAdded = bagItems.some((b) => b.product_id === stock.product_id);
-                      const isLpg = String(stock.products.product_type || '')
-                        .toUpperCase()
-                        .includes('LPG');
-                      return (
-                        <div
-                          key={stock.id}
-                          className={`flex items-center justify-between p-3 border rounded-xl bg-white shadow-2xs transition-colors ${
-                            alreadyAdded
-                              ? 'border-rose-300 bg-rose-50/30'
-                              : 'border-slate-200 hover:border-rose-400'
-                          }`}
-                        >
-                          <div className="truncate pr-2">
-                            <div className="flex items-center space-x-2">
-                              <span
-                                className={`text-[8.5px] font-black px-1.5 py-0.5 rounded uppercase shrink-0 ${
-                                  isLpg
-                                    ? 'bg-orange-100 text-orange-700'
-                                    : 'bg-emerald-100 text-emerald-700'
-                                }`}
-                              >
-                                {stock.products.product_type}
-                              </span>
-                              <p className="font-extrabold text-slate-900 text-xs truncate">
-                                {stock.products.name}
-                              </p>
-                            </div>
-                            <p className="text-[10px] text-slate-500 font-mono mt-1">
-                              Code: {stock.products.code || '-'} | In Stock:{' '}
-                              <span className="font-black text-slate-800">
-                                {stock.quantity.toLocaleString()}
-                              </span>{' '}
-                              {stock.products.unit_type}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={alreadyAdded}
-                            onClick={() => handleAddToBag(stock)}
-                            className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors shadow-2xs ${
-                              alreadyAdded
-                                ? 'bg-rose-600 text-white border-rose-600 cursor-default'
-                                : 'bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-600 hover:text-white cursor-pointer'
-                            }`}
-                            title={alreadyAdded ? 'Already in bag' : 'Add to Deduction Bag'}
-                          >
-                            {alreadyAdded ? (
-                              <span className="text-xs font-black">✓</span>
-                            ) : (
-                              <Plus size={15} />
-                            )}
-                          </button>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-
-              {/* Right Column: Deduction Bag & Bottom Fields */}
-              <div className="w-full md:w-1/2 flex flex-col bg-white min-h-[420px]">
-                <div className="p-4 border-b border-rose-200 bg-gradient-to-r from-rose-50 to-orange-50 shrink-0 flex justify-between items-center">
-                  <h4 className="font-black text-rose-950 text-xs uppercase tracking-wide flex items-center gap-2">
-                    <AlertTriangle size={15} className="text-rose-600" />
-                    <span>Loss / Damage Deduction Bag</span>
-                  </h4>
-                  <div className="flex items-center gap-2">
-                    {bagTotalLoss > 0 && (
-                      <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-white text-rose-800 border border-rose-200 tabular-nums">
-                        Total: -{bagTotalLoss.toLocaleString()}
-                      </span>
-                    )}
-                    <span className="bg-rose-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full">
-                      {bagItems.length} Items
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-y-auto p-3 space-y-2.5 max-h-[340px] md:max-h-[360px] custom-scrollbar relative">
-                  {bagItems.length === 0 ? (
-                    <div className="h-full min-h-[200px] flex flex-col items-center justify-center text-slate-400 text-center p-4">
-                      <span className="text-4xl mb-3 opacity-50">🗑️</span>
-                      <p className="text-xs font-extrabold text-slate-600">
-                        No items selected for deduction
-                      </p>
-                      <p className="text-[11px] mt-1">
-                        Click the + button on available stock items to add them here
-                      </p>
-                    </div>
-                  ) : (
-                    bagItems.map((item) => (
-                      <div
-                        key={item.product_id}
-                        className="bg-slate-50 p-3 rounded-xl border border-rose-200/80 shadow-2xs relative"
-                      >
-                        <div className="flex justify-between items-start mb-2 pr-8 border-b border-slate-200/80 pb-2">
-                          <div>
-                            <p className="font-extrabold text-slate-900 text-xs leading-tight">
-                              {item.products.name}
-                            </p>
-                            <p className="text-[10px] font-mono text-slate-500 mt-0.5">
-                              {item.products.code || '-'}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveFromBag(item.product_id)}
-                            className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5 cursor-pointer"
-                            title="Remove"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                        <div className="flex items-center justify-between mt-2">
-                          <span className="text-[10px] font-extrabold text-slate-500 uppercase">
-                            Max Avail:{' '}
-                            <strong className="text-slate-800">
-                              {item.max_qty.toLocaleString()}
-                            </strong>
-                          </span>
-                          <div className="flex items-center space-x-2">
-                            <span className="text-[10px] font-extrabold text-rose-700 uppercase">
-                              Loss Qty:
-                            </span>
-                            <input
-                              type="number"
-                              inputMode="numeric"
-                              min={1}
-                              max={item.max_qty}
-                              value={item.loss_qty}
-                              onChange={(e) => handleUpdateBagQty(item.product_id, e.target.value)}
-                              onWheel={(e) => e.currentTarget.blur()}
-                              onKeyDown={preventArrowStep}
-                              placeholder="0"
-                              className={`w-24 text-right px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-black text-rose-700 outline-none focus:border-rose-600 ${NO_SPINNER_CLS}`}
-                            />
-                            <span className="text-[10px] font-bold text-slate-500 uppercase w-10">
-                              {item.products.unit_type}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                {/* Bottom Section: Reported By, Ref No, Remarks & Submit */}
-                <form
-                  onSubmit={handleInitiateSubmit}
-                  className="p-4 border-t border-slate-200 bg-slate-50 shrink-0 space-y-3 mt-auto"
-                >
+            {/* FULL-WIDTH REUSABLE 2-COLUMN SPORTY GRADIENT PRODUCT BUILDER */}
+            <WarehouseProductBuilder
+              mode="damage"
+              isLoading={isLoading}
+              leftTitle="Available Stock in Warehouse"
+              leftSubtitle="Drag or click + to deduct"
+              searchPlaceholder="Search available items by name, code or type..."
+              searchValue={stockSearch}
+              onSearchChange={setStockSearch}
+              searchDisabled={!selectedWh}
+              availableItems={filteredAvailableItems}
+              emptyAvailableMessage={
+                !selectedWh
+                  ? 'Select an affected warehouse above to view available stock.'
+                  : availableStock.length === 0
+                  ? 'No stock available in this warehouse.'
+                  : `No items match "${stockSearch}".`
+              }
+              enableDragDrop={true}
+              bagTitle="Loss / Damage Deduction Bag"
+              bagEmptyTitle="No items selected for deduction"
+              bagEmptyHint="Drag items here or click the glowing + button on available stock"
+              qtyLabel="Loss Qty:"
+              qtySign="-"
+              bagItems={bagItems}
+              onAddItem={handleAddToBag}
+              onUpdateQty={handleUpdateBagQty}
+              onRemoveItem={handleRemoveFromBag}
+              footerContent={
+                <form onSubmit={handleInitiateSubmit} className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-wide mb-1">
+                      <label className="block text-[10px] font-black text-slate-700 uppercase tracking-wider mb-1">
                         Reported By
                       </label>
                       <input
@@ -1095,11 +1037,11 @@ export default function GapDamagePage() {
                         value={reportedBy}
                         onChange={(e) => setReportedBy(e.target.value)}
                         placeholder="Name / Designation"
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-bold outline-none focus:border-rose-500"
+                        className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl text-xs text-slate-950 placeholder:text-slate-400 font-bold outline-none focus:border-rose-600 focus:ring-2 focus:ring-rose-200 shadow-2xs"
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-wide mb-1">
+                      <label className="block text-[10px] font-black text-slate-700 uppercase tracking-wider mb-1">
                         Incident / Ref No (Optional)
                       </label>
                       <input
@@ -1107,12 +1049,13 @@ export default function GapDamagePage() {
                         value={referenceNo}
                         onChange={(e) => setReferenceNo(e.target.value)}
                         placeholder="Leave blank if N/A"
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-bold outline-none focus:border-rose-500"
+                        className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl text-xs text-slate-950 placeholder:text-slate-400 font-bold outline-none focus:border-rose-600 focus:ring-2 focus:ring-rose-200 shadow-2xs"
                       />
                     </div>
                   </div>
+
                   <div>
-                    <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-wide mb-1">
+                    <label className="block text-[10px] font-black text-slate-700 uppercase tracking-wider mb-1">
                       Specific Cause / Detailed Remarks
                     </label>
                     <textarea
@@ -1120,34 +1063,52 @@ export default function GapDamagePage() {
                       value={remarks}
                       onChange={(e) => setRemarks(e.target.value)}
                       placeholder="Write detailed explanation of the gap, damage, or loss..."
-                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-semibold outline-none focus:border-rose-500 resize-none custom-scrollbar"
+                      className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl text-xs text-slate-950 placeholder:text-slate-400 font-semibold outline-none focus:border-rose-600 focus:ring-2 focus:ring-rose-200 resize-none shadow-2xs custom-scrollbar"
                     />
                   </div>
-                  <button
-                    type="submit"
-                    disabled={isSubmitting || bagItems.length === 0 || !selectedWh}
-                    className="w-full bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-700 hover:to-red-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
-                  >
-                    Review &amp; Deduct Damaged Stock ({bagItems.length} Item
-                    {bagItems.length === 1 ? '' : 's'})
-                  </button>
-                </form>
-              </div>
-            </div>
 
-            {/* Bottom List: Historical Gap & Damage Logs with Spacious SportyDatePicker */}
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-              <div className="p-4 border-b border-slate-200 bg-slate-50/80 space-y-3">
+                  {overMaxBagItems.length > 0 && (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm animate-in fade-in">
+                      <AlertTriangle size={15} className="text-amber-300 shrink-0" />
+                      <span>
+                        {overMaxBagItems.length} item(s) exceed available warehouse stock. Please
+                        fix the highlighted red quantity before continuing.
+                      </span>
+                    </div>
+                  )}
+
+                  <WarehouseLaserButton
+                    type="submit"
+                    variant="crimson"
+                    disabled={isSubmitting || bagItems.length === 0 || overMaxBagItems.length > 0}
+                    label={`Review & Deduct Damaged Stock (${bagItems.length} Item${
+                      bagItems.length === 1 ? '' : 's'
+                    })`}
+                    icon={<ShieldAlert size={15} className="text-amber-300" />}
+                  />
+                </form>
+              }
+            />
+
+            {/* Bottom List: Historical Gap & Damage Logs (NO overflow-hidden SO FILTER CALENDAR DISPLAYS) */}
+            <div className="relative z-10 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col shrink-0">
+              <div className="p-4 border-b border-slate-200 bg-slate-50/80 rounded-t-2xl space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="font-black text-slate-900 text-sm uppercase tracking-wide flex items-center gap-2">
+                    <h3 className="font-black text-slate-900 text-sm uppercase tracking-wide flex flex-wrap items-center gap-2">
                       <span>📉</span> Recorded Gap &amp; Damage History ({filteredLogs.length})
                       <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 tabular-nums">
-                        -{filteredTotalLoss.toLocaleString()} Units
+                        -{filteredTotalLoss.toLocaleString()} Active Loss
                       </span>
+                      {cancelledCountInView > 0 && (
+                        <span className="text-[10.5px] font-black px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                          {cancelledCountInView} Cancelled / Restored
+                        </span>
+                      )}
                     </h3>
                     <p className="text-[11px] text-slate-500 font-semibold mt-0.5">
-                      Editing or deleting restores/adjusts warehouse stock atomically
+                      Cancelled records are archived safely for reference without affecting
+                      reporting totals
                     </p>
                   </div>
 
@@ -1173,23 +1134,23 @@ export default function GapDamagePage() {
                   </div>
                 </div>
 
-                {/* Dedicated Spacious Filter Row (No Congested Date Picker) */}
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-                  <div className="md:col-span-4">
+                {/* Filter Row (Date + Warehouse + Status + Search) */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+                  <div className="md:col-span-3">
                     <SportyDatePicker
                       value={historyDateFilter}
                       onChange={setHistoryDateFilter}
-                      placeholder="Filter by Incident Date"
+                      placeholder="Filter by Date"
                       allowClear
                       compact
                     />
                   </div>
 
-                  <div className="md:col-span-4">
+                  <div className="md:col-span-3">
                     <select
                       value={historyWhFilter}
                       onChange={(e) => setHistoryWhFilter(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500 cursor-pointer"
+                      className="w-full px-3 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500 cursor-pointer"
                     >
                       <option value="ALL">All Assigned Warehouses</option>
                       {warehouses.map((w) => (
@@ -1197,6 +1158,20 @@ export default function GapDamagePage() {
                           {w.name}
                         </option>
                       ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <select
+                      value={historyStatusFilter}
+                      onChange={(e) =>
+                        setHistoryStatusFilter(e.target.value as 'ALL' | 'Completed' | 'Cancelled')
+                      }
+                      className="w-full px-3 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-rose-500 cursor-pointer"
+                    >
+                      <option value="ALL">All Status</option>
+                      <option value="Completed">Completed Only</option>
+                      <option value="Cancelled">Cancelled Only</option>
                     </select>
                   </div>
 
@@ -1217,7 +1192,7 @@ export default function GapDamagePage() {
               </div>
 
               <div className="overflow-x-auto w-full custom-scrollbar">
-                <table className="w-full text-left border-collapse table-auto min-w-[840px]">
+                <table className="w-full text-left border-collapse table-auto min-w-[980px]">
                   <thead className="bg-slate-100 border-b border-slate-200">
                     <tr>
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase w-36">
@@ -1232,8 +1207,14 @@ export default function GapDamagePage() {
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase">
                         Incident / Cause
                       </th>
+                      <th className="px-3 py-3.5 text-[11px] font-black text-slate-600 uppercase text-center w-14">
+                        Sign
+                      </th>
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right">
-                        Deducted Qty
+                        Qty &amp; Final Stock
+                      </th>
+                      <th className="px-3 py-3.5 text-[11px] font-black text-slate-600 uppercase text-center w-24">
+                        Status
                       </th>
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right w-40">
                         Actions
@@ -1243,14 +1224,14 @@ export default function GapDamagePage() {
                   <tbody className="divide-y divide-slate-100">
                     {isLoading ? (
                       <tr>
-                        <td colSpan={6} className="p-10 text-center">
+                        <td colSpan={8} className="p-10 text-center">
                           <Loader2 size={24} className="animate-spin text-rose-600 mx-auto" />
                         </td>
                       </tr>
                     ) : paginatedLogs.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={6}
+                          colSpan={8}
                           className="p-10 text-center text-sm text-slate-500 font-semibold"
                         >
                           No gap or damage records found matching your filters.
@@ -1258,13 +1239,21 @@ export default function GapDamagePage() {
                       </tr>
                     ) : (
                       paginatedLogs.map((txn) => {
+                        const isCancelled = txn.status === 'Cancelled';
                         const txnId = `TXN-${txn.id.split('-')[0].toUpperCase()}`;
                         const isLpg = String(txn.products?.product_type || '')
                           .toUpperCase()
                           .includes('LPG');
 
                         return (
-                          <tr key={txn.id} className="hover:bg-slate-50 transition-colors group">
+                          <tr
+                            key={txn.archive_id || txn.id}
+                            className={`transition-colors group ${
+                              isCancelled
+                                ? 'bg-rose-50/45 hover:bg-rose-50/70 opacity-80'
+                                : 'hover:bg-slate-50'
+                            }`}
+                          >
                             <td className="px-4 py-3 align-top">
                               <p className="font-extrabold text-slate-900 text-sm">
                                 {formatGmt6DisplayDate(txn.created_at)}
@@ -1272,7 +1261,11 @@ export default function GapDamagePage() {
                               <p className="text-[10px] text-slate-400 font-semibold">
                                 {formatGmt6DisplayTime(txn.created_at)}
                               </p>
-                              <p className="text-[10px] text-indigo-600 font-mono font-bold mt-0.5">
+                              <p
+                                className={`text-[10px] font-mono font-bold mt-0.5 ${
+                                  isCancelled ? 'text-rose-600 line-through' : 'text-indigo-600'
+                                }`}
+                              >
                                 {txnId}
                               </p>
                               {txn.reference_no && (
@@ -1301,7 +1294,11 @@ export default function GapDamagePage() {
                               >
                                 {txn.products?.product_type || 'NFI'}
                               </span>
-                              <p className="font-extrabold text-slate-900 text-sm">
+                              <p
+                                className={`font-extrabold text-sm ${
+                                  isCancelled ? 'text-slate-600 line-through' : 'text-slate-900'
+                                }`}
+                              >
                                 {txn.products?.name || 'Unknown'}
                               </p>
                               <p className="text-[10px] text-slate-500 font-mono mt-0.5">
@@ -1309,21 +1306,69 @@ export default function GapDamagePage() {
                               </p>
                             </td>
 
-                            <td className="px-4 py-3 align-top max-w-[280px]">
+                            <td className="px-4 py-3 align-top max-w-[260px]">
                               <span className="text-[8.5px] font-black bg-rose-50 text-rose-700 px-2 py-0.5 rounded border border-rose-200 inline-block mb-1 uppercase">
                                 DAMAGE / LOSS
                               </span>
                               <p className="text-xs text-slate-700 font-semibold whitespace-pre-wrap [overflow-wrap:anywhere]">
                                 {txn.remarks || '-'}
                               </p>
+                              {isCancelled && txn.cancelled_by_email && (
+                                <p className="text-[9.5px] text-emerald-700 font-bold mt-1">
+                                  Restored by: {txn.cancelled_by_email}
+                                  {txn.cancelled_at
+                                    ? ` (${formatGmt6DisplayDate(txn.cancelled_at)})`
+                                    : ''}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="px-3 py-3 align-top text-center">
+                              <span
+                                className={`inline-flex items-center justify-center w-7 h-7 rounded-lg font-black text-sm border mt-0.5 ${
+                                  isCancelled
+                                    ? 'bg-emerald-100 text-emerald-700 border-emerald-300'
+                                    : 'bg-rose-100 text-rose-700 border-rose-200'
+                                }`}
+                                title={isCancelled ? 'Restored (+)' : 'Deducted Loss (-)'}
+                              >
+                                {isCancelled ? '+' : '-'}
+                              </span>
                             </td>
 
                             <td className="px-4 py-3 text-right align-top whitespace-nowrap">
-                              <span className="font-black text-rose-600 text-lg tabular-nums">
-                                -{txn.quantity.toLocaleString()}
-                              </span>
-                              <span className="text-[10px] text-slate-500 ml-1 uppercase font-bold">
-                                {txn.products?.unit_type || 'pcs'}
+                              <div className="flex flex-col items-end justify-start">
+                                <div className="flex items-baseline space-x-1">
+                                  <span
+                                    className={`font-black text-lg tabular-nums ${
+                                      isCancelled
+                                        ? 'text-slate-500 line-through'
+                                        : 'text-rose-600'
+                                    }`}
+                                  >
+                                    {txn.quantity.toLocaleString()}
+                                  </span>
+                                  <span className="text-[10px] text-slate-500 uppercase font-bold">
+                                    {txn.products?.unit_type || 'pcs'}
+                                  </span>
+                                </div>
+                                {typeof txn.balance_after === 'number' && (
+                                  <span className="text-[9.5px] font-black font-mono bg-blue-50 text-blue-800 px-2 py-0.5 rounded border border-blue-200 mt-1 inline-block tabular-nums">
+                                    Final: {txn.balance_after.toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="px-3 py-3 align-top text-center">
+                              <span
+                                className={`text-[10px] font-black px-2.5 py-1 rounded-full border inline-block mt-1 ${
+                                  isCancelled
+                                    ? 'bg-rose-100 text-rose-700 border-rose-300'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                              >
+                                {isCancelled ? 'Cancelled' : 'Completed'}
                               </span>
                             </td>
 
@@ -1342,20 +1387,34 @@ export default function GapDamagePage() {
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={isCancelled}
                                   onClick={() => openEditModal(txn)}
-                                  className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
-                                  title="Edit Quantity & Remarks"
+                                  className={`p-1.5 rounded-lg transition-colors ${
+                                    isCancelled
+                                      ? 'text-slate-300 cursor-not-allowed'
+                                      : 'text-indigo-600 hover:bg-indigo-50 cursor-pointer'
+                                  }`}
+                                  title={
+                                    isCancelled ? 'Cancelled record' : 'Edit Quantity & Remarks'
+                                  }
                                 >
                                   <Edit3 size={15} />
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={isCancelled}
                                   onClick={() => {
                                     setTxnToRevert(txn);
                                     setRevertModalOpen(true);
                                   }}
-                                  className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                                  title="Delete & Restore Stock"
+                                  className={`p-1.5 rounded-lg transition-colors ${
+                                    isCancelled
+                                      ? 'text-slate-300 cursor-not-allowed'
+                                      : 'text-rose-500 hover:bg-rose-50 cursor-pointer'
+                                  }`}
+                                  title={
+                                    isCancelled ? 'Already cancelled' : 'Cancel & Restore Stock'
+                                  }
                                 >
                                   <Trash2 size={15} />
                                 </button>
@@ -1371,7 +1430,7 @@ export default function GapDamagePage() {
 
               {/* Pagination Controls */}
               {totalPages > 1 && (
-                <div className="p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                <div className="p-4 border-t border-slate-200 bg-slate-50 rounded-b-2xl flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-slate-500 font-semibold">
                     Showing{' '}
                     <span className="font-black text-slate-900">
@@ -1433,174 +1492,153 @@ export default function GapDamagePage() {
         )}
       </div>
 
-      {/* --- CONFIRM DEDUCTION MODAL --- */}
+      {/* --- SPORTY CONFIRM DEDUCTION MODAL (SINGLE SMOOTH SCROLL) --- */}
       {confirmSaveOpen && (
         <div
-          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
           onClick={() => !isSubmitting && setConfirmSaveOpen(false)}
         >
           <div
-            className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-rose-200 flex flex-col max-h-[88vh]"
+            className="w-full max-w-lg rounded-3xl p-[2px] bg-gradient-to-br from-rose-500 via-orange-400 to-amber-400 wh-flow-border shadow-2xl animate-in zoom-in-95"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 bg-rose-50 border-b border-rose-200 flex justify-between items-center shrink-0">
-              <div>
-                <h3 className="font-black text-rose-950 text-base">
-                  Confirm Gap / Damage Deduction
-                </h3>
-                <p className="text-xs font-bold text-rose-700 mt-0.5">
-                  {selectedWhObj?.name || 'Warehouse'} •{' '}
-                  {formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`)}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setConfirmSaveOpen(false)}
-                className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-700 cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+            <div className="bg-white w-full rounded-[22px] overflow-hidden flex flex-col max-h-[88vh]">
+              <div className="p-5 bg-gradient-to-r from-slate-950 via-rose-950 to-red-950 text-white flex justify-between items-center shrink-0">
                 <div>
-                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                    Incident Type
-                  </span>
-                  <span className="font-extrabold text-rose-700">{incidentType}</span>
+                  <h3 className="font-black text-base tracking-tight">
+                    Confirm Gap / Damage Deduction
+                  </h3>
+                  <p className="text-xs font-bold text-rose-200 mt-0.5">
+                    {selectedWhObj?.name || 'Warehouse'} •{' '}
+                    <span className="text-amber-300">
+                      {formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`)}
+                    </span>
+                  </p>
                 </div>
-                <div>
-                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                    Reported By / Ref
-                  </span>
-                  <span className="font-extrabold text-slate-900">
-                    {reportedBy || 'N/A'} {referenceNo ? `(${referenceNo})` : ''}
-                  </span>
-                </div>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setConfirmSaveOpen(false)}
+                  className="p-1.5 bg-white/15 hover:bg-white/25 rounded-xl text-white cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
               </div>
 
-              <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 flex justify-between text-[10px] font-black uppercase text-slate-600">
-                  <span>Items to Deduct ({bagItems.length})</span>
-                  <span className="text-rose-700">Total Loss: -{bagTotalLoss.toLocaleString()}</span>
-                </div>
-                <div className="divide-y divide-slate-100 max-h-52 overflow-y-auto">
-                  {bagItems.map((item) => (
-                    <div
-                      key={item.product_id}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-bold text-slate-900 truncate">{item.products.name}</p>
-                        <p className="text-[10px] font-mono text-slate-500">
-                          {item.products.code || '-'}
-                        </p>
-                      </div>
-                      <span className="font-black text-rose-600 shrink-0 tabular-nums">
-                        -{Number(item.loss_qty).toLocaleString()} {item.products.unit_type}
+              <div className="p-5 overflow-y-auto flex-1 space-y-3.5 text-xs custom-scrollbar">
+                <div className="grid grid-cols-2 gap-2.5 bg-gradient-to-r from-rose-50/70 via-white to-amber-50/60 p-3.5 rounded-2xl border border-rose-200/80">
+                  <div>
+                    <span className="text-[10px] font-black text-slate-400 uppercase block">
+                      Incident Category
+                    </span>
+                    <span className="font-black text-rose-700">{incidentType}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-black text-slate-400 uppercase block">
+                      Reported By / Ref
+                    </span>
+                    <span className="font-extrabold text-slate-900">
+                      {reportedBy || 'N/A'} {referenceNo ? `(${referenceNo})` : ''}
+                    </span>
+                  </div>
+                  {remarks.trim() && (
+                    <div className="col-span-2 pt-2 border-t border-rose-200/60">
+                      <span className="text-[10px] font-black text-slate-400 uppercase block">
+                        Cause / Remarks
                       </span>
+                      <span className="font-semibold text-slate-800 break-words">{remarks}</span>
                     </div>
-                  ))}
+                  )}
+                </div>
+
+                <div className="border border-slate-200 rounded-2xl overflow-hidden shadow-2xs">
+                  <div className="px-3.5 py-2.5 bg-slate-900 text-white flex justify-between text-[10px] font-black uppercase tracking-wider">
+                    <span>Items to Deduct ({bagItems.length})</span>
+                    <span className="text-rose-300">
+                      Total Loss: -{bagTotalLoss.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-white">
+                    {bagItems.map((item, idx) => (
+                      <div
+                        key={item.product_id}
+                        className={`px-3.5 py-2.5 flex items-center justify-between gap-2 border-l-4 ${
+                          CONFIRM_ROW_TINTS[idx % CONFIRM_ROW_TINTS.length]
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-extrabold text-slate-900 truncate">{item.name}</p>
+                          <p className="text-[10px] font-mono text-slate-500">{item.code || '-'}</p>
+                        </div>
+                        <span className="font-black text-rose-700 bg-white/90 border border-rose-200 px-2.5 py-0.5 rounded-lg shrink-0 tabular-nums">
+                          -{Number(item.qty).toLocaleString()} {item.unit_type}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={handleConfirmLossDeduction}
-                className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-sm shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-              >
-                {isSubmitting ? (
-                  <>
-                    <Loader2 size={16} className="animate-spin" />
-                    <span>Deducting Atomically...</span>
-                  </>
-                ) : (
-                  '✓ Yes, Confirm & Deduct Stock'
-                )}
-              </button>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setConfirmSaveOpen(false)}
-                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
-              >
-                Back to Edit
-              </button>
+              <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-2.5 shrink-0">
+                <WarehouseLaserButton
+                  variant="amber"
+                  disabled={isSubmitting}
+                  loading={isSubmitting}
+                  loadingText="Deducting Stock Atomically..."
+                  label="Yes, Confirm & Deduct Stock"
+                  icon={<ShieldCheck size={16} className="text-yellow-300" />}
+                  onClick={handleConfirmLossDeduction}
+                />
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setConfirmSaveOpen(false)}
+                  className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
+                >
+                  Back to Edit
+                </button>
+              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* --- SUCCESS POPUP --- */}
-      {successPopup && (
-        <div
-          className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-900/75 backdrop-blur-sm p-4"
-          onClick={() => setSuccessPopup(null)}
-        >
-          <div
-            className="bg-white w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden border border-emerald-200"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="pt-7 pb-5 px-6 bg-gradient-to-b from-emerald-50 to-white flex flex-col items-center text-center">
-              <div className="w-20 h-20 rounded-full bg-emerald-100 flex items-center justify-center ring-8 ring-emerald-50 mb-4">
-                <div className="w-14 h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center text-3xl font-black shadow-lg">
-                  ✓
-                </div>
-              </div>
-              <h3 className="text-xl font-black text-slate-900">Loss Recorded Successfully!</h3>
-              <p className="text-xs font-semibold text-slate-600 mt-1.5 leading-relaxed">
-                Logged <strong>{successPopup.incidentType}</strong> for{' '}
-                <strong>{successPopup.itemCount}</strong> product(s) totaling{' '}
-                <strong className="text-rose-600">
-                  -{successPopup.totalQty.toLocaleString()} units
-                </strong>{' '}
-                from <strong>{successPopup.warehouseName}</strong> ({successPopup.dateStr}).
-              </p>
-            </div>
-            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={() => setSuccessPopup(null)}
-                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* --- INTERACTIVE DAMAGE SHIELD GRAPHICAL SUCCESS MODAL --- */}
+      <WarehouseSuccessModal payload={successPopup} onClose={() => setSuccessPopup(null)} />
+
+      {/* --- INTERACTIVE GRAPHICAL EDIT / CANCEL CHANGE SUMMARY MODAL --- */}
+      <WarehouseMutationSuccessModal
+        payload={mutationPopup}
+        onClose={() => setMutationPopup(null)}
+      />
 
       {/* --- DETAILS MODAL --- */}
       {detailsModalOpen && selectedTxnDetails && (
         <div
-          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
           onClick={() => setDetailsModalOpen(false)}
         >
           <div
-            className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
+            <div className="p-5 bg-gradient-to-r from-slate-950 via-rose-950 to-slate-900 text-white flex justify-between items-center shrink-0">
               <div>
-                <h3 className="font-black text-slate-900">Incident Details</h3>
-                <p className="text-[10px] text-indigo-600 font-mono font-bold mt-0.5">
-                  TXN-{selectedTxnDetails.id.split('-')[0].toUpperCase()}
+                <h3 className="font-black text-base">Incident Details</h3>
+                <p className="text-[10.5px] text-amber-300 font-mono font-bold mt-0.5">
+                  TXN-{selectedTxnDetails.id.split('-')[0].toUpperCase()} •{' '}
+                  {selectedTxnDetails.status === 'Cancelled' ? 'CANCELLED' : 'COMPLETED'}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setDetailsModalOpen(false)}
-                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
+                className="text-white bg-white/15 hover:bg-white/25 p-1.5 rounded-lg cursor-pointer"
               >
                 <X size={16} />
               </button>
             </div>
-            <div className="p-5 space-y-4">
+            <div className="p-5 space-y-4 overflow-y-auto custom-scrollbar">
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
                 <div className="flex justify-between gap-2">
                   <div>
@@ -1631,13 +1669,29 @@ export default function GapDamagePage() {
                     </p>
                   </div>
                   <div className="text-right shrink-0">
-                    <p className="text-[10px] font-bold text-rose-600 uppercase">Deducted Loss</p>
-                    <p className="font-black text-rose-600 text-lg tabular-nums">
-                      -{selectedTxnDetails.quantity.toLocaleString()}{' '}
+                    <p className="text-[10px] font-bold text-rose-600 uppercase">
+                      {selectedTxnDetails.status === 'Cancelled'
+                        ? 'Restored Qty'
+                        : 'Deducted Loss'}
+                    </p>
+                    <p
+                      className={`font-black text-lg tabular-nums ${
+                        selectedTxnDetails.status === 'Cancelled'
+                          ? 'text-emerald-600'
+                          : 'text-rose-600'
+                      }`}
+                    >
+                      {selectedTxnDetails.status === 'Cancelled' ? '+' : '-'}
+                      {selectedTxnDetails.quantity.toLocaleString()}{' '}
                       <span className="text-xs text-slate-500">
                         {selectedTxnDetails.products?.unit_type || 'pcs'}
                       </span>
                     </p>
+                    {typeof selectedTxnDetails.balance_after === 'number' && (
+                      <span className="inline-block mt-1 text-[10px] font-mono font-black px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                        Final Stock: {selectedTxnDetails.balance_after.toLocaleString()}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1651,11 +1705,19 @@ export default function GapDamagePage() {
               </div>
               <div className="text-[10px] text-slate-500 font-mono border-t border-slate-100 pt-3 space-y-1">
                 <p>Logged By: {selectedTxnDetails.created_by_email || 'System'}</p>
-                {selectedTxnDetails.updated_by_email && (
-                  <p>
-                    Last Edited By: {selectedTxnDetails.updated_by_email} (
-                    {formatGmt6DateTime(selectedTxnDetails.updated_at)})
+                {selectedTxnDetails.status === 'Cancelled' &&
+                selectedTxnDetails.cancelled_by_email ? (
+                  <p className="text-rose-600 font-bold">
+                    Cancelled / Restored By: {selectedTxnDetails.cancelled_by_email} (
+                    {formatGmt6DateTime(selectedTxnDetails.cancelled_at)})
                   </p>
+                ) : (
+                  selectedTxnDetails.updated_by_email && (
+                    <p>
+                      Last Edited By: {selectedTxnDetails.updated_by_email} (
+                      {formatGmt6DateTime(selectedTxnDetails.updated_at)})
+                    </p>
+                  )
                 )}
               </div>
             </div>
@@ -1663,159 +1725,198 @@ export default function GapDamagePage() {
         </div>
       )}
 
-      {/* --- EDIT MODAL --- */}
+      {/* --- EDIT MODAL (WITH INTERACTIVE RED MAX-CAPACITY VALIDATION, NO AUTO-CLAMP) --- */}
       {editModalOpen && editingTxn && (
         <div
-          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
           onClick={() => !isSubmitting && setEditModalOpen(false)}
         >
           <div
-            className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            className="w-full max-w-md rounded-3xl p-[2px] bg-gradient-to-br from-indigo-400 via-cyan-400 to-rose-400 wh-flow-border shadow-2xl animate-in zoom-in-95"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
-              <div>
-                <h3 className="font-black text-slate-900">Edit Loss / Damage Record</h3>
-                <p className="text-[10px] text-indigo-600 font-mono font-bold mt-0.5">
-                  TXN-{editingTxn.id.split('-')[0].toUpperCase()}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setEditModalOpen(false)}
-                className="text-slate-500 hover:text-slate-800 bg-white p-1.5 rounded-lg border border-slate-200 cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
-              <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-                <p className="text-sm font-black text-slate-900">{editingTxn.products?.name}</p>
-                <p className="text-[11px] font-semibold text-slate-600">
-                  {editingTxn.warehouses?.name}
-                </p>
-                <p className="text-[10px] font-bold text-slate-500 uppercase mt-1.5">
-                  {loadingEditStock ? (
-                    'Checking live warehouse stock...'
-                  ) : (
-                    <>
-                      Max Allowed Capacity:{' '}
-                      <span className="text-emerald-700 font-black">
-                        {editMaxCapacity.toLocaleString()}
-                      </span>{' '}
-                      {editingTxn.products?.unit_type}
-                      <span className="text-slate-400 font-normal ml-1 normal-case">
-                        (In Stock: {editCurrentStock.toLocaleString()} + Logged Loss:{' '}
-                        {editingTxn.quantity.toLocaleString()})
-                      </span>
-                    </>
-                  )}
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
-                  Adjusted Loss Quantity
-                </label>
-                <div className="flex items-center space-x-2">
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    min={1}
-                    max={loadingEditStock ? undefined : editMaxCapacity}
-                    value={editQty}
-                    onChange={(e) =>
-                      setEditQty(
-                        e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0)
-                      )
-                    }
-                    onWheel={(e) => e.currentTarget.blur()}
-                    onKeyDown={preventArrowStep}
-                    required
-                    className={`w-full px-4 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-base font-black text-rose-600 outline-none focus:border-indigo-500 text-right ${NO_SPINNER_CLS}`}
-                  />
-                  <span className="text-xs font-bold text-slate-500 uppercase w-12">
-                    {editingTxn.products?.unit_type || 'pcs'}
-                  </span>
+            <div className="bg-white w-full rounded-[22px] overflow-hidden flex flex-col">
+              <div className="p-5 bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white flex justify-between items-center">
+                <div>
+                  <h3 className="font-black text-base">Edit Loss / Damage Record</h3>
+                  <p className="text-[10.5px] text-cyan-300 font-mono font-bold mt-0.5">
+                    TXN-{editingTxn.id.split('-')[0].toUpperCase()}
+                  </p>
                 </div>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setEditModalOpen(false)}
+                  className="text-white bg-white/15 hover:bg-white/25 p-1.5 rounded-lg cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
               </div>
+              <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
+                <div
+                  className={`p-3.5 rounded-xl border transition-colors ${
+                    isEditOverMax
+                      ? 'bg-rose-50 border-rose-300'
+                      : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <p className="text-sm font-black text-slate-900">{editingTxn.products?.name}</p>
+                  <p className="text-[11px] font-semibold text-slate-600">
+                    {editingTxn.warehouses?.name}
+                  </p>
+                  <p className="text-[10px] font-bold text-slate-500 uppercase mt-1.5">
+                    {loadingEditStock ? (
+                      'Checking live warehouse stock...'
+                    ) : (
+                      <>
+                        Max Allowed Capacity:{' '}
+                        <span
+                          className={`font-black ${
+                            isEditOverMax ? 'text-rose-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {editMaxCapacity.toLocaleString()}
+                        </span>{' '}
+                        {editingTxn.products?.unit_type}
+                        <span className="text-slate-400 font-normal ml-1 normal-case">
+                          (In Stock: {editCurrentStock.toLocaleString()} + Logged Loss:{' '}
+                          {editingTxn.quantity.toLocaleString()})
+                        </span>
+                      </>
+                    )}
+                  </p>
+                </div>
 
-              <div>
-                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
-                  Incident Cause / Remarks
-                </label>
-                <textarea
-                  rows={3}
-                  value={editRemarks}
-                  onChange={(e) => setEditRemarks(e.target.value)}
-                  required
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:border-indigo-500 resize-none custom-scrollbar"
+                <div>
+                  <label className="block text-[10px] font-extrabold text-slate-600 uppercase mb-1.5">
+                    Adjusted Loss Quantity
+                  </label>
+                  <div className="flex items-center space-x-2">
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min={1}
+                      value={editQty}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const parsed = parseInt(raw, 10);
+                        setEditQty(raw === '' || isNaN(parsed) ? '' : Math.max(0, parsed));
+                      }}
+                      onWheel={(e) => e.currentTarget.blur()}
+                      onKeyDown={preventArrowStep}
+                      required
+                      className={`w-full px-4 py-2.5 rounded-xl text-base font-black font-mono outline-none text-right transition-all ${NO_SPINNER_CLS} ${
+                        isEditOverMax
+                          ? 'bg-rose-50 border-2 border-rose-600 text-rose-700 ring-2 ring-rose-200'
+                          : 'bg-white border-2 border-slate-300 text-slate-950 focus:border-indigo-500'
+                      }`}
+                    />
+                    <span className="text-xs font-bold text-slate-500 uppercase w-12">
+                      {editingTxn.products?.unit_type || 'pcs'}
+                    </span>
+                  </div>
+
+                  {isEditOverMax && (
+                    <div className="mt-2 px-3 py-2 rounded-xl bg-rose-600 text-white text-[11px] font-extrabold flex items-center gap-1.5 shadow-sm animate-in fade-in">
+                      <AlertTriangle size={13} className="text-amber-300 shrink-0" />
+                      <span>
+                        Cannot exceed max allowed capacity ({editMaxCapacity.toLocaleString()}{' '}
+                        {editingTxn.products?.unit_type || 'pcs'}).
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-extrabold text-slate-600 uppercase mb-1.5">
+                    Incident Cause / Remarks
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={editRemarks}
+                    onChange={(e) => setEditRemarks(e.target.value)}
+                    required
+                    className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:border-indigo-500 resize-none custom-scrollbar"
+                  />
+                </div>
+
+                <WarehouseLaserButton
+                  type="submit"
+                  variant="indigo"
+                  disabled={isSubmitting || loadingEditStock || isEditOverMax}
+                  loading={isSubmitting}
+                  loadingText="Updating Atomically..."
+                  label="Save Changes & Adjust Stock"
+                  icon={<Edit3 size={15} className="text-cyan-300" />}
                 />
-              </div>
-
-              <button
-                type="submit"
-                disabled={isSubmitting || loadingEditStock}
-                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black py-3 rounded-xl text-sm shadow-md transition-all flex justify-center items-center disabled:opacity-50 cursor-pointer"
-              >
-                {isSubmitting ? 'Updating Atomically...' : 'Save Changes & Adjust Stock'}
-              </button>
-            </form>
+              </form>
+            </div>
           </div>
         </div>
       )}
 
-      {/* --- REVERT CONFIRMATION MODAL --- */}
+      {/* --- CANCEL & RESTORE CONFIRMATION MODAL --- */}
       {revertModalOpen && txnToRevert && (
         <div
-          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
           onClick={() => !isSubmitting && setRevertModalOpen(false)}
         >
           <div
-            className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            className="w-full max-w-md rounded-3xl p-[2px] bg-gradient-to-br from-emerald-400 via-teal-400 to-rose-400 wh-flow-fast shadow-2xl animate-in zoom-in-95"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 border-b border-rose-100 bg-rose-50 flex justify-between items-center">
-              <h3 className="font-black text-rose-900">Revert &amp; Restore Stock</h3>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setRevertModalOpen(false)}
-                className="text-rose-500 hover:text-rose-700 bg-white p-1.5 rounded-lg border border-rose-200 cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="p-6 text-center">
-              <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4">
-                <RotateCcw size={28} />
+            <div className="bg-white w-full rounded-[22px] overflow-hidden flex flex-col">
+              <div className="p-5 bg-gradient-to-r from-slate-950 via-rose-950 to-red-950 text-white flex justify-between items-center">
+                <h3 className="font-black text-base">Cancel &amp; Restore Stock</h3>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setRevertModalOpen(false)}
+                  className="text-white bg-white/15 hover:bg-white/25 p-1.5 rounded-lg cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
               </div>
-              <h4 className="text-lg font-black text-slate-900 mb-2">Restore Damaged Stock?</h4>
-              <p className="text-xs text-slate-600 mb-6 leading-relaxed">
-                Deleting this record will restore{' '}
-                <strong className="text-slate-900">
-                  {txnToRevert.quantity.toLocaleString()} {txnToRevert.products?.unit_type}
-                </strong>{' '}
-                of <strong className="text-slate-900">{txnToRevert.products?.name}</strong> back to{' '}
-                <strong className="text-slate-900">{txnToRevert.warehouses?.name}</strong>.
-              </p>
-              <button
-                type="button"
-                onClick={confirmRevert}
-                disabled={isSubmitting}
-                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center items-center text-sm disabled:opacity-50 cursor-pointer"
-              >
-                {isSubmitting ? 'Restoring...' : 'Yes, Delete Record & Restore Stock'}
-              </button>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setRevertModalOpen(false)}
-                className="w-full bg-slate-100 text-slate-700 hover:bg-slate-200 font-bold py-2.5 rounded-xl mt-2.5 text-xs transition-all cursor-pointer"
-              >
-                Cancel
-              </button>
+              <div className="p-6 text-center space-y-4">
+                <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
+                  <RotateCcw size={28} />
+                </div>
+                <div>
+                  <h4 className="text-base font-black text-slate-900 mb-1.5">
+                    Restore Damaged Stock?
+                  </h4>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Cancelling this incident will restore{' '}
+                    <strong className="text-emerald-700">
+                      +{txnToRevert.quantity.toLocaleString()} {txnToRevert.products?.unit_type}
+                    </strong>{' '}
+                    of <strong className="text-slate-900">{txnToRevert.products?.name}</strong>{' '}
+                    back to{' '}
+                    <strong className="text-slate-900">{txnToRevert.warehouses?.name}</strong> and
+                    archive this record as <strong>Cancelled</strong> for future reference.
+                  </p>
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  <WarehouseLaserButton
+                    variant="emerald"
+                    disabled={isSubmitting}
+                    loading={isSubmitting}
+                    loadingText="Restoring Stock..."
+                    label="Yes, Cancel & Restore Stock"
+                    icon={<RotateCcw size={15} className="text-emerald-300" />}
+                    onClick={confirmRevert}
+                  />
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setRevertModalOpen(false)}
+                    className="w-full bg-slate-100 text-slate-700 hover:bg-slate-200 font-bold py-2.5 rounded-xl text-xs transition-all cursor-pointer"
+                  >
+                    Keep Record
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

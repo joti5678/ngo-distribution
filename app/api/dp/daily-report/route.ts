@@ -1,8 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
 import { isDpPermitted, resolveWarehouseAuth } from '@/lib/warehouseServer';
+import {
+  DEFAULT_MANIFEST_THEME_SETTINGS,
+  sanitizeManifestThemeSettings,
+} from '@/lib/manifestThemes';
+import {
+  DEFAULT_WHATSAPP_TEMPLATES,
+  sanitizeWhatsAppTemplates,
+} from '@/lib/whatsappBuilder';
 
 export const maxDuration = 60;
+
+const MANIFEST_THEME_SETTING_ID = 'daily_report_manifest_theme';
+const WHATSAPP_TEMPLATES_SETTING_ID = 'daily_report_whatsapp_templates';
 
 type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
 
@@ -113,7 +124,6 @@ export async function GET(req: NextRequest) {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    // সার্ভার-ভেরিফাইড DP স্কোপ: সাধারণ ইউজার কখনোই URL বদলে অন্য DP দেখতে পারবে না
     let scopedDpIds: string[] = [];
     let hasDpScope = false;
     let isNoAccess = false;
@@ -151,6 +161,8 @@ export async function GET(req: NextRequest) {
           auth_user: authUserPayload,
           today_dhaka: todayDhaka,
           target_date: targetDate,
+          manifest_theme_settings: DEFAULT_MANIFEST_THEME_SETTINGS,
+          whatsapp_templates: DEFAULT_WHATSAPP_TEMPLATES,
           sites: [],
           distribution_points: [],
           products: [],
@@ -180,7 +192,6 @@ export async function GET(req: NextRequest) {
       .order('name', { ascending: true });
     if (hasDpScope) dpsQuery = dpsQuery.in('id', scopedDpIds);
 
-    // Recycle Bin-এ থাকা সফট-ডিলিটেড ম্যানিফেস্ট বাদ দিয়ে শুধু অ্যাক্টিভ রেকর্ড লোড
     let manifestsQuery = supabase
       .from('manifests')
       .select('*')
@@ -236,6 +247,7 @@ export async function GET(req: NextRequest) {
       { count: totalHistoryCount },
       { data: liveResults },
       draftsRes,
+      appSettingsRes,
       { data: workerRows },
       { data: legacyWorker },
       { data: sysSettings },
@@ -268,6 +280,10 @@ export async function GET(req: NextRequest) {
         .order('created_at', { ascending: false })
         .limit(250),
       draftsQuery,
+      supabase
+        .from('app_settings')
+        .select('id, settings')
+        .in('id', [MANIFEST_THEME_SETTING_ID, WHATSAPP_TEMPLATES_SETTING_ID]),
       auth.isSuperAdmin
         ? supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true })
         : Promise.resolve({ data: [] }),
@@ -282,6 +298,13 @@ export async function GET(req: NextRequest) {
             .maybeSingle()
         : Promise.resolve({ data: null }),
     ]);
+
+    const settingsRows = Array.isArray(appSettingsRes?.data) ? appSettingsRes.data : [];
+    const rawThemeSetting = settingsRows.find((r: any) => r.id === MANIFEST_THEME_SETTING_ID)?.settings;
+    const rawWaSetting = settingsRows.find((r: any) => r.id === WHATSAPP_TEMPLATES_SETTING_ID)?.settings;
+
+    const manifestThemeSettings = sanitizeManifestThemeSettings(rawThemeSetting);
+    const whatsappTemplates = sanitizeWhatsAppTemplates(rawWaSetting);
 
     const typeHhModeMap = new Map<string, HhCalcMode>();
     for (const t of manifestTypes || []) {
@@ -347,6 +370,8 @@ export async function GET(req: NextRequest) {
         auth_user: authUserPayload,
         today_dhaka: todayDhaka,
         target_date: targetDate,
+        manifest_theme_settings: manifestThemeSettings,
+        whatsapp_templates: whatsappTemplates,
         sites: sites || [],
         distribution_points: dps || [],
         products: products || [],
@@ -392,7 +417,65 @@ export async function POST(req: NextRequest) {
     const { action, payload } = body;
     const supabase = getGdtAdminSupabase();
 
-    // ১. Shared DP + Date ড্রাফট সেভ (একটি বা একাধিক DP একসাথে)
+    // ০এ. গ্লোবাল ম্যানিফেস্ট কার্ড থিম সেটিংস সেভ
+    if (action === 'save_manifest_theme_settings') {
+      if (!auth.isSuperAdmin) {
+        return NextResponse.json(
+          { error: 'Only Admin / Super Admin accounts can change global card theme settings.' },
+          { status: 403 }
+        );
+      }
+
+      const cleanSettings = sanitizeManifestThemeSettings(payload);
+      const { error: upsertErr } = await supabase
+        .from('app_settings')
+        .upsert(
+          {
+            id: MANIFEST_THEME_SETTING_ID,
+            settings: cleanSettings,
+          },
+          { onConflict: 'id' }
+        );
+
+      if (upsertErr) throw upsertErr;
+
+      return NextResponse.json({
+        ok: true,
+        manifest_theme_settings: cleanSettings,
+        message: 'Manifest card theme saved globally for both report pages!',
+      });
+    }
+
+    // ০বি. গ্লোবাল ডায়নামিক WhatsApp টেমপ্লেট সেভ (উভয় পেজে কাজ করবে)
+    if (action === 'save_whatsapp_templates') {
+      if (!auth.isSuperAdmin) {
+        return NextResponse.json(
+          { error: 'Only Admin / Super Admin accounts can edit WhatsApp copy templates.' },
+          { status: 403 }
+        );
+      }
+
+      const cleanTemplates = sanitizeWhatsAppTemplates(payload);
+      const { error: upsertErr } = await supabase
+        .from('app_settings')
+        .upsert(
+          {
+            id: WHATSAPP_TEMPLATES_SETTING_ID,
+            settings: { templates: cleanTemplates },
+          },
+          { onConflict: 'id' }
+        );
+
+      if (upsertErr) throw upsertErr;
+
+      return NextResponse.json({
+        ok: true,
+        whatsapp_templates: cleanTemplates,
+        message: 'WhatsApp copy templates saved globally for both report pages!',
+      });
+    }
+
+    // ১. Shared DP + Date ড্রাফট সেভ
     if (action === 'save_draft') {
       const reportDate = String(payload?.report_date || '').split('T')[0].trim();
       if (!/^\d{4}-\d{2}-\d{2}$/.test(reportDate)) {
@@ -456,7 +539,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ২. Shared DP + Date ড্রাফট ডিলিট (Discard Draft)
+    // ২. Shared DP + Date ড্রাফট ডিলিট
     if (action === 'delete_draft') {
       const reportDate = String(payload?.report_date || '').split('T')[0].trim();
       const dpIds: string[] = Array.isArray(payload?.distribution_point_ids)
@@ -495,7 +578,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৩. Auto-Fetch Jobs (শুধুমাত্র অ্যাডমিন/সুপার অ্যাডমিন)
+    // ৩. Auto-Fetch Jobs
     if (action === 'trigger_auto_fetch') {
       if (!auth.isSuperAdmin) {
         return NextResponse.json(
@@ -595,7 +678,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৪. Same-Day Duplicate Check (অনুমোদিত DP-তে সীমাবদ্ধ)
+    // ৪. Same-Day Duplicate Check
     if (action === 'check_same_day_duplicates') {
       const { distribution_date, dp_ids, exclude_distribution_id } = payload || {};
       if (!distribution_date || !Array.isArray(dp_ids) || dp_ids.length === 0) {
@@ -702,7 +785,6 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // সফল সাবমিশনের পর ওই DP + তারিখের ড্রাফট স্বয়ংক্রিয়ভাবে মুছে ফেলা
       try {
         const uniqueDpIds = Array.from(new Set(submittedDpIds));
         const cleanDate = String(distribution_date).split('T')[0];
@@ -714,7 +796,7 @@ export async function POST(req: NextRequest) {
             .in('distribution_point_id', uniqueDpIds);
         }
       } catch {
-        // ড্রাফট ক্লিনআপ এরর কখনো মূল সফল সাবমিশন আটকাবে না
+        // ignore draft cleanup error
       }
 
       const createdCount = Number(rpcRes?.created_count || 0);
@@ -746,7 +828,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৬. Atomic Edit Existing Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
+    // ৬. Atomic Edit Existing Transaction
     if (action === 'edit_distribution') {
       const { distribution_id, distribution_date, remarks, client_request_id, items } =
         payload || {};
@@ -811,7 +893,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ৭. Atomic Delete / Revert Transaction (সার্ভার-ভেরিফাইড DP পারমিশন)
+    // ৭. Atomic Delete / Revert Transaction
     if (action === 'delete_distribution') {
       const { distribution_id } = payload || {};
       if (!distribution_id) {

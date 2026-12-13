@@ -2,27 +2,47 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
+import { exportStyledExcelWorkbook } from '@/lib/styledExcel';
 import {
-  StyledExcelColumn,
-  exportStyledExcelWorkbook,
-} from '@/lib/styledExcel';
+  WarehouseExportColumn,
+  exportWarehouseExcel,
+  exportWarehousePdf,
+} from '@/lib/warehouseExport';
+import {
+  WarehouseAnimationsStyle,
+  WarehouseLaserButton,
+  WarehouseMutationPayload,
+  WarehouseMutationSuccessModal,
+  WarehouseSuccessModal,
+  WarehouseSuccessPayload,
+} from '../components/WarehouseActionKit';
+import WarehouseProductBuilder, {
+  BuilderAvailableItem,
+  BuilderBagItem,
+} from '../components/WarehouseProductBuilder';
 import {
   ArrowLeft,
+  Building2,
   CheckCircle2,
   Download,
   Edit3,
   FileSpreadsheet,
   FileText,
+  KeyRound,
+  Layers,
   Loader2,
+  Lock,
   PackagePlus,
-  Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  ShieldCheck,
+  Sparkles,
   Trash2,
+  Unlock,
   Upload,
+  Users,
   X,
   XCircle,
 } from 'lucide-react';
@@ -48,23 +68,23 @@ interface PartnerLite {
   type: string | null;
 }
 
-interface BagItem extends ProductLite {
-  product_id: string;
-  qty: number | '';
-}
-
 interface EntryTxn {
   id: string;
+  archive_id?: string;
   warehouse_id: string;
   product_id: string;
   partner_id: string | null;
   quantity: number;
+  balance_after?: number | null;
+  status?: 'Completed' | 'Cancelled' | string;
   reference_no: string | null;
   remarks: string | null;
   created_at: string;
   created_by_email?: string | null;
   updated_at?: string | null;
   updated_by_email?: string | null;
+  cancelled_at?: string | null;
+  cancelled_by_email?: string | null;
   warehouses?: { name: string; code: string | null } | null;
   products?: {
     name: string;
@@ -77,6 +97,30 @@ interface EntryTxn {
 
 const NO_SPINNER_CLS =
   '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
+
+const CONFIRM_ROW_TINTS = [
+  'bg-emerald-50/80 border-l-emerald-500',
+  'bg-sky-50/80 border-l-sky-500',
+  'bg-amber-50/80 border-l-amber-500',
+  'bg-violet-50/80 border-l-violet-500',
+  'bg-cyan-50/80 border-l-cyan-500',
+  'bg-pink-50/80 border-l-pink-500',
+];
+
+const PRIMARY_SOURCE_OPTIONS = [
+  {
+    key: 'DONOR_PARTNER',
+    label: 'Donor / Partner',
+    activeCls:
+      'bg-gradient-to-r from-emerald-600 to-teal-600 text-white border-emerald-600 shadow-sm',
+  },
+  {
+    key: 'CONTINGENCY',
+    label: 'Contingency Stock',
+    activeCls:
+      'bg-gradient-to-r from-amber-500 to-orange-500 text-white border-amber-500 shadow-sm',
+  },
+] as const;
 
 function preventArrowStep(e: React.KeyboardEvent<HTMLInputElement>) {
   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();
@@ -161,25 +205,31 @@ export default function BulkEntryPage() {
   const [bulkRefNo, setBulkRefNo] = useState<string>('');
   const [bulkRemarks, setBulkRemarks] = useState<string>('');
 
+  // Master Password Protection for "Initial Bulk Entry"
+  const [initialBulkMasterPwd, setInitialBulkMasterPwd] = useState<string>('');
+  const [initialPwdModalOpen, setInitialPwdModalOpen] = useState<boolean>(false);
+  const [initialPwdInput, setInitialPwdInput] = useState<string>('');
+  const [initialPwdError, setInitialPwdError] = useState<string>('');
+  const [verifyingInitialPwd, setVerifyingInitialPwd] = useState<boolean>(false);
+
   // Builder States
-  const [bagItems, setBagItems] = useState<BagItem[]>([]);
+  const [bagItems, setBagItems] = useState<BuilderBagItem[]>([]);
   const [productSearch, setProductSearch] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
-  // Confirm & Success Popups (Idempotency Key bound to confirmation)
+  // Confirm, Graphical Success & Edit/Cancel Mutation Popups
   const [confirmSaveOpen, setConfirmSaveOpen] = useState<boolean>(false);
   const [pendingClientReqId, setPendingClientReqId] = useState<string>('');
-  const [successPopup, setSuccessPopup] = useState<{
-    warehouseName: string;
-    itemCount: number;
-    totalQty: number;
-    dateStr: string;
-  } | null>(null);
+  const [successPopup, setSuccessPopup] = useState<WarehouseSuccessPayload | null>(null);
+  const [mutationPopup, setMutationPopup] = useState<WarehouseMutationPayload | null>(null);
 
   // History Table Filters
   const [searchTable, setSearchTable] = useState<string>('');
   const [historyWhFilter, setHistoryWhFilter] = useState<string>('ALL');
   const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<'ALL' | 'Completed' | 'Cancelled'>(
+    'ALL'
+  );
   const [exportingExcel, setExportingExcel] = useState<boolean>(false);
 
   // Pagination States
@@ -200,7 +250,7 @@ export default function BulkEntryPage() {
 
   // Excel Bulk Upload States
   const [isExcelPreviewOpen, setIsExcelPreviewOpen] = useState<boolean>(false);
-  const [excelPreviewData, setExcelPreviewData] = useState<BagItem[]>([]);
+  const [excelPreviewData, setExcelPreviewData] = useState<BuilderBagItem[]>([]);
   const [invalidExcelRows, setInvalidExcelRows] = useState<
     { row: number; code: string; error: string }[]
   >([]);
@@ -237,8 +287,10 @@ export default function BulkEntryPage() {
         setEntryDate((prev) => prev || data.today_gmt6);
       }
 
-      if (allowedWhs.length === 1) {
-        setBulkWarehouseId((prev) => prev || allowedWhs[0].id);
+      if (allowedWhs.length > 0) {
+        setBulkWarehouseId((prev) =>
+          prev && allowedWhs.some((w) => w.id === prev) ? prev : allowedWhs[0].id
+        );
       }
     } catch (err: any) {
       showMessage(err?.message || 'Error loading stock entry module.', 'error');
@@ -255,14 +307,77 @@ export default function BulkEntryPage() {
   useEffect(() => {
     setCurrentPage(1);
     setPageChunk(0);
-  }, [searchTable, historyWhFilter, historyDateFilter]);
+  }, [searchTable, historyWhFilter, historyDateFilter, historyStatusFilter]);
 
-  const handleAddToBag = (product: ProductLite) => {
-    if (bagItems.some((item) => item.product_id === product.id)) {
-      showMessage('Product is already in the Entry Bag.', 'error');
+  const handleClickInitialBulkEntry = () => {
+    if (receiveSourceType === 'BULK_ENTRY') return;
+    if (initialBulkMasterPwd) {
+      setReceiveSourceType('BULK_ENTRY');
+      setBulkPartnerId('');
       return;
     }
-    setBagItems((prev) => [...prev, { ...product, product_id: product.id, qty: '' }]);
+    setInitialPwdInput('');
+    setInitialPwdError('');
+    setInitialPwdModalOpen(true);
+  };
+
+  const handleVerifyInitialBulkPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanPwd = initialPwdInput.trim();
+    if (!cleanPwd) {
+      setInitialPwdError('Please enter the Common Master Password.');
+      return;
+    }
+
+    setVerifyingInitialPwd(true);
+    setInitialPwdError('');
+    try {
+      const headers = buildAuthHeaders();
+      const res = await fetch('/api/warehouse/entry', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          action: 'verify_initial_bulk_password',
+          masterPassword: cleanPwd,
+        }),
+      });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        setInitialPwdError(data.error || 'Incorrect Common Master Password!');
+        return;
+      }
+
+      setInitialBulkMasterPwd(cleanPwd);
+      setReceiveSourceType('BULK_ENTRY');
+      setBulkPartnerId('');
+      setInitialPwdModalOpen(false);
+      setInitialPwdInput('');
+      showMessage('Initial Bulk Entry unlocked for Admin.', 'success');
+    } catch (err: any) {
+      setInitialPwdError(err?.message || 'Verification failed.');
+    } finally {
+      setVerifyingInitialPwd(false);
+    }
+  };
+
+  const handleAddToBag = (item: BuilderAvailableItem) => {
+    if (bagItems.some((b) => b.product_id === item.product_id)) return;
+    setBagItems((prev) => [
+      ...prev,
+      {
+        product_id: item.product_id,
+        name: item.name,
+        code: item.code,
+        unit_type: item.unit_type,
+        product_type: item.product_type,
+        qty: '',
+      },
+    ]);
   };
 
   const handleRemoveFromBag = (productId: string) => {
@@ -279,20 +394,6 @@ export default function BulkEntryPage() {
     );
   };
 
-  const handleDragStart = (e: React.DragEvent, product: ProductLite) => {
-    e.dataTransfer.setData('text/plain', JSON.stringify(product));
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    try {
-      const product = JSON.parse(e.dataTransfer.getData('text/plain'));
-      if (product?.id) handleAddToBag(product);
-    } catch {
-      // ignore invalid drag payload
-    }
-  };
-
   const handleInitiateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!entryDate) {
@@ -301,6 +402,16 @@ export default function BulkEntryPage() {
     }
     if (!bulkWarehouseId || bagItems.length === 0) {
       showMessage('Please select a receiving warehouse and add at least one product.', 'error');
+      return;
+    }
+    if (receiveSourceType === 'DONOR_PARTNER' && !bulkPartnerId) {
+      showMessage('Please select a Donor / Partner before saving stock.', 'error');
+      return;
+    }
+    if (receiveSourceType === 'BULK_ENTRY' && !initialBulkMasterPwd) {
+      setInitialPwdInput('');
+      setInitialPwdError('');
+      setInitialPwdModalOpen(true);
       return;
     }
     const invalidItems = bagItems.filter((i) => !i.qty || Number(i.qty) <= 0);
@@ -323,11 +434,12 @@ export default function BulkEntryPage() {
         cache: 'no-store',
         body: JSON.stringify({
           action: 'create',
+          masterPassword: receiveSourceType === 'BULK_ENTRY' ? initialBulkMasterPwd : undefined,
           payload: {
             client_request_id: pendingClientReqId || generateClientRequestId(),
             entry_date: entryDate,
             source_type: receiveSourceType,
-            partner_id: receiveSourceType === 'DONOR_PARTNER' ? bulkPartnerId || null : null,
+            partner_id: receiveSourceType === 'DONOR_PARTNER' ? bulkPartnerId : null,
             warehouse_id: bulkWarehouseId,
             reference_no: bulkRefNo.trim() || null,
             remarks: bulkRemarks.trim() || null,
@@ -349,20 +461,57 @@ export default function BulkEntryPage() {
 
       const whName =
         warehouses.find((w) => w.id === bulkWarehouseId)?.name || 'Selected Warehouse';
+      const partnerName = partners.find((p) => p.id === bulkPartnerId)?.name;
+      const sourceLabel =
+        receiveSourceType === 'DONOR_PARTNER'
+          ? partnerName || 'Donor / Partner'
+          : receiveSourceType === 'CONTINGENCY'
+          ? 'Contingency Stock'
+          : 'Initial Bulk Entry (Admin)';
+
+      const finalStocksMap: Record<string, number> =
+        data?.final_stocks && typeof data.final_stocks === 'object' ? data.final_stocks : {};
+
       const totalQty = bagItems.reduce((s, i) => s + (Number(i.qty) || 0), 0);
+      const snapshotItems = bagItems.map((i) => ({
+        id: i.product_id,
+        name: i.name,
+        code: i.code,
+        qty: Number(i.qty) || 0,
+        unit: i.unit_type,
+        productType: i.product_type,
+        finalStock:
+          typeof finalStocksMap[i.product_id] === 'number'
+            ? finalStocksMap[i.product_id]
+            : null,
+      }));
+      const refSnapshot = bulkRefNo.trim() || null;
 
       setConfirmSaveOpen(false);
       setSuccessPopup({
-        warehouseName: whName,
-        itemCount: bagItems.length,
-        totalQty,
+        mode: 'entry',
+        title: 'Stock Added to Warehouse!',
+        subtitle: `Successfully recorded ${snapshotItems.length} product(s) atomically into inventory.`,
         dateStr: formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`),
+        referenceNo: refSnapshot,
+        fromLabel: sourceLabel,
+        fromCaption: 'Received From (Source)',
+        toLabel: whName,
+        toCaption: 'Target Warehouse',
+        totalQty,
+        qtySign: '+',
+        items: snapshotItems,
       });
 
       setBagItems([]);
       setBulkRemarks('');
       setBulkRefNo('');
       setPendingClientReqId('');
+
+      if (receiveSourceType === 'BULK_ENTRY') {
+        setInitialBulkMasterPwd('');
+        setReceiveSourceType('DONOR_PARTNER');
+      }
 
       await fetchEntryData();
     } catch (err: any) {
@@ -396,7 +545,7 @@ export default function BulkEntryPage() {
     ]);
   };
 
-  // Smart Excel Reader (supports both Styled Template and plain Excel)
+  // Smart Excel Reader
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -427,7 +576,7 @@ export default function BulkEntryPage() {
           (h) => h === 'quantity' || h === 'qty' || h.includes('quantity')
         );
 
-        const validItems: BagItem[] = [];
+        const validItems: BuilderBagItem[] = [];
         const invalidItems: { row: number; code: string; error: string }[] = [];
 
         matrix.slice(startIdx + 1).forEach((row, idx) => {
@@ -453,7 +602,14 @@ export default function BulkEntryPage() {
             (p) => String(p.code || '').trim().toLowerCase() === codeStr.toLowerCase()
           );
           if (product) {
-            validItems.push({ ...product, product_id: product.id, qty });
+            validItems.push({
+              product_id: product.id,
+              name: product.name,
+              code: product.code,
+              unit_type: product.unit_type,
+              product_type: product.product_type,
+              qty,
+            });
           } else {
             invalidItems.push({
               row: excelRowNum,
@@ -495,6 +651,7 @@ export default function BulkEntryPage() {
   };
 
   const openEditModal = (txn: EntryTxn) => {
+    if (txn.status === 'Cancelled') return;
     setEditingTxn(txn);
     setEditQty(txn.quantity);
     setEditRemarks(txn.remarks || '');
@@ -504,7 +661,7 @@ export default function BulkEntryPage() {
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTxn) return;
+    if (!editingTxn || editingTxn.status === 'Cancelled') return;
     const newQty = Math.floor(Number(editQty));
     if (isNaN(newQty) || newQty <= 0) {
       showMessage('Please enter a valid quantity greater than 0.', 'error');
@@ -535,8 +692,35 @@ export default function BulkEntryPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update transaction.');
 
-      showMessage(data.message || 'Entry updated atomically.', 'success');
+      const oldQty = Number(data.old_quantity ?? editingTxn.quantity) || 0;
+      const delta = Number(data.delta ?? newQty - oldQty);
+      const finalBal = typeof data.balance_after === 'number' ? data.balance_after : null;
+
       setIsEditModalOpen(false);
+      setMutationPopup({
+        action: 'edit',
+        module: 'entry',
+        title: 'Stock Entry Updated!',
+        subtitle: 'Entry quantity and warehouse stock balance have been recalculated atomically.',
+        txnCode: `TXN-${editingTxn.id.split('-')[0].toUpperCase()}`,
+        warehouseName: editingTxn.warehouses?.name || 'Warehouse',
+        dateStr: formatGmt6DisplayDate(editingTxn.created_at),
+        changes: [
+          {
+            itemName: editingTxn.products?.name || 'Product',
+            itemCode: editingTxn.products?.code || null,
+            unit: editingTxn.products?.unit_type || 'pcs',
+            oldQty,
+            newQty,
+            stockDeltaSign: delta > 0 ? '+' : delta < 0 ? '-' : '',
+            stockDeltaVal: Math.abs(delta),
+            finalStock: finalBal,
+          },
+        ],
+        remarksBefore: editingTxn.remarks,
+        remarksAfter: editRemarks.trim() || null,
+      });
+
       await fetchEntryData();
     } catch (err: any) {
       showMessage(err?.message || 'Failed to edit entry.', 'error');
@@ -546,7 +730,7 @@ export default function BulkEntryPage() {
   };
 
   const confirmRevertTransaction = async () => {
-    if (!txnToRevert) return;
+    if (!txnToRevert || txnToRevert.status === 'Cancelled') return;
     setIsSavingEdit(true);
     try {
       const headers = buildAuthHeaders();
@@ -566,9 +750,35 @@ export default function BulkEntryPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to revert transaction.');
 
-      showMessage(data.message || 'Entry deleted and stock reverted safely.', 'success');
+      const revertedQty = Number(data.reverted_quantity ?? txnToRevert.quantity) || 0;
+      const finalBal = typeof data.balance_after === 'number' ? data.balance_after : null;
+      const snapTxn = txnToRevert;
+
       setRevertModalOpen(false);
       setTxnToRevert(null);
+      setMutationPopup({
+        action: 'cancel',
+        module: 'entry',
+        title: 'Entry Cancelled & Stock Reverted!',
+        subtitle:
+          'Record archived for future reference and warehouse inventory has been adjusted safely.',
+        txnCode: `TXN-${snapTxn.id.split('-')[0].toUpperCase()}`,
+        warehouseName: snapTxn.warehouses?.name || 'Warehouse',
+        dateStr: formatGmt6DisplayDate(snapTxn.created_at),
+        changes: [
+          {
+            itemName: snapTxn.products?.name || 'Product',
+            itemCode: snapTxn.products?.code || null,
+            unit: snapTxn.products?.unit_type || 'pcs',
+            oldQty: revertedQty,
+            newQty: 0,
+            stockDeltaSign: '-',
+            stockDeltaVal: revertedQty,
+            finalStock: finalBal,
+          },
+        ],
+      });
+
       await fetchEntryData();
     } catch (err: any) {
       showMessage(err?.message || 'Revert failed.', 'error');
@@ -578,21 +788,31 @@ export default function BulkEntryPage() {
   };
 
   // --- FILTERING & PAGINATION ---
-  const filteredProducts = useMemo(() => {
+  const filteredAvailableItems: BuilderAvailableItem[] = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        String(p.code || '').toLowerCase().includes(q) ||
-        String(p.product_type || '').toLowerCase().includes(q)
-    );
+    const list = !q
+      ? products
+      : products.filter(
+          (p) =>
+            p.name.toLowerCase().includes(q) ||
+            String(p.code || '').toLowerCase().includes(q) ||
+            String(p.product_type || '').toLowerCase().includes(q)
+        );
+    return list.map((p) => ({
+      id: p.id,
+      product_id: p.id,
+      name: p.name,
+      code: p.code,
+      unit_type: p.unit_type,
+      product_type: p.product_type,
+    }));
   }, [products, productSearch]);
 
   const filteredTransactions = useMemo(() => {
     const q = searchTable.trim().toLowerCase();
     return transactions.filter((t) => {
       const txnId = `txn-${t.id.split('-')[0]}`.toLowerCase();
+      const statusNorm = t.status === 'Cancelled' ? 'Cancelled' : 'Completed';
       const searchMatch =
         !q ||
         txnId.includes(q) ||
@@ -604,9 +824,24 @@ export default function BulkEntryPage() {
 
       const whMatch = historyWhFilter === 'ALL' || t.warehouse_id === historyWhFilter;
       const dateMatch = !historyDateFilter || toGmt6DateKey(t.created_at) === historyDateFilter;
-      return searchMatch && whMatch && dateMatch;
+      const statusMatch = historyStatusFilter === 'ALL' || statusNorm === historyStatusFilter;
+      return searchMatch && whMatch && dateMatch && statusMatch;
     });
-  }, [transactions, searchTable, historyWhFilter, historyDateFilter]);
+  }, [transactions, searchTable, historyWhFilter, historyDateFilter, historyStatusFilter]);
+
+  const cancelledCountInView = useMemo(
+    () => filteredTransactions.filter((t) => t.status === 'Cancelled').length,
+    [filteredTransactions]
+  );
+
+  const filteredTotalQty = useMemo(
+    () =>
+      filteredTransactions.reduce(
+        (sum, t) => sum + (t.status === 'Cancelled' ? 0 : Number(t.quantity) || 0),
+        0
+      ),
+    [filteredTransactions]
+  );
 
   const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage);
   const currentChunkStartPage = pageChunk * 5 + 1;
@@ -644,67 +879,89 @@ export default function BulkEntryPage() {
     }
   };
 
-  // --- STYLED EXCEL & PDF EXPORTS ---
+  // --- STANDARDIZED EXCEL & PDF EXPORT CONFIG ---
+  const buildEntryExportConfig = () => {
+    const hasCancelled = filteredTransactions.some((t) => t.status === 'Cancelled');
+
+    const columns: WarehouseExportColumn[] = [
+      { key: 'sl', header: 'SL', width: 6, align: 'center', pdfWidth: 8 },
+      { key: 'date', header: 'Date', width: 13, type: 'date', pdfWidth: 18 },
+      { key: 'time', header: 'Time', width: 12, type: 'time', pdfWidth: 15 },
+      { key: 'txn_id', header: 'TXN ID', width: 15, type: 'code', pdfWidth: 21 },
+      { key: 'ref_no', header: 'PO / Ref', width: 14, align: 'center', includeInPdf: false },
+      { key: 'warehouse', header: 'Warehouse', width: 24, align: 'left', pdfWidth: 34 },
+      { key: 'item_code', header: 'Item Code', width: 13, type: 'code', pdfWidth: 17 },
+      { key: 'item_name', header: 'Item Name', width: 30, align: 'left', pdfWidth: 42 },
+      { key: 'sign', header: 'Sign', width: 7, type: 'sign', pdfWidth: 9 },
+      { key: 'qty', header: 'Added Qty', width: 13, type: 'number', sumTotal: true, pdfWidth: 16 },
+      ...(hasCancelled
+        ? [
+            {
+              key: 'cancelled_qty',
+              header: 'Cancelled Qty',
+              width: 14,
+              type: 'number' as const,
+              sumTotal: true,
+              pdfWidth: 17,
+            },
+          ]
+        : []),
+      { key: 'unit', header: 'Unit', width: 9, align: 'center', pdfWidth: 12 },
+      { key: 'final_stock', header: 'Final Stock', width: 13, type: 'number', pdfWidth: 17 },
+      { key: 'status', header: 'Status', width: 12, type: 'status', pdfWidth: 16 },
+      { key: 'remarks', header: 'Source / Remarks', width: 28, align: 'left' },
+      { key: 'logged_by', header: 'Logged By', width: 22, align: 'left', includeInPdf: false },
+    ];
+
+    const rows = filteredTransactions.map((t, idx) => {
+      const isCancelled = t.status === 'Cancelled';
+      const sourcePrefix = t.partners?.name ? `[${t.partners.name}] ` : '';
+      const cancelNote =
+        isCancelled && t.cancelled_by_email ? ` (Cancelled by: ${t.cancelled_by_email})` : '';
+      return {
+        sl: idx + 1,
+        date: t.created_at,
+        time: t.created_at,
+        txn_id: `TXN-${t.id.split('-')[0].toUpperCase()}`,
+        ref_no: t.reference_no || '-',
+        warehouse: t.warehouses?.name || 'Unknown',
+        item_code: t.products?.code || '-',
+        item_name: t.products?.name || 'Unknown',
+        sign: isCancelled ? '-' : '+',
+        qty: isCancelled ? '' : t.quantity,
+        cancelled_qty: isCancelled ? t.quantity : '',
+        unit: t.products?.unit_type || 'pcs',
+        final_stock: typeof t.balance_after === 'number' ? t.balance_after : '',
+        status: isCancelled ? 'Cancelled' : 'Completed',
+        remarks: `${sourcePrefix}${t.remarks || '-'}${cancelNote}`,
+        logged_by: t.created_by_email || 'System',
+      };
+    });
+
+    const whLabel =
+      historyWhFilter === 'ALL'
+        ? 'All Assigned Warehouses'
+        : warehouses.find((w) => w.id === historyWhFilter)?.name || 'Selected WH';
+
+    return {
+      fileNameBase: 'Warehouse_Stock_Entry_Report',
+      sheetName: 'Stock Entry Audit',
+      title: 'Warehouse Direct Stock Entry (Bulk) — Audit Report',
+      subtitle: `Warehouse: ${whLabel}  |  Status: ${historyStatusFilter}  |  Date Filter: ${
+        historyDateFilter || 'All Dates'
+      }  |  Records: ${rows.length}`,
+      accentArgb: 'FF059669',
+      pdfHeaderRgb: [5, 150, 105] as [number, number, number],
+      columns,
+      rows,
+    };
+  };
+
   const handleExportExcel = async () => {
     if (filteredTransactions.length === 0) return;
     setExportingExcel(true);
     try {
-      const cols: StyledExcelColumn[] = [
-        { key: 'sl', header: 'SL', width: 7, align: 'center' },
-        { key: 'date', header: 'Entry Date (GMT+6)', width: 16, align: 'center' },
-        { key: 'txn_id', header: 'System TXN ID', width: 16, align: 'center' },
-        { key: 'ref_no', header: 'PO / Ref No', width: 16, align: 'center' },
-        { key: 'warehouse', header: 'Target Warehouse', width: 26, align: 'left' },
-        { key: 'prod_code', header: 'Product Code', width: 15, align: 'center' },
-        { key: 'product', header: 'Product Name', width: 32, align: 'left' },
-        { key: 'qty', header: 'Quantity Added (IN)', width: 16, align: 'right', numFmt: '#,##0' },
-        { key: 'unit', header: 'Unit', width: 10, align: 'center' },
-        { key: 'remarks', header: 'Source / Remarks', width: 30, align: 'left' },
-        { key: 'logged_by', header: 'Logged By', width: 24, align: 'left' },
-      ];
-
-      const firstDataRow = 5;
-      const rows = filteredTransactions.map((t, idx) => ({
-        sl: idx + 1,
-        date: formatGmt6DisplayDate(t.created_at),
-        txn_id: `TXN-${t.id.split('-')[0].toUpperCase()}`,
-        ref_no: t.reference_no || '-',
-        warehouse: t.warehouses?.name || 'Unknown',
-        prod_code: t.products?.code || '-',
-        product: t.products?.name || 'Unknown',
-        qty: t.quantity,
-        unit: t.products?.unit_type || 'pcs',
-        remarks: t.remarks || '-',
-        logged_by: t.created_by_email || 'System',
-      }));
-      const lastRow = firstDataRow + rows.length - 1;
-
-      await exportStyledExcelWorkbook(`Bulk_Entry_Report_${getTodayGmt6()}.xlsx`, [
-        {
-          sheetName: 'Bulk Stock Entries',
-          title: 'Warehouse Direct Stock Entry (Bulk) — Audit Report',
-          subtitle: `Filter: ${
-            historyWhFilter === 'ALL'
-              ? 'All Assigned Warehouses'
-              : warehouses.find((w) => w.id === historyWhFilter)?.name || 'Selected WH'
-          }  |  Date Filter: ${historyDateFilter || 'All Dates'}  |  Records: ${rows.length}`,
-          columns: cols,
-          rows,
-          totalsRow: {
-            sl: '',
-            date: 'GRAND TOTAL',
-            txn_id: `${rows.length} Entries`,
-            ref_no: '',
-            warehouse: '',
-            prod_code: '',
-            product: '',
-            qty: { formula: `SUM(H${firstDataRow}:H${lastRow})` },
-            unit: '',
-            remarks: '',
-            logged_by: '',
-          },
-        },
-      ]);
+      await exportWarehouseExcel(buildEntryExportConfig());
     } finally {
       setExportingExcel(false);
     }
@@ -712,48 +969,7 @@ export default function BulkEntryPage() {
 
   const handleExportPDF = () => {
     if (filteredTransactions.length === 0) return;
-    const doc = new jsPDF('landscape');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(14);
-    doc.setTextColor(15, 23, 42);
-    doc.text('Direct Stock Entry (Bulk) — History Report', 14, 15);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9);
-    doc.setTextColor(100, 116, 139);
-    doc.text(
-      `Records: ${filteredTransactions.length} | Date Filter: ${
-        historyDateFilter || 'All Dates'
-      } | Generated (GMT+6): ${formatGmt6DisplayDate(new Date().toISOString())}`,
-      14,
-      21
-    );
-
-    const tableRows = filteredTransactions.map((t, idx) => [
-      idx + 1,
-      `${formatGmt6DisplayDate(t.created_at)}\nTXN-${t.id.split('-')[0].toUpperCase()}`,
-      t.warehouses?.name || 'Unknown',
-      `${t.products?.name || 'Unknown'}\n[${t.products?.code || '-'}]`,
-      `+${t.quantity.toLocaleString()} ${t.products?.unit_type || ''}`,
-      t.remarks || '-',
-      t.created_by_email || 'System',
-    ]);
-
-    autoTable(doc, {
-      head: [
-        ['SL', 'Date & TXN', 'Warehouse', 'Product', 'Qty (IN)', 'Source / Remarks', 'Logged By'],
-      ],
-      body: tableRows,
-      startY: 26,
-      theme: 'grid',
-      styles: { fontSize: 7.5, cellPadding: 2.5, overflow: 'linebreak', textColor: [15, 23, 42] },
-      headStyles: { fillColor: [5, 150, 105], textColor: [255, 255, 255], fontStyle: 'bold' },
-      columnStyles: {
-        0: { halign: 'center', cellWidth: 12 },
-        4: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105] },
-      },
-    });
-    doc.save(`Bulk_Entry_Report_${getTodayGmt6()}.pdf`);
+    exportWarehousePdf(buildEntryExportConfig());
   };
 
   const bagTotalQty = useMemo(
@@ -761,16 +977,14 @@ export default function BulkEntryPage() {
     [bagItems]
   );
 
-  const filteredTotalQty = useMemo(
-    () => filteredTransactions.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0),
-    [filteredTransactions]
-  );
-
   const selectedWhObj = warehouses.find((w) => w.id === bulkWarehouseId);
   const selectedPartnerObj = partners.find((p) => p.id === bulkPartnerId);
+  const isInitialBulkSelected = receiveSourceType === 'BULK_ENTRY';
 
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      <WarehouseAnimationsStyle />
+
       {/* Floating Gradient Toast */}
       {msg.text && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
@@ -874,276 +1088,200 @@ export default function BulkEntryPage() {
           </div>
         ) : (
           <>
-            {/* Spacious 2-Row Settings Card (Zero Date Picker Congestion) */}
-            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-              {/* Row 1: Receiving Warehouse + Spacious SportyDatePicker */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
-                <div className="lg:col-span-7">
-                  <label className="block text-[10.5px] font-black text-emerald-700 uppercase tracking-wider mb-1.5">
-                    Receiving Warehouse *
-                  </label>
-                  <select
-                    value={bulkWarehouseId}
-                    onChange={(e) => setBulkWarehouseId(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-emerald-50/40 border-2 border-emerald-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-black outline-none focus:border-emerald-600 focus:bg-white cursor-pointer h-[48px]"
-                  >
-                    {warehouses.length > 1 && <option value="">-- Select Destination --</option>}
-                    {warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.code ? `[${w.code}] ` : ''}
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="lg:col-span-5">
-                  <SportyDatePicker
-                    label="Entry Date (GMT+6)"
-                    value={entryDate}
-                    onChange={setEntryDate}
-                    align="right"
-                    required
-                  />
-                </div>
-              </div>
-
-              {/* Row 2: Source Type + Partner */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
-                <div>
-                  <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
-                    Source Type
-                  </label>
-                  <select
-                    value={receiveSourceType}
-                    onChange={(e) => {
-                      setReceiveSourceType(e.target.value);
-                      setBulkPartnerId('');
-                    }}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white cursor-pointer"
-                  >
-                    <option value="DONOR_PARTNER">Donor / Partner</option>
-                    <option value="CONTINGENCY">Contingency Stock</option>
-                    <option value="BULK_ENTRY">Initial Bulk Entry</option>
-                  </select>
-                </div>
-
-                {receiveSourceType === 'DONOR_PARTNER' ? (
-                  <div className="animate-in fade-in">
-                    <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
-                      Select Partner
-                    </label>
-                    <select
-                      value={bulkPartnerId}
-                      onChange={(e) => setBulkPartnerId(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-slate-300 rounded-2xl text-xs sm:text-sm text-slate-900 font-bold outline-none focus:border-emerald-500 focus:bg-white cursor-pointer"
-                    >
-                      <option value="">-- Internal / Direct --</option>
-                      {partners.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
+            {/* INTERACTIVE SPORTY TOP SETTINGS CARD (NO overflow-hidden SO FULL CALENDAR DISPLAYS) */}
+            <div className="relative z-20 rounded-3xl p-[2px] bg-gradient-to-r from-emerald-400 via-cyan-400 to-indigo-500 wh-flow-border shadow-md">
+              <div className="rounded-[22px] bg-gradient-to-br from-emerald-50/75 via-white to-sky-50/75">
+                <div className="rounded-t-[22px] px-4 sm:px-5 py-2.5 bg-gradient-to-r from-slate-900 via-emerald-950 to-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-black tracking-wide">
+                    <Sparkles size={14} className="text-amber-300" />
+                    <span>Inbound Stock Receipt Setup</span>
                   </div>
-                ) : (
-                  <div className="flex items-end">
-                    <div className="w-full px-3.5 py-2.5 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-xs font-bold text-slate-500">
-                      {receiveSourceType === 'CONTINGENCY'
-                        ? 'Recording direct receipt from Contingency Stock reserve.'
-                        : 'Recording initial / opening bulk warehouse stock balance.'}
+                  <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-bold">
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-200">
+                      {selectedWhObj ? `📍 ${selectedWhObj.name}` : 'Select Target Warehouse'}
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-white/10 border border-white/15 text-amber-200">
+                      {warehouses.length} Assigned WH
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-4 sm:p-5 space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+                    <div className="lg:col-span-7">
+                      <label className="flex items-center gap-1.5 text-[10.5px] font-black text-emerald-800 uppercase tracking-wider mb-1.5">
+                        <Building2 size={13} className="text-emerald-600" />
+                        <span>Receiving Warehouse *</span>
+                      </label>
+                      <select
+                        value={bulkWarehouseId}
+                        onChange={(e) => setBulkWarehouseId(e.target.value)}
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-emerald-300 rounded-2xl text-xs sm:text-sm text-slate-950 font-black outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-200 shadow-2xs cursor-pointer h-[48px] transition-all"
+                      >
+                        {warehouses.length === 0 && <option value="">No Warehouse Available</option>}
+                        {warehouses.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.code ? `[${w.code}] ` : ''}
+                            {w.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="lg:col-span-5">
+                      <SportyDatePicker
+                        label="Entry Date (GMT+6)"
+                        value={entryDate}
+                        onChange={setEntryDate}
+                        align="right"
+                        required
+                      />
                     </div>
                   </div>
-                )}
+
+                  {/* Interactive Source Type Selector + Mandatory Donor / Partner Dropdown */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-3.5 border-t border-emerald-200/70 items-end">
+                    <div className="lg:col-span-7">
+                      <label className="flex items-center justify-between gap-2 text-[10.5px] font-black text-slate-700 uppercase tracking-wider mb-1.5">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Layers size={13} className="text-indigo-600" />
+                          <span>Receipt Source Type</span>
+                        </span>
+                        <span className="text-[9.5px] font-bold text-slate-400 normal-case">
+                          Initial entry is Admin Master Password protected
+                        </span>
+                      </label>
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 p-1.5 rounded-2xl bg-slate-200/70 border border-slate-300/70">
+                        {PRIMARY_SOURCE_OPTIONS.map((opt) => {
+                          const active = receiveSourceType === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => {
+                                setReceiveSourceType(opt.key);
+                                setBulkPartnerId('');
+                              }}
+                              className={`flex-1 py-2 px-3 rounded-xl text-[11px] sm:text-xs font-extrabold border transition-all cursor-pointer whitespace-nowrap ${
+                                active
+                                  ? opt.activeCls
+                                  : 'bg-white/95 text-slate-800 border-slate-200/80 hover:bg-white hover:border-slate-300'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          onClick={handleClickInitialBulkEntry}
+                          title="Admin Only — Requires Common Master Password to enter initial opening stock"
+                          className={`py-2 px-2.5 rounded-xl text-[10.5px] font-bold border transition-all inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap ${
+                            isInitialBulkSelected
+                              ? 'bg-slate-800 text-amber-200 border-amber-400/60 shadow-sm'
+                              : 'bg-slate-100/55 text-slate-400 border-dashed border-slate-300/90 opacity-65 hover:opacity-95 hover:text-slate-600 hover:bg-white/75'
+                          }`}
+                        >
+                          {isInitialBulkSelected ? (
+                            <Unlock size={11} className="text-amber-300 shrink-0" />
+                          ) : (
+                            <Lock size={11} className="text-slate-400 shrink-0" />
+                          )}
+                          <span>Initial Bulk Entry</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="lg:col-span-5">
+                      {receiveSourceType === 'DONOR_PARTNER' ? (
+                        <div className="animate-in fade-in">
+                          <label className="flex items-center justify-between gap-1.5 text-[10.5px] font-black text-slate-700 uppercase tracking-wider mb-1.5">
+                            <span className="inline-flex items-center gap-1.5">
+                              <Users size={13} className="text-teal-600" />
+                              <span>Select Donor / Partner *</span>
+                            </span>
+                            {!bulkPartnerId && (
+                              <span className="text-[9.5px] font-black text-amber-700 normal-case">
+                                Required
+                              </span>
+                            )}
+                          </label>
+                          <select
+                            value={bulkPartnerId}
+                            onChange={(e) => setBulkPartnerId(e.target.value)}
+                            required
+                            className={`w-full px-3.5 py-2.5 rounded-2xl text-xs sm:text-sm font-bold outline-none shadow-2xs cursor-pointer h-[46px] transition-all border-2 ${
+                              !bulkPartnerId
+                                ? 'bg-amber-50/70 border-amber-400 text-slate-800 focus:border-emerald-600 focus:bg-white'
+                                : 'bg-white border-emerald-400 text-slate-950 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100'
+                            }`}
+                          >
+                            <option value="">-- Select Donor / Partner --</option>
+                            {partners.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ) : receiveSourceType === 'CONTINGENCY' ? (
+                        <div className="w-full px-4 py-3 rounded-2xl bg-gradient-to-r from-amber-50 to-orange-50/70 border border-amber-200 text-xs font-bold text-amber-950 flex items-center gap-2 min-h-[46px]">
+                          <Sparkles size={14} className="text-amber-600 shrink-0" />
+                          <span>Recording direct receipt from Contingency Stock reserve.</span>
+                        </div>
+                      ) : (
+                        <div className="w-full px-3.5 py-2.5 rounded-2xl bg-slate-900 text-amber-200 border border-amber-400/50 text-xs font-bold flex items-center justify-between gap-2 min-h-[46px]">
+                          <span className="inline-flex items-center gap-2 min-w-0">
+                            <Unlock size={14} className="text-amber-300 shrink-0" />
+                            <span className="truncate">
+                              Admin Mode: Initial Opening Stock Unlocked
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInitialBulkMasterPwd('');
+                              setReceiveSourceType('DONOR_PARTNER');
+                            }}
+                            className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-black text-white shrink-0 cursor-pointer"
+                          >
+                            Lock
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 
-            {/* 2-Column Interactive Builder */}
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row min-h-[520px] overflow-hidden">
-              {/* Left: Catalog-Ordered Available Products */}
-              <div className="w-full md:w-1/2 flex flex-col border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 min-h-[360px]">
-                <div className="p-4 border-b border-slate-200 bg-white shrink-0">
-                  <div className="flex items-center justify-between mb-2.5">
-                    <h4 className="font-black text-slate-800 text-xs uppercase tracking-wide">
-                      Available Products ({filteredProducts.length})
-                    </h4>
-                    <span className="text-[10px] font-bold text-slate-400">
-                      Drag or click + to add
-                    </span>
-                  </div>
-                  <div className="relative">
-                    <Search
-                      size={14}
-                      className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    />
-                    <input
-                      type="text"
-                      placeholder="Search by name, code or type..."
-                      value={productSearch}
-                      onChange={(e) => setProductSearch(e.target.value)}
-                      className="w-full pl-9 pr-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-                    />
-                  </div>
-                </div>
-                <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[420px] md:max-h-[480px] custom-scrollbar">
-                  {isLoading ? (
-                    <div className="p-10 flex flex-col items-center justify-center gap-2 text-slate-400">
-                      <Loader2 size={24} className="animate-spin text-emerald-600" />
-                      <span className="text-xs font-bold">Loading catalog...</span>
-                    </div>
-                  ) : filteredProducts.length === 0 ? (
-                    <div className="p-8 text-center text-xs font-bold text-slate-400">
-                      No matching products found.
-                    </div>
-                  ) : (
-                    filteredProducts.map((product) => {
-                      const alreadyInBag = bagItems.some((b) => b.product_id === product.id);
-                      const isLpg = String(product.product_type || '')
-                        .toUpperCase()
-                        .includes('LPG');
-                      return (
-                        <div
-                          key={product.id}
-                          draggable
-                          onDragStart={(e) => handleDragStart(e, product)}
-                          className={`flex items-center justify-between p-3 border rounded-xl bg-white shadow-2xs cursor-grab active:cursor-grabbing transition-colors ${
-                            alreadyInBag
-                              ? 'border-emerald-300 bg-emerald-50/30'
-                              : 'border-slate-200 hover:border-emerald-400'
-                          }`}
-                        >
-                          <div className="flex items-center space-x-2.5 truncate pr-2">
-                            <span
-                              className={`text-[8.5px] font-black px-1.5 py-0.5 rounded uppercase shrink-0 ${
-                                isLpg
-                                  ? 'bg-orange-100 text-orange-700'
-                                  : 'bg-emerald-100 text-emerald-700'
-                              }`}
-                            >
-                              {product.product_type}
-                            </span>
-                            <div className="truncate">
-                              <p className="font-extrabold text-slate-900 text-xs truncate">
-                                {product.name}
-                              </p>
-                              <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-                                Code: {product.code || '-'} | Unit: {product.unit_type}
-                              </p>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={alreadyInBag}
-                            onClick={() => handleAddToBag(product)}
-                            className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors shadow-2xs ${
-                              alreadyInBag
-                                ? 'bg-emerald-600 text-white border-emerald-600 cursor-default'
-                                : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white cursor-pointer'
-                            }`}
-                            title={alreadyInBag ? 'Already in bag' : 'Add to Entry Bag'}
-                          >
-                            {alreadyInBag ? (
-                              <span className="text-xs font-black">✓</span>
-                            ) : (
-                              <Plus size={15} />
-                            )}
-                          </button>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-
-              {/* Right: Entry Bag + Submit */}
-              <div
-                className="w-full md:w-1/2 flex flex-col bg-white min-h-[400px]"
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={handleDrop}
-              >
-                <div className="p-4 border-b border-emerald-200 bg-gradient-to-r from-emerald-50 to-teal-50 shrink-0 flex justify-between items-center">
-                  <h4 className="font-black text-emerald-950 text-xs uppercase tracking-wide flex items-center">
-                    <span className="mr-2 text-base">📥</span> Entry Bag
-                  </h4>
-                  <div className="flex items-center gap-2">
-                    {bagTotalQty > 0 && (
-                      <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200 tabular-nums">
-                        Total: +{bagTotalQty.toLocaleString()}
-                      </span>
-                    )}
-                    <span className="bg-emerald-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full">
-                      {bagItems.length} Added
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-y-auto p-3 space-y-2.5 max-h-[400px] md:max-h-[420px] custom-scrollbar relative">
-                  {bagItems.length === 0 ? (
-                    <div className="h-full min-h-[240px] flex flex-col items-center justify-center text-slate-400 text-center p-4">
-                      <span className="text-4xl mb-3 opacity-50">📦</span>
-                      <p className="text-xs font-extrabold text-slate-600">
-                        Drag &amp; Drop products here
-                      </p>
-                      <p className="text-[11px] mt-1">Or click + / use Excel Upload above</p>
-                    </div>
-                  ) : (
-                    bagItems.map((item) => (
-                      <div
-                        key={item.product_id}
-                        className="bg-slate-50 p-3 rounded-xl border border-emerald-200/80 shadow-2xs relative"
-                      >
-                        <div className="flex justify-between items-start mb-2 pr-8 border-b border-slate-200/70 pb-2">
-                          <div>
-                            <p className="font-extrabold text-slate-900 text-xs leading-tight">
-                              {item.name}
-                            </p>
-                            <p className="text-[10px] font-mono text-slate-500 mt-0.5">
-                              {item.code || '-'}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveFromBag(item.product_id)}
-                            className="text-rose-500 hover:text-rose-700 bg-rose-50 p-1.5 rounded-lg transition-colors absolute top-2.5 right-2.5 cursor-pointer"
-                            title="Remove"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                        <div className="flex items-center justify-between mt-2">
-                          <span className="text-[10px] font-extrabold text-slate-600 uppercase">
-                            Received Qty:
-                          </span>
-                          <div className="flex items-center space-x-2">
-                            <input
-                              type="number"
-                              inputMode="numeric"
-                              min={1}
-                              value={item.qty}
-                              onChange={(e) => handleUpdateQty(item.product_id, e.target.value)}
-                              onWheel={(e) => e.currentTarget.blur()}
-                              onKeyDown={preventArrowStep}
-                              className={`w-24 text-right px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-black text-emerald-700 outline-none focus:border-emerald-600 ${NO_SPINNER_CLS}`}
-                              placeholder="0"
-                            />
-                            <span className="text-[10px] font-bold text-slate-500 uppercase w-10">
-                              {item.unit_type}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                {/* Bottom Fields & Action */}
-                <form
-                  onSubmit={handleInitiateSubmit}
-                  className="p-4 border-t border-slate-200 bg-slate-50 shrink-0 space-y-3 mt-auto"
-                >
+            {/* REUSABLE 2-COLUMN SPORTY GRADIENT PRODUCT BUILDER */}
+            <WarehouseProductBuilder
+              mode="entry"
+              isLoading={isLoading}
+              leftTitle="Available Products"
+              leftSubtitle="Drag or click + to add"
+              searchPlaceholder="Search by name, code or type..."
+              searchValue={productSearch}
+              onSearchChange={setProductSearch}
+              availableItems={filteredAvailableItems}
+              emptyAvailableMessage="No matching products found."
+              enableDragDrop={true}
+              bagTitle="Entry Bag"
+              bagEmptyTitle="Drag & Drop products here"
+              bagEmptyHint="Or click the glowing + button / use Excel Upload above"
+              qtyLabel="Received Qty:"
+              qtySign="+"
+              bagItems={bagItems}
+              onAddItem={handleAddToBag}
+              onUpdateQty={handleUpdateQty}
+              onRemoveItem={handleRemoveFromBag}
+              footerContent={
+                <form onSubmit={handleInitiateSubmit} className="space-y-3.5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-wide mb-1">
+                      <label className="block text-[10px] font-black text-slate-700 uppercase tracking-wider mb-1">
                         Remarks / Details
                       </label>
                       <input
@@ -1151,11 +1289,11 @@ export default function BulkEntryPage() {
                         value={bulkRemarks}
                         onChange={(e) => setBulkRemarks(e.target.value)}
                         placeholder="e.g. Received via Truck"
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-bold outline-none focus:border-emerald-500"
+                        className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl text-xs text-slate-950 placeholder:text-slate-400 font-bold outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-200 shadow-2xs"
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-wide mb-1">
+                      <label className="block text-[10px] font-black text-slate-700 uppercase tracking-wider mb-1">
                         PO / Reference No (Optional)
                       </label>
                       <input
@@ -1163,34 +1301,43 @@ export default function BulkEntryPage() {
                         value={bulkRefNo}
                         onChange={(e) => setBulkRefNo(e.target.value)}
                         placeholder="Leave blank if N/A"
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-bold outline-none focus:border-emerald-500"
+                        className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl text-xs text-slate-950 placeholder:text-slate-400 font-bold outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-200 shadow-2xs"
                       />
                     </div>
                   </div>
-                  <button
-                    type="submit"
-                    disabled={isSubmitting || bagItems.length === 0 || !bulkWarehouseId}
-                    className="w-full bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-black py-3 rounded-xl text-sm transition-all shadow-md flex items-center justify-center disabled:opacity-45 cursor-pointer"
-                  >
-                    Review &amp; Save Stock ({bagItems.length} Item{bagItems.length === 1 ? '' : 's'})
-                  </button>
-                </form>
-              </div>
-            </div>
 
-            {/* --- BOTTOM SECTION: Recent Bulk Entries History --- */}
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col shrink-0">
-              <div className="p-4 border-b border-slate-200 bg-slate-50/80 space-y-3">
+                  <WarehouseLaserButton
+                    type="submit"
+                    variant="emerald"
+                    disabled={isSubmitting || bagItems.length === 0}
+                    label={`Review & Save Stock (${bagItems.length} Item${
+                      bagItems.length === 1 ? '' : 's'
+                    })`}
+                    icon={<PackagePlus size={15} className="text-emerald-300" />}
+                  />
+                </form>
+              }
+            />
+
+            {/* --- BOTTOM SECTION: Recent Bulk Entries History (NO overflow-hidden SO FILTER CALENDAR DISPLAYS) --- */}
+            <div className="relative z-10 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col shrink-0">
+              <div className="p-4 border-b border-slate-200 bg-slate-50/80 rounded-t-2xl space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide flex items-center gap-2">
+                    <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide flex flex-wrap items-center gap-2">
                       <span>📋</span> Recent Bulk Entries ({filteredTransactions.length})
                       <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 tabular-nums">
-                        +{filteredTotalQty.toLocaleString()} Units
+                        +{filteredTotalQty.toLocaleString()} Active Units
                       </span>
+                      {cancelledCountInView > 0 && (
+                        <span className="text-[10.5px] font-black px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-700 border border-rose-200">
+                          {cancelledCountInView} Cancelled
+                        </span>
+                      )}
                     </h3>
                     <p className="text-[11px] text-slate-500 font-semibold mt-0.5">
-                      Edits and reverts update warehouse inventory atomically with stock protection
+                      Cancelled entries are archived safely for audit reference without affecting
+                      reporting totals
                     </p>
                   </div>
 
@@ -1216,23 +1363,23 @@ export default function BulkEntryPage() {
                   </div>
                 </div>
 
-                {/* Dedicated Spacious Filter Row (No Congested Date Picker) */}
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-                  <div className="md:col-span-4">
+                {/* Dedicated Filter Row (Date + Warehouse + Status + Search) */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+                  <div className="md:col-span-3">
                     <SportyDatePicker
                       value={historyDateFilter}
                       onChange={setHistoryDateFilter}
-                      placeholder="Filter by Entry Date"
+                      placeholder="Filter by Date"
                       allowClear
                       compact
                     />
                   </div>
 
-                  <div className="md:col-span-4">
+                  <div className="md:col-span-3">
                     <select
                       value={historyWhFilter}
                       onChange={(e) => setHistoryWhFilter(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 cursor-pointer"
+                      className="w-full px-3 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 cursor-pointer"
                     >
                       <option value="ALL">All Assigned Warehouses</option>
                       {warehouses.map((w) => (
@@ -1240,6 +1387,20 @@ export default function BulkEntryPage() {
                           {w.name}
                         </option>
                       ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <select
+                      value={historyStatusFilter}
+                      onChange={(e) =>
+                        setHistoryStatusFilter(e.target.value as 'ALL' | 'Completed' | 'Cancelled')
+                      }
+                      className="w-full px-3 py-2.5 bg-white border-2 border-slate-200 rounded-2xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      <option value="ALL">All Status</option>
+                      <option value="Completed">Completed Only</option>
+                      <option value="Cancelled">Cancelled Only</option>
                     </select>
                   </div>
 
@@ -1260,7 +1421,7 @@ export default function BulkEntryPage() {
               </div>
 
               <div className="overflow-x-auto w-full custom-scrollbar">
-                <table className="w-full text-left border-collapse table-auto min-w-[820px]">
+                <table className="w-full text-left border-collapse table-auto min-w-[960px]">
                   <thead className="bg-slate-100 border-b border-slate-200">
                     <tr>
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase w-36">
@@ -1275,10 +1436,16 @@ export default function BulkEntryPage() {
                       <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase">
                         Source / Remarks
                       </th>
-                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right">
-                        Added Qty
+                      <th className="px-3 py-3.5 text-[11px] font-black text-slate-600 uppercase text-center w-14">
+                        Sign
                       </th>
-                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right w-28">
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right">
+                        Qty &amp; Final Stock
+                      </th>
+                      <th className="px-3 py-3.5 text-[11px] font-black text-slate-600 uppercase text-center w-24">
+                        Status
+                      </th>
+                      <th className="px-4 py-3.5 text-[11px] font-black text-slate-600 uppercase text-right w-24">
                         Actions
                       </th>
                     </tr>
@@ -1286,28 +1453,36 @@ export default function BulkEntryPage() {
                   <tbody className="divide-y divide-slate-100">
                     {isLoading ? (
                       <tr>
-                        <td colSpan={6} className="p-10 text-center">
+                        <td colSpan={8} className="p-10 text-center">
                           <Loader2 size={24} className="animate-spin text-emerald-600 mx-auto" />
                         </td>
                       </tr>
                     ) : paginatedTransactions.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={6}
+                          colSpan={8}
                           className="p-10 text-center text-sm text-slate-500 font-semibold"
                         >
-                          No recent bulk entries found.
+                          No bulk entries found matching your filters.
                         </td>
                       </tr>
                     ) : (
                       paginatedTransactions.map((t) => {
+                        const isCancelled = t.status === 'Cancelled';
                         const txnId = `TXN-${t.id.split('-')[0].toUpperCase()}`;
                         const isLpg = String(t.products?.product_type || '')
                           .toUpperCase()
                           .includes('LPG');
 
                         return (
-                          <tr key={t.id} className="hover:bg-slate-50 group transition-colors">
+                          <tr
+                            key={t.archive_id || t.id}
+                            className={`group transition-colors ${
+                              isCancelled
+                                ? 'bg-rose-50/45 hover:bg-rose-50/70 opacity-80'
+                                : 'hover:bg-slate-50'
+                            }`}
+                          >
                             <td className="px-4 py-3 align-top">
                               <p className="font-extrabold text-slate-900 text-sm">
                                 {formatGmt6DisplayDate(t.created_at)}
@@ -1315,7 +1490,13 @@ export default function BulkEntryPage() {
                               <p className="text-[10px] text-slate-400 font-semibold">
                                 {formatGmt6DisplayTime(t.created_at)}
                               </p>
-                              <p className="text-[10px] text-emerald-600 font-mono mt-0.5 font-bold">
+                              <p
+                                className={`text-[10px] font-mono mt-0.5 font-bold ${
+                                  isCancelled
+                                    ? 'text-rose-600 line-through'
+                                    : 'text-emerald-600'
+                                }`}
+                              >
                                 {txnId}
                               </p>
                               {t.reference_no && (
@@ -1344,7 +1525,11 @@ export default function BulkEntryPage() {
                               >
                                 {t.products?.product_type || 'NFI'}
                               </span>
-                              <p className="font-extrabold text-slate-900 text-sm">
+                              <p
+                                className={`font-extrabold text-sm ${
+                                  isCancelled ? 'text-slate-600 line-through' : 'text-slate-900'
+                                }`}
+                              >
                                 {t.products?.name || 'Unknown'}
                               </p>
                               <p className="text-[10px] text-slate-500 font-mono mt-0.5">
@@ -1352,7 +1537,7 @@ export default function BulkEntryPage() {
                               </p>
                             </td>
 
-                            <td className="px-4 py-3 align-top max-w-[240px]">
+                            <td className="px-4 py-3 align-top max-w-[230px]">
                               {t.partners?.name && (
                                 <span className="text-[9.5px] font-extrabold px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 inline-block mb-1">
                                   {t.partners.name}
@@ -1366,42 +1551,95 @@ export default function BulkEntryPage() {
                                   By: {t.created_by_email}
                                 </p>
                               )}
+                              {isCancelled && t.cancelled_by_email && (
+                                <p className="text-[9.5px] text-rose-600 font-bold mt-0.5">
+                                  Cancelled by: {t.cancelled_by_email}
+                                  {t.cancelled_at
+                                    ? ` (${formatGmt6DisplayDate(t.cancelled_at)})`
+                                    : ''}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="px-3 py-3 align-top text-center">
+                              <span
+                                className={`inline-flex items-center justify-center w-7 h-7 rounded-lg font-black text-sm border mt-0.5 ${
+                                  isCancelled
+                                    ? 'bg-rose-100 text-rose-700 border-rose-200'
+                                    : 'bg-emerald-100 text-emerald-700 border-emerald-300'
+                                }`}
+                                title={isCancelled ? 'Reverted (-)' : 'Added (+)'}
+                              >
+                                {isCancelled ? '-' : '+'}
+                              </span>
                             </td>
 
                             <td className="px-4 py-3 text-right align-top">
                               <div className="flex flex-col items-end justify-start">
                                 <div className="flex items-baseline space-x-1">
-                                  <span className="font-black text-emerald-600 text-lg tabular-nums">
-                                    +{t.quantity.toLocaleString()}
+                                  <span
+                                    className={`font-black text-lg tabular-nums ${
+                                      isCancelled
+                                        ? 'text-rose-600 line-through'
+                                        : 'text-emerald-600'
+                                    }`}
+                                  >
+                                    {t.quantity.toLocaleString()}
                                   </span>
                                   <span className="text-[10px] text-slate-500 uppercase font-bold">
                                     {t.products?.unit_type || 'pcs'}
                                   </span>
                                 </div>
-                                <span className="text-[8.5px] font-black bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-200 mt-1 inline-block uppercase">
-                                  STORE / IN
-                                </span>
+                                {typeof t.balance_after === 'number' && (
+                                  <span className="text-[9.5px] font-black font-mono bg-blue-50 text-blue-800 px-2 py-0.5 rounded border border-blue-200 mt-1 inline-block tabular-nums">
+                                    Final: {t.balance_after.toLocaleString()}
+                                  </span>
+                                )}
                               </div>
+                            </td>
+
+                            <td className="px-3 py-3 align-top text-center">
+                              <span
+                                className={`text-[10px] font-black px-2.5 py-1 rounded-full border inline-block mt-1 ${
+                                  isCancelled
+                                    ? 'bg-rose-100 text-rose-700 border-rose-300'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                              >
+                                {isCancelled ? 'Cancelled' : 'Completed'}
+                              </span>
                             </td>
 
                             <td className="px-4 py-3 align-top text-right">
                               <div className="flex justify-end items-center gap-1">
                                 <button
                                   type="button"
+                                  disabled={isCancelled}
                                   onClick={() => openEditModal(t)}
-                                  className="p-1.5 rounded-lg transition-colors border text-emerald-600 hover:bg-emerald-50 border-transparent hover:border-emerald-200 cursor-pointer"
-                                  title="Edit Entry"
+                                  className={`p-1.5 rounded-lg transition-colors border ${
+                                    isCancelled
+                                      ? 'text-slate-300 border-transparent cursor-not-allowed'
+                                      : 'text-emerald-600 hover:bg-emerald-50 border-transparent hover:border-emerald-200 cursor-pointer'
+                                  }`}
+                                  title={isCancelled ? 'Cancelled record' : 'Edit Entry'}
                                 >
                                   <Edit3 size={15} />
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={isCancelled}
                                   onClick={() => {
                                     setTxnToRevert(t);
                                     setRevertModalOpen(true);
                                   }}
-                                  className="p-1.5 rounded-lg transition-colors border text-rose-500 hover:bg-rose-50 border-transparent hover:border-rose-200 cursor-pointer"
-                                  title="Delete & Revert Stock"
+                                  className={`p-1.5 rounded-lg transition-colors border ${
+                                    isCancelled
+                                      ? 'text-slate-300 border-transparent cursor-not-allowed'
+                                      : 'text-rose-500 hover:bg-rose-50 border-transparent hover:border-rose-200 cursor-pointer'
+                                  }`}
+                                  title={
+                                    isCancelled ? 'Already cancelled' : 'Cancel & Revert Stock'
+                                  }
                                 >
                                   <Trash2 size={15} />
                                 </button>
@@ -1416,7 +1654,7 @@ export default function BulkEntryPage() {
               </div>
 
               {totalPages > 1 && (
-                <div className="p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                <div className="p-4 border-t border-slate-200 bg-slate-50 rounded-b-2xl flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-slate-500 font-semibold">
                     Showing{' '}
                     <span className="font-black text-slate-900">
@@ -1479,146 +1717,214 @@ export default function BulkEntryPage() {
         )}
       </div>
 
-      {/* --- CONFIRM SAVE MODAL --- */}
+      {/* --- MASTER PASSWORD MODAL FOR INITIAL BULK ENTRY (ADMIN ONLY) --- */}
+      {initialPwdModalOpen && (
+        <div
+          className="fixed inset-0 z-[125] flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4"
+          onClick={() => !verifyingInitialPwd && setInitialPwdModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl p-[2px] bg-gradient-to-r from-amber-400 via-indigo-500 to-cyan-400 wh-flow-fast shadow-2xl animate-in zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-white rounded-[22px] overflow-hidden">
+              <div className="p-5 bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-9 h-9 rounded-xl bg-amber-400/20 border border-amber-300/40 text-amber-300 flex items-center justify-center shrink-0">
+                    <Lock size={17} />
+                  </span>
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-widest text-amber-300">
+                      Admin Restricted Mode
+                    </p>
+                    <h3 className="text-sm font-black mt-0.5">Unlock Initial Bulk Entry</h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={verifyingInitialPwd}
+                  onClick={() => setInitialPwdModalOpen(false)}
+                  className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <form onSubmit={handleVerifyInitialBulkPassword} className="p-5 space-y-4 text-xs">
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 font-semibold leading-relaxed">
+                  <strong>Initial Bulk Entry</strong> is strictly for opening warehouse stock setup
+                  by an Admin. Enter the <strong>Common Master Password</strong> to continue.
+                </div>
+
+                {initialPwdError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 font-bold">
+                    ⚠️ {initialPwdError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="flex items-center gap-1.5 text-[10.5px] font-black uppercase text-slate-600 mb-1.5">
+                    <KeyRound size={12} className="text-indigo-600" />
+                    <span>Common Master Password *</span>
+                  </label>
+                  <input
+                    type="password"
+                    autoFocus
+                    required
+                    value={initialPwdInput}
+                    onChange={(e) => {
+                      setInitialPwdInput(e.target.value);
+                      setInitialPwdError('');
+                    }}
+                    placeholder="Enter Common Master Password"
+                    className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-300 focus:border-indigo-600 text-sm font-black text-slate-950 outline-none"
+                  />
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={verifyingInitialPwd}
+                    onClick={() => setInitialPwdModalOpen(false)}
+                    className="flex-1 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={verifyingInitialPwd || !initialPwdInput.trim()}
+                    className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-slate-900 hover:brightness-110 text-white font-black shadow-md inline-flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer"
+                  >
+                    {verifyingInitialPwd ? (
+                      <>
+                        <Loader2 size={14} className="animate-spin" />
+                        <span>Verifying...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Unlock size={13} />
+                        <span>Unlock Mode</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- SPORTY CONFIRM SAVE MODAL (SINGLE SMOOTH POPUP SCROLL) --- */}
       {confirmSaveOpen && (
         <div
-          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
           onClick={() => !isSubmitting && setConfirmSaveOpen(false)}
         >
           <div
-            className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-emerald-200 flex flex-col max-h-[88vh]"
+            className="w-full max-w-lg rounded-3xl p-[2px] bg-gradient-to-br from-emerald-400 via-cyan-400 to-indigo-500 wh-flow-border shadow-2xl animate-in zoom-in-95"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 bg-emerald-50 border-b border-emerald-200 flex justify-between items-center shrink-0">
-              <div>
-                <h3 className="font-black text-emerald-950 text-base">Confirm Bulk Stock Entry</h3>
-                <p className="text-xs font-bold text-emerald-700 mt-0.5">
-                  {selectedWhObj?.name || 'Warehouse'} •{' '}
-                  {formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`)}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setConfirmSaveOpen(false)}
-                className="p-1.5 bg-white border border-emerald-200 rounded-lg text-emerald-700 cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+            <div className="bg-white w-full rounded-[22px] overflow-hidden flex flex-col max-h-[88vh]">
+              <div className="p-5 bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950 text-white flex justify-between items-center shrink-0">
                 <div>
-                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                    Source
-                  </span>
-                  <span className="font-extrabold text-slate-900">
-                    {receiveSourceType === 'DONOR_PARTNER'
-                      ? selectedPartnerObj?.name || 'Donor / Partner'
-                      : receiveSourceType === 'CONTINGENCY'
-                      ? 'Contingency Stock'
-                      : 'Initial Bulk Entry'}
-                  </span>
+                  <h3 className="font-black text-base tracking-tight">Confirm Bulk Stock Entry</h3>
+                  <p className="text-xs font-bold text-emerald-200 mt-0.5">
+                    {selectedWhObj?.name || 'Warehouse'} •{' '}
+                    <span className="text-amber-300">
+                      {formatGmt6DisplayDate(`${entryDate}T12:00:00+06:00`)}
+                    </span>
+                  </p>
                 </div>
-                <div>
-                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                    Ref / PO
-                  </span>
-                  <span className="font-extrabold text-slate-900">{bulkRefNo || 'N/A'}</span>
-                </div>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setConfirmSaveOpen(false)}
+                  className="p-1.5 bg-white/15 hover:bg-white/25 rounded-xl text-white cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
               </div>
 
-              <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 flex justify-between text-[10px] font-black uppercase text-slate-600">
-                  <span>Items to Add ({bagItems.length})</span>
-                  <span>Total: +{bagTotalQty.toLocaleString()}</span>
+              <div className="p-5 overflow-y-auto flex-1 space-y-3.5 text-xs custom-scrollbar">
+                <div className="grid grid-cols-2 gap-2.5 bg-gradient-to-r from-slate-50 via-indigo-50/40 to-emerald-50/50 p-3.5 rounded-2xl border border-slate-200">
+                  <div>
+                    <span className="text-[10px] font-black text-slate-400 uppercase block">
+                      Received From
+                    </span>
+                    <span className="font-extrabold text-slate-900">
+                      {receiveSourceType === 'DONOR_PARTNER'
+                        ? selectedPartnerObj?.name || 'Donor / Partner'
+                        : receiveSourceType === 'CONTINGENCY'
+                        ? 'Contingency Stock'
+                        : 'Initial Bulk Entry (Admin)'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-black text-slate-400 uppercase block">
+                      Ref / PO No
+                    </span>
+                    <span className="font-extrabold text-slate-900">{bulkRefNo || 'N/A'}</span>
+                  </div>
                 </div>
-                <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
-                  {bagItems.map((item) => (
-                    <div
-                      key={item.product_id}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-bold text-slate-900 truncate">{item.name}</p>
-                        <p className="text-[10px] font-mono text-slate-500">{item.code || '-'}</p>
+
+                <div className="border border-slate-200 rounded-2xl overflow-hidden shadow-2xs">
+                  <div className="px-3.5 py-2.5 bg-slate-900 text-white flex justify-between text-[10px] font-black uppercase tracking-wider">
+                    <span>Items to Add ({bagItems.length})</span>
+                    <span className="text-emerald-300">Total: +{bagTotalQty.toLocaleString()}</span>
+                  </div>
+                  <div className="divide-y divide-white">
+                    {bagItems.map((item, idx) => (
+                      <div
+                        key={item.product_id}
+                        className={`px-3.5 py-2.5 flex items-center justify-between gap-2 border-l-4 ${
+                          CONFIRM_ROW_TINTS[idx % CONFIRM_ROW_TINTS.length]
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-extrabold text-slate-900 truncate">{item.name}</p>
+                          <p className="text-[10px] font-mono text-slate-500">{item.code || '-'}</p>
+                        </div>
+                        <span className="font-black text-emerald-800 bg-white/90 border border-emerald-200 px-2.5 py-0.5 rounded-lg shrink-0 tabular-nums">
+                          +{Number(item.qty).toLocaleString()} {item.unit_type}
+                        </span>
                       </div>
-                      <span className="font-black text-emerald-700 shrink-0 tabular-nums">
-                        +{Number(item.qty).toLocaleString()} {item.unit_type}
-                      </span>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={handleConfirmStockEntry}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-              >
-                {isSubmitting ? (
-                  <>
-                    <Loader2 size={16} className="animate-spin" />
-                    <span>Saving Atomically...</span>
-                  </>
-                ) : (
-                  '✓ Yes, Confirm & Add to Stock'
-                )}
-              </button>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setConfirmSaveOpen(false)}
-                className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
-              >
-                Back to Edit
-              </button>
+              <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-2.5 shrink-0">
+                <WarehouseLaserButton
+                  variant="teal"
+                  disabled={isSubmitting}
+                  loading={isSubmitting}
+                  loadingText="Adding to Warehouse Stock..."
+                  label="Yes, Confirm & Add to Stock"
+                  icon={<ShieldCheck size={16} className="text-cyan-300" />}
+                  onClick={handleConfirmStockEntry}
+                />
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setConfirmSaveOpen(false)}
+                  className="w-full py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer"
+                >
+                  Back to Edit
+                </button>
+              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* --- BIG GREEN TICK SUCCESS POPUP --- */}
-      {successPopup && (
-        <div
-          className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-900/75 backdrop-blur-sm p-4"
-          onClick={() => setSuccessPopup(null)}
-        >
-          <div
-            className="bg-white w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden border border-emerald-200"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="pt-7 pb-5 px-6 bg-gradient-to-b from-emerald-50 to-white flex flex-col items-center text-center">
-              <div className="w-20 h-20 rounded-full bg-emerald-100 flex items-center justify-center ring-8 ring-emerald-50 mb-4">
-                <div className="w-14 h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center text-3xl font-black shadow-lg">
-                  ✓
-                </div>
-              </div>
-              <h3 className="text-xl font-black text-slate-900">Stock Added Successfully!</h3>
-              <p className="text-xs font-semibold text-slate-600 mt-1.5">
-                Recorded <strong>{successPopup.itemCount}</strong> product(s) totaling{' '}
-                <strong className="text-emerald-700">
-                  +{successPopup.totalQty.toLocaleString()} units
-                </strong>{' '}
-                into <strong>{successPopup.warehouseName}</strong> ({successPopup.dateStr}).
-              </p>
-            </div>
-            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={() => setSuccessPopup(null)}
-                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-md cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* --- INTERACTIVE GRAPHICAL CREATE SUCCESS MODAL --- */}
+      <WarehouseSuccessModal payload={successPopup} onClose={() => setSuccessPopup(null)} />
+
+      {/* --- INTERACTIVE GRAPHICAL EDIT / CANCEL CHANGE SUMMARY MODAL --- */}
+      <WarehouseMutationSuccessModal
+        payload={mutationPopup}
+        onClose={() => setMutationPopup(null)}
+      />
 
       {/* --- EXCEL PREVIEW MODAL --- */}
       {isExcelPreviewOpen && (
@@ -1715,158 +2021,174 @@ export default function BulkEntryPage() {
       {/* --- EDIT MODAL --- */}
       {isEditModalOpen && editingTxn && (
         <div
-          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
           onClick={() => !isSavingEdit && setIsEditModalOpen(false)}
         >
           <div
-            className="bg-white w-full max-w-md rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            className="w-full max-w-md rounded-3xl p-[2px] bg-gradient-to-br from-indigo-400 via-cyan-400 to-emerald-400 wh-flow-border shadow-2xl animate-in zoom-in-95"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
-              <div>
-                <h3 className="font-black text-slate-900">Edit Stock Entry</h3>
-                <p className="text-[10px] text-emerald-600 font-bold font-mono mt-0.5">
-                  TXN-{editingTxn.id.split('-')[0].toUpperCase()}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={isSavingEdit}
-                onClick={() => setIsEditModalOpen(false)}
-                className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-slate-700 cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
-              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
-                <p className="text-[10px] font-bold text-slate-500 uppercase">
-                  Product &amp; Warehouse
-                </p>
-                <p className="text-sm font-black text-slate-900 mt-0.5">
-                  {editingTxn.products?.name}
-                </p>
-                <p className="text-[11px] font-semibold text-slate-600">
-                  {editingTxn.warehouses?.name}
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1.5">
-                  Adjust Quantity (Previous: {editingTxn.quantity})
-                </label>
-                <div className="flex items-center space-x-3">
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    min={1}
-                    value={editQty}
-                    onChange={(e) =>
-                      setEditQty(
-                        e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0)
-                      )
-                    }
-                    onWheel={(e) => e.currentTarget.blur()}
-                    onKeyDown={preventArrowStep}
-                    required
-                    className={`w-full text-lg font-black text-emerald-700 px-4 py-2 border-2 border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-center ${NO_SPINNER_CLS}`}
-                  />
-                  <span className="text-xs font-bold text-slate-500 uppercase">
-                    {editingTxn.products?.unit_type || 'pcs'}
-                  </span>
+            <div className="bg-white w-full rounded-[22px] flex flex-col overflow-hidden">
+              <div className="p-5 bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 text-white flex justify-between items-center">
+                <div>
+                  <h3 className="font-black text-base">Edit Stock Entry</h3>
+                  <p className="text-[10.5px] text-cyan-300 font-bold font-mono mt-0.5">
+                    TXN-{editingTxn.id.split('-')[0].toUpperCase()}
+                  </p>
                 </div>
+                <button
+                  type="button"
+                  disabled={isSavingEdit}
+                  onClick={() => setIsEditModalOpen(false)}
+                  className="p-1.5 bg-white/15 hover:bg-white/25 rounded-lg text-white cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
               </div>
 
-              <div>
-                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1">
-                  Reference / PO No
-                </label>
-                <input
-                  type="text"
-                  value={editRefNo}
-                  onChange={(e) => setEditRefNo(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+              <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
+                <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                  <p className="text-[10px] font-bold text-slate-500 uppercase">
+                    Product &amp; Warehouse
+                  </p>
+                  <p className="text-sm font-black text-slate-900 mt-0.5">
+                    {editingTxn.products?.name}
+                  </p>
+                  <p className="text-[11px] font-semibold text-slate-600">
+                    {editingTxn.warehouses?.name}
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-extrabold text-slate-600 uppercase mb-1.5">
+                    Adjust Quantity (Previous: {editingTxn.quantity})
+                  </label>
+                  <div className="flex items-center space-x-3">
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min={1}
+                      value={editQty}
+                      onChange={(e) =>
+                        setEditQty(
+                          e.target.value === ''
+                            ? ''
+                            : Math.max(0, parseInt(e.target.value, 10) || 0)
+                        )
+                      }
+                      onWheel={(e) => e.currentTarget.blur()}
+                      onKeyDown={preventArrowStep}
+                      required
+                      className={`w-full text-lg font-black text-slate-950 px-4 py-2 border-2 border-slate-300 rounded-xl outline-none focus:border-indigo-500 text-center font-mono ${NO_SPINNER_CLS}`}
+                    />
+                    <span className="text-xs font-bold text-slate-500 uppercase">
+                      {editingTxn.products?.unit_type || 'pcs'}
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-extrabold text-slate-600 uppercase mb-1">
+                    Reference / PO No
+                  </label>
+                  <input
+                    type="text"
+                    value={editRefNo}
+                    onChange={(e) => setEditRefNo(e.target.value)}
+                    className="w-full px-3 py-2 border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-extrabold text-slate-600 uppercase mb-1">
+                    Remarks
+                  </label>
+                  <input
+                    type="text"
+                    value={editRemarks}
+                    onChange={(e) => setEditRemarks(e.target.value)}
+                    className="w-full px-3 py-2 border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <WarehouseLaserButton
+                  type="submit"
+                  variant="indigo"
+                  disabled={isSavingEdit}
+                  loading={isSavingEdit}
+                  loadingText="Updating Stock Atomically..."
+                  label="Update Entry & Stock"
+                  icon={<Edit3 size={15} className="text-cyan-300" />}
                 />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1">
-                  Remarks
-                </label>
-                <input
-                  type="text"
-                  value={editRemarks}
-                  onChange={(e) => setEditRemarks(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={isSavingEdit}
-                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm cursor-pointer"
-              >
-                {isSavingEdit ? 'Updating Stock Atomically...' : 'Update Entry & Stock'}
-              </button>
-            </form>
+              </form>
+            </div>
           </div>
         </div>
       )}
 
-      {/* --- REVERT CONFIRMATION MODAL --- */}
+      {/* --- CANCEL & REVERT CONFIRMATION MODAL --- */}
       {revertModalOpen && txnToRevert && (
         <div
-          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[105] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
           onClick={() => !isSavingEdit && setRevertModalOpen(false)}
         >
           <div
-            className="bg-white w-full max-w-sm rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            className="w-full max-w-sm rounded-3xl p-[2px] bg-gradient-to-br from-rose-500 via-orange-400 to-amber-400 wh-flow-fast shadow-2xl animate-in zoom-in-95"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-5 border-b border-rose-100 bg-rose-50 flex justify-between items-center">
-              <h3 className="font-black text-rose-900">Delete &amp; Revert Entry</h3>
-              <button
-                type="button"
-                disabled={isSavingEdit}
-                onClick={() => setRevertModalOpen(false)}
-                className="p-1.5 bg-white border border-rose-200 rounded-lg text-rose-500 hover:text-rose-700 cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="p-6 text-center">
-              <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">
-                ⚠️
+            <div className="bg-white w-full rounded-[22px] flex flex-col overflow-hidden">
+              <div className="p-5 bg-gradient-to-r from-slate-950 via-rose-950 to-red-950 text-white flex justify-between items-center">
+                <h3 className="font-black text-base">Cancel &amp; Revert Entry</h3>
+                <button
+                  type="button"
+                  disabled={isSavingEdit}
+                  onClick={() => setRevertModalOpen(false)}
+                  className="p-1.5 bg-white/15 hover:bg-white/25 rounded-lg text-white cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
               </div>
-              <h4 className="text-lg font-black text-slate-900 mb-2">Revert Stock Entry?</h4>
-              <p className="text-xs text-slate-600 mb-6 leading-relaxed">
-                This will delete the record and deduct{' '}
-                <strong className="text-slate-900">
-                  {txnToRevert.quantity.toLocaleString()} {txnToRevert.products?.unit_type}
-                </strong>{' '}
-                of <strong className="text-slate-900">{txnToRevert.products?.name}</strong> from{' '}
-                <strong className="text-slate-900">{txnToRevert.warehouses?.name}</strong>.
-                (Blocked automatically if stock has already been used.)
-              </p>
 
-              <button
-                type="button"
-                onClick={confirmRevertTransaction}
-                disabled={isSavingEdit}
-                className="w-full bg-rose-600 hover:bg-rose-700 text-white font-black py-3 rounded-xl shadow-md transition-all flex justify-center disabled:opacity-50 text-sm cursor-pointer"
-              >
-                {isSavingEdit ? 'Reverting...' : 'Yes, Delete & Revert Stock'}
-              </button>
-              <button
-                type="button"
-                disabled={isSavingEdit}
-                onClick={() => setRevertModalOpen(false)}
-                className="w-full mt-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 rounded-xl text-xs cursor-pointer"
-              >
-                Cancel
-              </button>
+              <div className="p-6 text-center space-y-4">
+                <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
+                  <RotateCcw size={30} />
+                </div>
+                <div>
+                  <h4 className="text-base font-black text-slate-900 mb-1.5">
+                    Cancel &amp; Archive This Entry?
+                  </h4>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    This will deduct{' '}
+                    <strong className="text-rose-700">
+                      -{txnToRevert.quantity.toLocaleString()} {txnToRevert.products?.unit_type}
+                    </strong>{' '}
+                    of <strong className="text-slate-900">{txnToRevert.products?.name}</strong>{' '}
+                    from <strong className="text-slate-900">{txnToRevert.warehouses?.name}</strong>{' '}
+                    and archive the record as <strong>Cancelled</strong> for future reference.
+                    (Blocked automatically if stock has already been used.)
+                  </p>
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  <WarehouseLaserButton
+                    variant="crimson"
+                    disabled={isSavingEdit}
+                    loading={isSavingEdit}
+                    loadingText="Reverting Stock..."
+                    label="Yes, Cancel & Revert Stock"
+                    icon={<RotateCcw size={15} className="text-amber-300" />}
+                    onClick={confirmRevertTransaction}
+                  />
+                  <button
+                    type="button"
+                    disabled={isSubmitting || isSavingEdit}
+                    onClick={() => setRevertModalOpen(false)}
+                    className="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 rounded-xl text-xs cursor-pointer"
+                  >
+                    Keep Entry
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

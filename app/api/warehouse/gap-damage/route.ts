@@ -10,6 +10,22 @@ import {
 
 export const maxDuration = 60;
 
+async function fetchLiveInventoryQty(
+  supabase: ReturnType<typeof getGdtAdminSupabase>,
+  warehouseId: string,
+  productId: string
+): Promise<number> {
+  const { data } = await supabase
+    .from('inventory')
+    .select('quantity')
+    .eq('warehouse_id', warehouseId)
+    .eq('product_id', productId)
+    .order('last_updated', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return Math.max(0, Number(data?.quantity) || 0);
+}
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await resolveWarehouseAuth(req);
@@ -33,18 +49,9 @@ export async function GET(req: NextRequest) {
           { status: 403 }
         );
       }
-      const { data: invRow, error: invErr } = await supabase
-        .from('inventory')
-        .select('quantity')
-        .eq('warehouse_id', checkWh)
-        .eq('product_id', checkProd)
-        .order('last_updated', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (invErr) throw invErr;
-
+      const currQty = await fetchLiveInventoryQty(supabase, checkWh, checkProd);
       return NextResponse.json(
-        { ok: true, current_stock: Math.max(0, Number(invRow?.quantity) || 0) },
+        { ok: true, current_stock: currQty },
         { headers: { 'Cache-Control': 'no-store, max-age=0' } }
       );
     }
@@ -88,10 +95,18 @@ export async function GET(req: NextRequest) {
       .order('created_at', { ascending: false })
       .limit(500);
 
+    let archiveQuery = supabase
+      .from('system_deleted_archive')
+      .select('*')
+      .eq('module_type', 'WAREHOUSE_DAMAGE')
+      .order('deleted_at', { ascending: false })
+      .limit(250);
+
     if (!auth.isSuperAdmin) {
       whQuery = whQuery.in('id', auth.assignedWhIds);
       invQuery = invQuery.in('warehouse_id', auth.assignedWhIds);
       logsQuery = logsQuery.in('warehouse_id', auth.assignedWhIds);
+      archiveQuery = archiveQuery.in('warehouse_id', auth.assignedWhIds);
     }
 
     const [
@@ -99,12 +114,24 @@ export async function GET(req: NextRequest) {
       { data: rawProducts, error: prodErr },
       { data: invRows, error: invErr },
       { data: damageLogs, error: logErr },
-    ] = await Promise.all([whQuery, supabase.from('products').select('*'), invQuery, logsQuery]);
+      archiveRes,
+    ] = await Promise.all([
+      whQuery,
+      supabase.from('products').select('*'),
+      invQuery,
+      logsQuery,
+      archiveQuery,
+    ]);
 
     if (whErr) throw whErr;
     if (prodErr) throw prodErr;
     if (invErr) throw invErr;
     if (logErr) throw logErr;
+
+    const whById = new Map<string, { name: string; code: string | null }>();
+    for (const w of warehouses || []) {
+      whById.set(w.id, { name: w.name, code: w.code || null });
+    }
 
     const prodById = new Map<
       string,
@@ -156,6 +183,81 @@ export async function GET(req: NextRequest) {
         return a.products.name.localeCompare(b.products.name);
       });
 
+    // Fetch saved Final Stock balances from side table
+    const activeRaw = damageLogs || [];
+    const balanceByTxnId = new Map<string, number>();
+    const activeIds = activeRaw.map((t: any) => t.id).filter(Boolean);
+    if (activeIds.length > 0) {
+      try {
+        const { data: balRows, error: balErr } = await supabase
+          .from('warehouse_txn_balances')
+          .select('txn_id, balance_after')
+          .in('txn_id', activeIds);
+        if (!balErr && Array.isArray(balRows)) {
+          for (const br of balRows) {
+            balanceByTxnId.set(String(br.txn_id), Number(br.balance_after));
+          }
+        }
+      } catch {
+        // Ignore if side table not yet populated
+      }
+    }
+
+    const activeLogs = activeRaw.map((t: any) => ({
+      ...t,
+      status: 'Completed',
+      balance_after: balanceByTxnId.has(String(t.id))
+        ? balanceByTxnId.get(String(t.id))
+        : null,
+      cancelled_at: null,
+      cancelled_by_email: null,
+    }));
+
+    const archivedRows =
+      !archiveRes.error && Array.isArray(archiveRes.data) ? archiveRes.data : [];
+    const cancelledLogs = archivedRows.map((a: any) => {
+      const snap = a.snapshot && typeof a.snapshot === 'object' ? a.snapshot : {};
+      const prodMeta = prodById.get(a.product_id);
+      return {
+        id: a.original_id || a.id,
+        archive_id: a.id,
+        warehouse_id: a.warehouse_id,
+        product_id: a.product_id,
+        quantity: Number(a.quantity) || 0,
+        reference_no: a.reference_no || null,
+        remarks: a.remarks || null,
+        created_at: a.original_created_at || a.deleted_at,
+        created_by_email: a.original_created_by_email || null,
+        updated_at: a.deleted_at,
+        updated_by_email: a.deleted_by_email || null,
+        status: 'Cancelled',
+        balance_after:
+          a.balance_after !== null && a.balance_after !== undefined
+            ? Number(a.balance_after)
+            : null,
+        cancelled_at: a.deleted_at,
+        cancelled_by_email: a.deleted_by_email || null,
+        warehouses: snap.warehouses || whById.get(a.warehouse_id) || null,
+        products:
+          snap.products ||
+          (prodMeta
+            ? {
+                name: prodMeta.name,
+                code: prodMeta.code || null,
+                unit_type: prodMeta.unit_type || 'pcs',
+                product_type: prodMeta.product_type || 'NFI',
+              }
+            : null),
+      };
+    });
+
+    const combinedLogs = [...activeLogs, ...cancelledLogs]
+      .sort(
+        (a, b) =>
+          new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      )
+      .slice(0, 650);
+
     return NextResponse.json(
       {
         ok: true,
@@ -165,7 +267,7 @@ export async function GET(req: NextRequest) {
         user_name: auth.userName,
         warehouses: warehouses || [],
         inventory,
-        damage_logs: damageLogs || [],
+        damage_logs: combinedLogs,
       },
       { headers: { 'Cache-Control': 'no-store, max-age=0' } }
     );
@@ -249,9 +351,50 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Snapshot post-deduction Final Stock into warehouse_txn_balances side table
+      const finalStocks: Record<string, number> = {};
+      if (!data?.idempotent) {
+        try {
+          const prodIds = Array.from(new Set(items.map((i: any) => i.product_id)));
+          const [{ data: invRows }, { data: recentRows }] = await Promise.all([
+            supabase
+              .from('inventory')
+              .select('product_id, quantity')
+              .eq('warehouse_id', warehouseId)
+              .in('product_id', prodIds),
+            supabase
+              .from('inventory_transactions')
+              .select('id, product_id')
+              .eq('warehouse_id', warehouseId)
+              .eq('transaction_type', 'DAMAGE')
+              .eq('created_at', createdAtIso)
+              .in('product_id', prodIds),
+          ]);
+
+          for (const row of invRows || []) {
+            finalStocks[String(row.product_id)] = Math.max(0, Number(row.quantity) || 0);
+          }
+
+          if (Array.isArray(recentRows) && recentRows.length > 0) {
+            const balUpserts = recentRows.map((r: any) => ({
+              txn_id: r.id,
+              module_type: 'DAMAGE',
+              balance_after: finalStocks[String(r.product_id)] ?? 0,
+              updated_at: new Date().toISOString(),
+            }));
+            await supabase
+              .from('warehouse_txn_balances')
+              .upsert(balUpserts, { onConflict: 'txn_id' });
+          }
+        } catch {
+          // Side-table snapshot error must never fail a committed deduction
+        }
+      }
+
       return NextResponse.json({
         ok: true,
         data,
+        final_stocks: finalStocks,
         message: data?.idempotent
           ? 'Duplicate submission prevented — gap/damage record was already saved.'
           : `Recorded ${data?.inserted_count || items.length} loss item(s) and deducted stock atomically.`,
@@ -272,7 +415,7 @@ export async function POST(req: NextRequest) {
 
       const { data: existing, error: findErr } = await supabase
         .from('inventory_transactions')
-        .select('id, warehouse_id, transaction_type')
+        .select('id, warehouse_id, product_id, quantity, remarks, transaction_type')
         .eq('id', txnId)
         .maybeSingle();
 
@@ -303,9 +446,35 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const finalStock = await fetchLiveInventoryQty(
+        supabase,
+        existing.warehouse_id,
+        existing.product_id
+      );
+
+      try {
+        await supabase.from('warehouse_txn_balances').upsert(
+          {
+            txn_id: txnId,
+            module_type: 'DAMAGE',
+            balance_after: finalStock,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'txn_id' }
+        );
+      } catch {
+        // ignore side-table snapshot errors
+      }
+
+      const oldQty = Number(existing.quantity) || 0;
       return NextResponse.json({
         ok: true,
         data,
+        old_quantity: oldQty,
+        new_quantity: newQty,
+        // Loss increased => stock decreased (-); Loss decreased => stock restored (+)
+        stock_delta: oldQty - newQty,
+        balance_after: finalStock,
         message: 'Gap/Damage record updated and warehouse stock re-adjusted atomically.',
       });
     }
@@ -316,9 +485,16 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Transaction ID is required.' }, { status: 400 });
       }
 
+      // Snapshot full details BEFORE reverting so we can archive cleanly
       const { data: existing, error: findErr } = await supabase
         .from('inventory_transactions')
-        .select('id, warehouse_id, transaction_type')
+        .select(
+          `
+          *,
+          warehouses (name, code),
+          products (name, code, unit_type, product_type)
+        `
+        )
         .eq('id', txnId)
         .maybeSingle();
 
@@ -343,10 +519,48 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const finalStock = await fetchLiveInventoryQty(
+        supabase,
+        existing.warehouse_id,
+        existing.product_id
+      );
+
+      // Archive into separate system_deleted_archive table (keeps inventory_transactions 100% clean)
+      try {
+        await Promise.all([
+          supabase.from('system_deleted_archive').insert({
+            module_type: 'WAREHOUSE_DAMAGE',
+            original_id: existing.id,
+            warehouse_id: existing.warehouse_id,
+            product_id: existing.product_id,
+            quantity: Number(existing.quantity) || 0,
+            balance_after: finalStock,
+            reference_no: existing.reference_no || null,
+            remarks: existing.remarks || null,
+            original_date: existing.created_at
+              ? String(existing.created_at).split('T')[0]
+              : getTodayGmt6(),
+            original_created_at: existing.created_at,
+            original_created_by_email: existing.created_by_email || null,
+            deleted_by: auth.userId,
+            deleted_by_email: auth.userEmail || null,
+            snapshot: {
+              warehouses: existing.warehouses || null,
+              products: existing.products || null,
+            },
+          }),
+          supabase.from('warehouse_txn_balances').delete().eq('txn_id', txnId),
+        ]);
+      } catch {
+        // Archive error must never fail a committed stock restore
+      }
+
       return NextResponse.json({
         ok: true,
         data,
-        message: 'Incident record deleted and deducted stock restored safely.',
+        restored_quantity: Number(existing.quantity) || 0,
+        balance_after: finalStock,
+        message: 'Incident record cancelled, archived for reference, and stock restored safely.',
       });
     }
 

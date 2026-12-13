@@ -3,21 +3,52 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
+import {
+  DEFAULT_MANIFEST_THEME_SETTINGS,
+  ManifestThemeSettings,
+  sanitizeManifestThemeSettings,
+} from '@/lib/manifestThemes';
+import {
+  DEFAULT_WHATSAPP_TEMPLATES,
+  WhatsAppTemplateConfig,
+  buildWhatsAppMessageFromTemplate,
+  sanitizeWhatsAppTemplates,
+} from '@/lib/whatsappBuilder';
 import DistributionHistorySection, {
   HistoryDistributionRecord,
   formatDisplayDate,
-  formatStoredWallTime,
-  getDisplayUserName,
-  getStreamBadgeClass,
 } from './components/DistributionHistorySection';
 import ReportSubmitModals, {
   ActionSuccessInfo,
   PendingSaveGroup,
   StockShortageItem,
 } from './components/ReportSubmitModals';
-import { Loader2, RotateCcw, Save, Trash2 } from 'lucide-react';
+import {
+  DuplicateReportAlertBanner,
+  LoadedEditModeBanner,
+  ManifestThemeSettingsModal,
+  ReportAnimationsStyle,
+} from './components/ManifestThemeAndAlertKit';
+import ManifestDraftCard, {
+  SharedDraftProductLine,
+  SharedHhCalcMode,
+} from './components/ManifestDraftCard';
+import ReportSummarySidebar, {
+  SummaryProductRow,
+} from './components/ReportSummarySidebar';
+import WhatsAppBuilderModal from './components/WhatsAppBuilderModal';
+import {
+  CheckCircle2,
+  Loader2,
+  MessageSquareText,
+  Palette,
+  Save,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 
-type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
+type HhCalcMode = SharedHhCalcMode;
+type DraftProductLine = SharedDraftProductLine;
 
 interface PortalItem {
   id: string;
@@ -170,16 +201,6 @@ interface LocalDraftRecord {
   saved_by_name: string;
 }
 
-interface DraftProductLine {
-  key: string;
-  product_id: string;
-  qty_per_hh: number;
-  report_column_header: string;
-  quantity: number;
-  item_hh: number;
-  hh_manually_edited: boolean;
-}
-
 interface DraftManifestBlock {
   manifest_id: string;
   distribution_point_id: string;
@@ -208,27 +229,8 @@ interface DraftManifestBlock {
 const ALL_DPS_VALUE = 'ALL_DPS';
 const LOCAL_DRAFT_PREFIX = 'dp_daily_draft_v1::';
 
-const NO_SPINNER_CLS =
-  '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
-
-const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
-  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-    e.preventDefault();
-  }
-};
-
 function isValidHhCalcMode(val: any): val is HhCalcMode {
   return val === 'max_item_hh' || val === 'sum_item_hh' || val === 'manual_required';
-}
-
-function getHhModeBadgeMeta(mode: HhCalcMode): { label: string; cls: string } {
-  if (mode === 'max_item_hh') {
-    return { label: 'Auto: MAX HH', cls: 'bg-teal-50 text-teal-800 border-teal-200' };
-  }
-  if (mode === 'manual_required') {
-    return { label: 'Manual HH Required', cls: 'bg-orange-50 text-orange-800 border-orange-300' };
-  }
-  return { label: 'Auto: SUM HH', cls: 'bg-blue-50 text-blue-800 border-blue-200' };
 }
 
 function computeAutoManifestHh(mode: HhCalcMode, lines: DraftProductLine[]): string {
@@ -543,6 +545,19 @@ export default function DpDailyReportGeneratorPage() {
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
   const [targetWorkerId, setTargetWorkerId] = useState<string>('AUTO');
 
+  // Global Manifest Card Theme & Dynamic WhatsApp Builder Settings (Controlled here, applies to BOTH pages)
+  const [manifestThemeSettings, setManifestThemeSettings] = useState<ManifestThemeSettings>(
+    DEFAULT_MANIFEST_THEME_SETTINGS
+  );
+  const [themeModalOpen, setThemeModalOpen] = useState<boolean>(false);
+  const [savingTheme, setSavingTheme] = useState<boolean>(false);
+
+  const [whatsappTemplates, setWhatsappTemplates] = useState<WhatsAppTemplateConfig[]>(
+    DEFAULT_WHATSAPP_TEMPLATES
+  );
+  const [waBuilderModalOpen, setWaBuilderModalOpen] = useState<boolean>(false);
+  const [savingWaTemplates, setSavingWaTemplates] = useState<boolean>(false);
+
   // Master data, Saved Drafts & History
   const [sites, setSites] = useState<PortalItem[]>([]);
   const [dps, setDps] = useState<DpItem[]>([]);
@@ -698,6 +713,25 @@ export default function DpDailyReportGeneratorPage() {
       if (!res.ok) throw new Error(data.error || 'Failed to load daily report data');
 
       if (data.today_dhaka) setTodayDhaka(data.today_dhaka);
+
+      if (data.manifest_theme_settings) {
+        const nextTheme = sanitizeManifestThemeSettings(data.manifest_theme_settings);
+        setManifestThemeSettings((prev) =>
+          prev.colorfulEnabled === nextTheme.colorfulEnabled &&
+          prev.animationEnabled === nextTheme.animationEnabled &&
+          prev.patternMode === nextTheme.patternMode
+            ? prev
+            : nextTheme
+        );
+      }
+
+      if (data.whatsapp_templates) {
+        const nextWa = sanitizeWhatsAppTemplates(data.whatsapp_templates);
+        setWhatsappTemplates((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextWa) ? prev : nextWa
+        );
+      }
+
       setSites(data.sites || []);
       setDps(data.distribution_points || []);
       setProducts(data.products || []);
@@ -826,15 +860,11 @@ export default function DpDailyReportGeneratorPage() {
           data = {};
         }
 
-        if (res.ok) {
-          return data;
-        }
+        if (res.ok) return data;
 
         const isRetryableStatus = res.status >= 500 || res.status === 408 || res.status === 429;
         const err: any = new Error(data.error || `Server error (${res.status})`);
-        if (!isRetryableStatus) {
-          err.noRetry = true;
-        }
+        if (!isRetryableStatus) err.noRetry = true;
         throw err;
       } catch (err: any) {
         lastError = err;
@@ -859,6 +889,44 @@ export default function DpDailyReportGeneratorPage() {
     }
 
     throw lastError || new Error('Submission failed after multiple attempts.');
+  };
+
+  // Save Global Card Theme Settings (applies to BOTH pages)
+  const handleSaveThemeSettings = async (next: ManifestThemeSettings) => {
+    setSavingTheme(true);
+    try {
+      const res = await callApi('save_manifest_theme_settings', next);
+      setManifestThemeSettings(
+        sanitizeManifestThemeSettings(res.manifest_theme_settings || next)
+      );
+      setThemeModalOpen(false);
+      showNotice(
+        'ok',
+        res.message || 'Manifest card theme saved globally for both report pages!'
+      );
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to save theme settings.');
+    } finally {
+      setSavingTheme(false);
+    }
+  };
+
+  // Save Global Dynamic WhatsApp Templates (applies to BOTH pages)
+  const handleSaveWhatsAppTemplates = async (nextTemplates: WhatsAppTemplateConfig[]) => {
+    setSavingWaTemplates(true);
+    try {
+      const res = await callApi('save_whatsapp_templates', { templates: nextTemplates });
+      setWhatsappTemplates(sanitizeWhatsAppTemplates(res.whatsapp_templates || nextTemplates));
+      setWaBuilderModalOpen(false);
+      showNotice(
+        'ok',
+        res.message || 'WhatsApp copy templates saved globally for both report pages!'
+      );
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Failed to save WhatsApp templates.');
+    } finally {
+      setSavingWaTemplates(false);
+    }
   };
 
   // Helpers
@@ -903,7 +971,6 @@ export default function DpDailyReportGeneratorPage() {
     return looksLpg ? 'LPG' : 'NFI';
   };
 
-  // streamFilter বাদ রাখা হয়েছে যাতে All / LPG / NFI ট্যাবে ক্লিক করলে ড্রাফট না হারায়
   const computeContextKey = (dpId: string, dt: string, incPend: boolean, incInact: boolean) =>
     `${dpId}|${dt}|${incPend}|${incInact}`;
 
@@ -929,7 +996,6 @@ export default function DpDailyReportGeneratorPage() {
     const targetDpIds = isAllDpsMode ? dps.map((d) => d.id) : [selectedDpId];
     const targetDpSet = new Set(targetDpIds);
 
-    // প্রতি DP-র জন্য সর্বশেষ ড্রাফট (Cloud বনাম LocalStorage) খুঁজে বের করা
     const draftByDp = new Map<
       string,
       {
@@ -997,7 +1063,11 @@ export default function DpDailyReportGeneratorPage() {
     }
 
     const eligibleManifests = manifests.filter((m) => {
-      if (draftManifestIds.has(m.id) && m.distribution_point_id && targetDpSet.has(m.distribution_point_id)) {
+      if (
+        draftManifestIds.has(m.id) &&
+        m.distribution_point_id &&
+        targetDpSet.has(m.distribution_point_id)
+      ) {
         return true;
       }
       if (!m.distribution_point_id || !targetDpSet.has(m.distribution_point_id)) return false;
@@ -1030,7 +1100,6 @@ export default function DpDailyReportGeneratorPage() {
 
       const dpDraft = draftByDp.get(dpId);
 
-      // অগ্রাধিকার ১: ওই DP-র সেভ করা ড্রাফট থাকলে সেটিই লোড হবে (GDT ওভাররাইট করবে না)
       if (dpDraft) {
         const savedM = dpDraft.payload.manifests?.[m.id];
         const savedProds = savedM?.products || [];
@@ -1101,7 +1170,6 @@ export default function DpDailyReportGeneratorPage() {
         };
       }
 
-      // অগ্রাধিকার ২: ওই DP-তে ড্রাফট না থাকলে GDT লাইভ ডেটা প্রি-ফিল (কিন্তু অটো-ড্রাফট সেভ হবে না)
       const matchedLive = findLatestLiveResult(
         lrSource,
         reportDate,
@@ -1158,7 +1226,6 @@ export default function DpDailyReportGeneratorPage() {
         };
       }
 
-      // অগ্রাধিকার ৩: খালি ড্রাফট
       const prodLines: DraftProductLine[] = rules.map((r, idx) => ({
         key: `${m.id}_${r.product_id}_${idx}`,
         product_id: r.product_id,
@@ -1195,7 +1262,6 @@ export default function DpDailyReportGeneratorPage() {
       };
     });
 
-    // সর্বশেষ ড্রাফট মেটাডাটা প্রস্তুত করা
     const draftEntries = Array.from(draftByDp.entries());
     let summaryMeta: {
       source: 'cloud' | 'local';
@@ -1224,7 +1290,7 @@ export default function DpDailyReportGeneratorPage() {
     setIsUserDirty(needsCloudSyncFromLocal);
   };
 
-  // Save Draft(s) to Cloud DB + LocalStorage (supports both Single DP and ALL_DPS mode)
+  // Save Draft(s) to Cloud DB + LocalStorage
   const persistDraftNow = useCallback(
     async (manualTrigger = false) => {
       if (loadedDist || !selectedDpId || !reportDate) return;
@@ -1335,11 +1401,9 @@ export default function DpDailyReportGeneratorPage() {
     [loadedDist, selectedDpId, reportDate, activeDraftMeta, authUserName, callApi, showNotice]
   );
 
-  // Debounced Auto-Save (কেবল ইউজার নিজে টাইপ/পরিবর্তন করলে — GDT প্রি-ফিল থেকে নয়)
   useEffect(() => {
     if (!isUserDirty || loadedDist || !selectedDpId || !reportDate) return;
 
-    // তাৎক্ষণিক লোকাল ব্যাকআপ
     if (selectedDpId !== ALL_DPS_VALUE) {
       const data = serializeBlocksForDp(draftBlocks, selectedDpId);
       writeLocalDraft({
@@ -1379,9 +1443,17 @@ export default function DpDailyReportGeneratorPage() {
     return () => {
       if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
     };
-  }, [draftBlocks, remarks, isUserDirty, loadedDist, selectedDpId, reportDate, authUserName, persistDraftNow]);
+  }, [
+    draftBlocks,
+    remarks,
+    isUserDirty,
+    loadedDist,
+    selectedDpId,
+    reportDate,
+    authUserName,
+    persistDraftNow,
+  ]);
 
-  // Discard Saved Draft (Cloud + Local) & Restore Fresh / GDT Pre-fill
   const handleDiscardDraft = async () => {
     if (!selectedDpId || !reportDate) return;
     const dpIdsToDelete =
@@ -1408,7 +1480,10 @@ export default function DpDailyReportGeneratorPage() {
       setSavedDrafts((prev) =>
         prev.filter(
           (d) =>
-            !(delSet.has(d.distribution_point_id) && String(d.report_date).split('T')[0] === reportDate)
+            !(
+              delSet.has(d.distribution_point_id) &&
+              String(d.report_date).split('T')[0] === reportDate
+            )
         )
       );
       buildDraftBlocksForContext(true);
@@ -1648,7 +1723,7 @@ export default function DpDailyReportGeneratorPage() {
     }
   }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, savedDrafts]);
 
-  // Apply Live GDT Results (does NOT auto-save draft — only fills screen inputs)
+  // Apply Live GDT Results
   const applyLiveResultsToDraft = (
     latestLiveResults: LiveResultRow[],
     allManifests: MasterManifest[],
@@ -1834,7 +1909,7 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Input Handlers (সব ইউজার এডিটে isUserDirty = true ও ডায়নামিক HH রিক্যালকুলেট)
+  // Input Handlers
   const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
     const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
@@ -2035,6 +2110,12 @@ export default function DpDailyReportGeneratorPage() {
     return draftBlocks.filter((b) => b.stream_type === streamFilter);
   }, [draftBlocks, streamFilter]);
 
+  const blockIndexByManifestId = useMemo(() => {
+    const map = new Map<string, number>();
+    visibleDraftBlocks.forEach((b, i) => map.set(b.manifest_id, i));
+    return map;
+  }, [visibleDraftBlocks]);
+
   const missingHhBlocks = useMemo(() => {
     return draftBlocks.filter((b) => {
       const hasActiveLine = b.products.some(
@@ -2046,7 +2127,7 @@ export default function DpDailyReportGeneratorPage() {
     });
   }, [draftBlocks]);
 
-  const productSummaryList = (() => {
+  const productSummaryList: SummaryProductRow[] = (() => {
     const totals = new Map<
       string,
       {
@@ -2314,7 +2395,6 @@ export default function DpDailyReportGeneratorPage() {
         (statusMsg) => setSubmitStatusText(statusMsg)
       );
 
-      // সাবমিশন সফল -> সংশ্লিষ্ট সব DP-র লোকাল ড্রাফট ক্লিয়ার
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
@@ -2446,47 +2526,30 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  const handleCopyWhatsAppSummary = async () => {
+  // Dynamic WhatsApp Copy driven by global Cube Builder templates
+  const handleCopyWhatsAppTemplate = async (tpl: WhatsAppTemplateConfig) => {
     const headerTitle = isAllDpsMode
       ? 'All Distribution Points'
       : selectedDp?.name || 'Distribution Point';
-    const lines: string[] = [
-      `*Daily Distribution Report (${streamFilter === 'ALL' ? 'LPG & NFI' : streamFilter})*`,
-      `DP: ${headerTitle}`,
-      `Date: ${formatDisplayDate(reportDate)} (GMT+6)`,
-      '',
-    ];
-
-    for (const dpGroup of blocksByDp) {
-      const activeInDp = dpGroup.blocks.filter((b) =>
-        b.products.some((p) => p.product_id && (p.quantity > 0 || p.item_hh > 0))
-      );
-      if (activeInDp.length === 0) continue;
-
-      if (isAllDpsMode) {
-        lines.push(`*--- ${dpGroup.dpName} ---*`);
-      }
-
-      for (const b of activeInDp) {
-        const nonZero = b.products.filter((p) => p.product_id && (p.quantity > 0 || p.item_hh > 0));
-        const optHh = b.total_hh.trim() ? ` | Manifest HH: ${b.total_hh.trim()}` : '';
-        lines.push(`• [${b.stream_type}] *${b.title}*${optHh}`);
-        for (const p of nonZero) {
-          const prod = productById(p.product_id);
-          const hhLabel = p.item_hh !== p.quantity ? ` (${p.item_hh} HH)` : '';
-          lines.push(`   - ${prod?.name || 'Item'}: ${p.quantity}${hhLabel}`);
-        }
-      }
-      lines.push('');
-    }
-
-    if (remarks.trim()) {
-      lines.push(`Remarks: ${remarks.trim()}`);
-    }
-
+    const text = buildWhatsAppMessageFromTemplate(tpl, {
+      streamFilter,
+      dpHeaderLabel: headerTitle,
+      formattedDate: formatDisplayDate(reportDate),
+      isAllDpsMode,
+      dpGroups: blocksByDp.map((g) => ({ dpName: g.dpName, blocks: g.blocks })),
+      getProductMeta: (pid) => {
+        const prod = productById(pid);
+        return {
+          name: prod?.name || 'Item',
+          code: prod?.code || null,
+          unit_type: prod?.unit_type || 'pcs',
+        };
+      },
+      remarks,
+    });
     try {
-      await navigator.clipboard.writeText(lines.join('\n').trim());
-      showNotice('ok', 'Formatted WhatsApp EOD summary copied to clipboard.');
+      await navigator.clipboard.writeText(text);
+      showNotice('ok', `"${tpl.buttonLabel}" copied to clipboard!`);
     } catch {
       showNotice('err', 'Could not access clipboard.');
     }
@@ -2516,6 +2579,33 @@ export default function DpDailyReportGeneratorPage() {
 
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
+      <ReportAnimationsStyle />
+
+      {/* Floating Gradient Toast */}
+      {notice && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-md animate-in slide-in-from-top-2">
+          <div
+            className={`px-4 py-3 rounded-2xl shadow-2xl border border-white/20 text-white text-xs sm:text-sm font-extrabold flex items-center justify-between gap-2 ${
+              notice.type === 'err'
+                ? 'bg-gradient-to-r from-rose-600 via-red-600 to-orange-500'
+                : 'bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-500'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {notice.type === 'err' ? <XCircle size={17} /> : <CheckCircle2 size={17} />}
+              <span>{notice.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="font-black text-white/80 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Sporty Dark Header */}
       <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-sky-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
         <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-3">
@@ -2542,6 +2632,29 @@ export default function DpDailyReportGeneratorPage() {
                 ? 'Worker: Fetching...'
                 : 'Workers: Offline'}
             </span>
+
+            {/* Global Card Theme Settings Button (Applies to BOTH Pages) */}
+            <button
+              type="button"
+              onClick={() => setThemeModalOpen(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-xl bg-gradient-to-r from-fuchsia-600 to-amber-500 hover:brightness-110 text-white shadow-sm transition active:scale-95 cursor-pointer"
+              title="Configure global manifest card colors & animation for both report pages"
+            >
+              <Palette size={13} />
+              <span>Card Theme</span>
+            </button>
+
+            {/* Global Dynamic WhatsApp Cube Builder Button (Applies to BOTH Pages) */}
+            <button
+              type="button"
+              onClick={() => setWaBuilderModalOpen(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:brightness-110 text-white shadow-sm transition active:scale-95 cursor-pointer"
+              title="Customize WhatsApp copy buttons & cube layout for both report pages"
+            >
+              <MessageSquareText size={13} />
+              <span>WA Builder</span>
+            </button>
+
             <Link
               href="/automation/dp-manifests"
               className="text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500 transition"
@@ -2564,28 +2677,9 @@ export default function DpDailyReportGeneratorPage() {
         </div>
       </header>
 
-      <div className="w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-5">
-        {notice && (
-          <div
-            className={`px-4 py-3 rounded-2xl text-sm font-bold border flex items-center justify-between gap-2 shadow-sm ${
-              notice.type === 'ok'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-800'
-            }`}
-          >
-            <span>{notice.text}</span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              className="text-xs font-black opacity-70 hover:opacity-100 cursor-pointer"
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
+      <div className="w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-4 sm:space-y-5">
         {/* Spacious Control & Auto-Fetch Bar */}
-        <div className="bg-white border border-indigo-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+        <div className="bg-white border border-indigo-200 rounded-2xl p-3.5 sm:p-5 shadow-sm space-y-4">
           {/* Row 1: Distribution Point + Stream View */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end text-xs">
             <div className="lg:col-span-7">
@@ -2848,8 +2942,7 @@ export default function DpDailyReportGeneratorPage() {
                 </p>
                 <p className="text-sky-800 font-semibold mt-0.5">
                   Last saved by <strong>{activeDraftMeta.savedByName}</strong> at{' '}
-                  <strong>{activeDraftMeta.savedAtText}</strong>. Draft takes priority over GDT
-                  auto-fill until submitted or discarded.
+                  <strong>{activeDraftMeta.savedAtText}</strong>.
                 </p>
               </div>
             </div>
@@ -2876,54 +2969,26 @@ export default function DpDailyReportGeneratorPage() {
           </div>
         )}
 
-        {/* Editing Loaded Report Banner OR Same-Day Existing Report Warning Banner */}
+        {/* Shared High-Visibility Edit Mode Banner OR Red Gradient Duplicate Alert Banner */}
         {loadedDist ? (
-          <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-amber-950 font-bold">
-              <span className="text-base">✏️</span>
-              <span>
-                Full Manifest Edit Mode — Updating{' '}
-                <code className="px-1.5 py-0.5 rounded bg-white border border-amber-300 font-mono">
-                  DIST-{loadedDist.id.split('-')[0].toUpperCase()}
-                </code>{' '}
-                ({dpNameById(loadedDist.distribution_point_id)} •{' '}
-                {formatDisplayDate(loadedDist.distribution_date)}). Any newly added products or
-                manifests will be saved into this same transaction.
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={handleExitLoadedEditMode}
-              className="px-3 py-1.5 rounded-lg bg-white border border-amber-400 text-amber-900 font-bold hover:bg-amber-100 shrink-0 cursor-pointer"
-            >
-              Cancel Edit / New Report Mode
-            </button>
-          </div>
+          <LoadedEditModeBanner
+            txnShortId={loadedDist.id.split('-')[0].toUpperCase()}
+            dpLabel={dpNameById(loadedDist.distribution_point_id)}
+            formattedDate={formatDisplayDate(loadedDist.distribution_date)}
+            onCancel={handleExitLoadedEditMode}
+          />
         ) : (
           sameDateReportsForActiveDp.length > 0 && (
-            <div className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 text-amber-900 font-bold">
-                <span className="text-base">⚠️</span>
-                <span>
-                  Notice: <strong>{sameDateReportsForActiveDp.length}</strong> report(s) already
-                  submitted for <strong>{formatDisplayDate(reportDate)}</strong>
-                  {!isAllDpsMode && selectedDp ? ` at ${selectedDp.name}` : ''}. Click{' '}
-                  <strong>Load to Edit / Add Items</strong> to add new products into the same
-                  transaction, or confirm double warning for an emergency separate report.
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleLoadPreviousReport(sameDateReportsForActiveDp[0])}
-                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100 shrink-0 cursor-pointer"
-              >
-                Load to Edit / Add Items
-              </button>
-            </div>
+            <DuplicateReportAlertBanner
+              existingCount={sameDateReportsForActiveDp.length}
+              formattedDate={formatDisplayDate(reportDate)}
+              dpLabel={!isAllDpsMode && selectedDp ? selectedDp.name : undefined}
+              onLoadExisting={() => handleLoadPreviousReport(sameDateReportsForActiveDp[0])}
+            />
           )
         )}
 
-        {/* Main 2-Column Workspace */}
+        {/* Main 2-Column Workspace (Desktop: Sticky Floating Summary on Right) */}
         {loading ? (
           <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm font-bold text-slate-500">
             Loading Distribution Report Generator...
@@ -2932,19 +2997,23 @@ export default function DpDailyReportGeneratorPage() {
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
             {/* LEFT (8 cols): Unified LPG + NFI Manifest Draft Blocks */}
             <div className="xl:col-span-8 space-y-4">
-              <div className="bg-white border border-slate-200 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
-                <span className="text-xs font-black text-slate-800">
-                  Manifests in Draft ({visibleDraftBlocks.length}) —{' '}
-                  {isAllDpsMode
-                    ? `All DPs (${blocksByDp.length})`
-                    : selectedDp?.name || 'Select DP'}{' '}
-                  ({streamFilter === 'ALL' ? 'LPG + NFI Combined' : streamFilter})
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs sm:text-sm font-black text-slate-900">
+                    Manifests in Draft ({visibleDraftBlocks.length}) —{' '}
+                    {isAllDpsMode
+                      ? `All DPs (${blocksByDp.length})`
+                      : selectedDp?.name || 'Select DP'}{' '}
+                    <span className="text-slate-500 font-bold">
+                      ({streamFilter === 'ALL' ? 'LPG + NFI Combined' : streamFilter})
+                    </span>
+                  </span>
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-slate-100">
                   <select
                     value={manualAddManifestId}
                     onChange={(e) => setManualAddManifestId(e.target.value)}
-                    className="text-xs px-2.5 py-1.5 border border-slate-300 rounded-xl bg-white max-w-xs cursor-pointer"
+                    className="w-full sm:flex-1 text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold outline-none focus:border-indigo-500 cursor-pointer"
                   >
                     <option value="">+ Add another manifest manually...</option>
                     {manifests
@@ -2960,7 +3029,7 @@ export default function DpDailyReportGeneratorPage() {
                     type="button"
                     onClick={handleAddManualManifestBlock}
                     disabled={!manualAddManifestId}
-                    className="text-xs font-bold px-3.5 py-1.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                    className="w-full sm:w-auto text-xs font-bold px-4 py-2 rounded-xl bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer shrink-0"
                   >
                     Add
                   </button>
@@ -2986,7 +3055,7 @@ export default function DpDailyReportGeneratorPage() {
                 </div>
               ) : (
                 blocksByDp.map((dpGroup) => (
-                  <div key={dpGroup.dpId} className="space-y-3">
+                  <div key={dpGroup.dpId} className="space-y-3.5">
                     {isAllDpsMode && (
                       <div className="bg-slate-900 text-white rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
                         <div className="flex items-center gap-2">
@@ -3001,321 +3070,25 @@ export default function DpDailyReportGeneratorPage() {
                       </div>
                     )}
 
-                    {dpGroup.blocks.map((block) => {
-                      const isLpg = block.stream_type === 'LPG';
-                      const hhBadge = getHhModeBadgeMeta(block.hh_calc_mode);
-                      const hasActiveLine = block.products.some(
-                        (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
-                      );
-                      const parsedHh = parseInt(block.total_hh.trim(), 10);
-                      const isMissingRequiredHh =
-                        hasActiveLine && (!Number.isFinite(parsedHh) || parsedHh <= 0);
-
-                      return (
-                        <div
-                          id={`manifest-block-${block.manifest_id}`}
-                          key={block.manifest_id}
-                          className={`bg-white rounded-2xl border overflow-hidden shadow-sm border-l-4 ${
-                            isLpg ? 'border-l-indigo-600' : 'border-l-emerald-600'
-                          } ${
-                            isMissingRequiredHh
-                              ? 'border-rose-400 ring-2 ring-rose-100'
-                              : block.restored_from_draft
-                              ? 'border-sky-300'
-                              : block.fetch_status === 'matched'
-                              ? 'border-emerald-300'
-                              : 'border-slate-200'
-                          }`}
-                        >
-                          <div
-                            className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
-                              isMissingRequiredHh
-                                ? 'bg-rose-50/50 border-rose-200'
-                                : block.restored_from_draft
-                                ? 'bg-sky-50/40 border-sky-200'
-                                : block.fetch_status === 'matched'
-                                ? 'bg-emerald-50/40 border-emerald-200'
-                                : 'bg-slate-50 border-slate-200'
-                            }`}
-                          >
-                            <div className="space-y-1 min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  className={`text-[10px] font-extrabold uppercase px-2.5 py-0.5 rounded-full text-white ${
-                                    isLpg ? 'bg-indigo-600' : 'bg-emerald-600'
-                                  }`}
-                                >
-                                  {block.stream_type}
-                                </span>
-                                <span
-                                  className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
-                                    block.entry_mode === 'auto'
-                                      ? 'bg-slate-800 text-white'
-                                      : block.entry_mode === 'hybrid'
-                                      ? 'bg-amber-500 text-white'
-                                      : 'bg-slate-600 text-white'
-                                  }`}
-                                >
-                                  {block.entry_mode}
-                                </span>
-                                {block.manifest_type && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
-                                    {block.manifest_type}
-                                  </span>
-                                )}
-                                <span
-                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${hhBadge.cls}`}
-                                >
-                                  {hhBadge.label}
-                                </span>
-                                {block.restored_from_draft && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800">
-                                    💾 From Draft
-                                  </span>
-                                )}
-                                {block.fetch_status === 'matched' && !block.restored_from_draft && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                                    ✓ Auto-Matched ({formatDhakaTime(block.last_fetched_at)})
-                                  </span>
-                                )}
-                                {block.fetch_status === 'no_rows' && !block.restored_from_draft && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
-                                    0 rows on portal for {reportDate}
-                                  </span>
-                                )}
-                              </div>
-                              <h3 className="text-sm font-bold text-slate-900 [overflow-wrap:anywhere]">
-                                {block.title}
-                              </h3>
-                              {block.source_daily_report_name && (
-                                <p className="text-[11px] text-slate-500">
-                                  Source Report: <strong>{block.source_daily_report_name}</strong>
-                                  {block.raw_preview && (
-                                    <span className="ml-2 text-indigo-700 font-mono">
-                                      [{block.raw_preview}]
-                                    </span>
-                                  )}
-                                </p>
-                              )}
-                            </div>
-
-                            {/* Dynamic & Mandatory Manifest Total HH Input */}
-                            <div className="flex flex-col items-end gap-1 shrink-0">
-                              <div
-                                className={`flex items-center gap-2 rounded-xl px-3 py-1.5 border-2 transition ${
-                                  isMissingRequiredHh
-                                    ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-200'
-                                    : block.hh_calc_mode === 'manual_required' && !block.total_hh
-                                    ? 'bg-amber-50 border-amber-400'
-                                    : block.total_hh_manually_edited
-                                    ? 'bg-indigo-50 border-indigo-400'
-                                    : 'bg-white border-slate-300'
-                                }`}
-                                title="Manifest-level Total HH (required whenever distributed quantity > 0)"
-                              >
-                                <label
-                                  className={`text-xs font-black ${
-                                    isMissingRequiredHh ? 'text-rose-700' : 'text-slate-700'
-                                  }`}
-                                >
-                                  Total HH{hasActiveLine ? ' *' : ''}:
-                                </label>
-                                <input
-                                  type="number"
-                                  inputMode="numeric"
-                                  min={0}
-                                  value={block.total_hh}
-                                  placeholder={
-                                    hasActiveLine
-                                      ? 'Required'
-                                      : block.hh_calc_mode === 'manual_required'
-                                      ? 'Manual'
-                                      : 'Auto'
-                                  }
-                                  onWheel={(e) => e.currentTarget.blur()}
-                                  onKeyDown={preventArrowKeyStep}
-                                  onChange={(e) =>
-                                    updateBlockTotalHh(block.manifest_id, e.target.value)
-                                  }
-                                  className={`w-20 text-right font-black text-sm focus:outline-none bg-transparent ${NO_SPINNER_CLS} ${
-                                    isMissingRequiredHh
-                                      ? 'text-rose-700 placeholder:text-rose-400'
-                                      : 'text-indigo-700 placeholder:text-slate-300 placeholder:font-semibold'
-                                  }`}
-                                />
-                                {block.hh_calc_mode !== 'manual_required' &&
-                                  block.total_hh_manually_edited && (
-                                    <button
-                                      type="button"
-                                      onClick={() => resetBlockTotalHhToAuto(block.manifest_id)}
-                                      className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-0.5 cursor-pointer"
-                                      title="Restore automatic HH calculation"
-                                    >
-                                      <RotateCcw size={10} />
-                                      <span>Auto</span>
-                                    </button>
-                                  )}
-                              </div>
-
-                              {isMissingRequiredHh && (
-                                <span className="text-[10px] font-black text-rose-600">
-                                  ⚠ Enter Manifest Total HH before submit
-                                </span>
-                              )}
-                              {!isMissingRequiredHh && block.total_hh_manually_edited && (
-                                <span className="text-[10px] font-bold text-indigo-700">
-                                  Manual override active
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="p-3.5 space-y-2">
-                            {block.products.length === 0 ? (
-                              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
-                                <span>
-                                  No warehouse products mapped to this manifest yet. Add one
-                                  manually below or configure default products in Master Manifests.
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => addManualProductLine(block.manifest_id)}
-                                  className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white cursor-pointer"
-                                >
-                                  + Add Product Line
-                                </button>
-                              </div>
-                            ) : (
-                              <>
-                                <div className="overflow-x-auto">
-                                  <table className="w-full text-xs text-left border-collapse">
-                                    <thead>
-                                      <tr className="border-b border-slate-200 text-[11px] text-slate-500 uppercase">
-                                        <th className="py-1.5 pr-2">Warehouse Product</th>
-                                        <th className="py-1.5 px-2 text-right w-28">
-                                          Avail. Stock
-                                        </th>
-                                        <th className="py-1.5 px-2 text-right w-32">
-                                          Distributed Qty
-                                        </th>
-                                        <th className="py-1.5 pl-2 text-right w-32">Item HH</th>
-                                      </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100">
-                                      {block.products.map((pl) => {
-                                        const { whId, available, isOpenStock } =
-                                          getAvailableStockFor(
-                                            block.distribution_point_id,
-                                            block.stream_type,
-                                            pl.product_id
-                                          );
-                                        const isOver =
-                                          !isOpenStock && Boolean(whId) && pl.quantity > available;
-
-                                        return (
-                                          <tr key={pl.key} className="hover:bg-slate-50/70">
-                                            <td className="py-2 pr-2 min-w-[220px]">
-                                              <select
-                                                value={pl.product_id}
-                                                onChange={(e) =>
-                                                  updateProductLine(block.manifest_id, pl.key, {
-                                                    product_id: e.target.value,
-                                                  })
-                                                }
-                                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold cursor-pointer"
-                                              >
-                                                <option value="">-- Select Product --</option>
-                                                {products.map((p) => (
-                                                  <option key={p.id} value={p.id}>
-                                                    {p.name} {p.code ? `[${p.code}]` : ''}
-                                                  </option>
-                                                ))}
-                                              </select>
-                                            </td>
-                                            <td className="py-2 px-2 text-right font-mono">
-                                              {isOpenStock ? (
-                                                <span className="font-bold text-amber-600">∞</span>
-                                              ) : whId && pl.product_id ? (
-                                                <span
-                                                  className={`font-bold ${
-                                                    isOver ? 'text-rose-600' : 'text-slate-700'
-                                                  }`}
-                                                >
-                                                  {available}
-                                                </span>
-                                              ) : (
-                                                <span className="text-slate-400">-</span>
-                                              )}
-                                            </td>
-                                            <td className="py-2 px-2 text-right">
-                                              <input
-                                                type="number"
-                                                inputMode="numeric"
-                                                min={0}
-                                                value={pl.quantity === 0 ? '' : pl.quantity}
-                                                placeholder="0"
-                                                onWheel={(e) => e.currentTarget.blur()}
-                                                onKeyDown={preventArrowKeyStep}
-                                                onChange={(e) =>
-                                                  handleProductQtyChange(
-                                                    block.manifest_id,
-                                                    pl,
-                                                    e.target.value
-                                                  )
-                                                }
-                                                className={`w-28 px-2.5 py-1.5 text-right font-bold rounded-lg border ${NO_SPINNER_CLS} ${
-                                                  isOver
-                                                    ? 'border-rose-400 bg-rose-50 text-rose-800'
-                                                    : 'border-slate-300 bg-white text-slate-900'
-                                                }`}
-                                              />
-                                            </td>
-                                            <td className="py-2 pl-2 text-right">
-                                              <input
-                                                type="number"
-                                                inputMode="numeric"
-                                                min={0}
-                                                value={pl.item_hh === 0 ? '' : pl.item_hh}
-                                                placeholder="0"
-                                                onWheel={(e) => e.currentTarget.blur()}
-                                                onKeyDown={preventArrowKeyStep}
-                                                onChange={(e) =>
-                                                  handleProductHhChange(
-                                                    block.manifest_id,
-                                                    pl,
-                                                    e.target.value
-                                                  )
-                                                }
-                                                title="Individual product HH (saved to existing total_hh column for Daily Report)"
-                                                className={`w-28 px-2.5 py-1.5 text-right font-bold rounded-lg border ${NO_SPINNER_CLS} ${
-                                                  pl.hh_manually_edited
-                                                    ? 'border-indigo-400 bg-indigo-50/70 text-indigo-900'
-                                                    : 'border-slate-300 bg-white text-indigo-700'
-                                                }`}
-                                              />
-                                            </td>
-                                          </tr>
-                                        );
-                                      })}
-                                    </tbody>
-                                  </table>
-                                </div>
-
-                                <div className="pt-1 flex justify-end">
-                                  <button
-                                    type="button"
-                                    onClick={() => addManualProductLine(block.manifest_id)}
-                                    className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
-                                  >
-                                    + Add Manual Product Row
-                                  </button>
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {dpGroup.blocks.map((block) => (
+                      <ManifestDraftCard
+                        key={block.manifest_id}
+                        block={block}
+                        index={blockIndexByManifestId.get(block.manifest_id) ?? 0}
+                        themeSettings={manifestThemeSettings}
+                        products={products}
+                        reportDate={reportDate}
+                        isAutomationView={true}
+                        formatSyncTime={formatDhakaTime}
+                        getAvailableStockFor={getAvailableStockFor}
+                        onUpdateTotalHh={updateBlockTotalHh}
+                        onResetTotalHh={resetBlockTotalHhToAuto}
+                        onUpdateProductLine={updateProductLine}
+                        onProductQtyChange={handleProductQtyChange}
+                        onProductHhChange={handleProductHhChange}
+                        onAddManualProductLine={addManualProductLine}
+                      />
+                    ))}
                   </div>
                 ))
               )}
@@ -3337,258 +3110,32 @@ export default function DpDailyReportGeneratorPage() {
               </div>
             </div>
 
-            {/* RIGHT (4 cols): Stock Check & Final Summary + Save Draft + Load Previous Report */}
-            <div className="xl:col-span-4 space-y-4">
-              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-                <div className="p-4 bg-slate-900 text-white space-y-1">
-                  <h2 className="text-sm font-black">Stock Check &amp; Final Report Summary</h2>
-                  <p className="text-[11px] text-slate-300">
-                    {isAllDpsMode ? 'All Distribution Points' : selectedDp?.name || 'DP'} •{' '}
-                    {streamFilter === 'ALL' ? 'LPG & NFI Combined' : streamFilter} •{' '}
-                    {formatDisplayDate(reportDate)}
-                  </p>
-                </div>
-
-                <div className="p-4 space-y-4">
-                  {missingHhBlocks.length > 0 && (
-                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
-                      <p className="font-extrabold">
-                        ⚠ Manifest Total HH Missing ({missingHhBlocks.length})
-                      </p>
-                      <p className="text-[11px]">
-                        Enter <strong>Total HH</strong> for:{' '}
-                        {missingHhBlocks.map((m) => m.title).join(', ')}
-                      </p>
-                    </div>
-                  )}
-
-                  {stockShortages.length > 0 && (
-                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
-                      <p className="font-extrabold">
-                        ⚠ Stock Mismatch Warning ({stockShortages.length} product(s))
-                      </p>
-                      <p className="text-[11px]">
-                        Distributed quantity exceeds available warehouse inventory for highlighted
-                        items below. Review before submitting!
-                      </p>
-                    </div>
-                  )}
-
-                  <div className="space-y-1.5">
-                    <h3 className="text-xs font-bold text-slate-700">
-                      Product Totals vs Warehouse Stock
-                    </h3>
-                    {productSummaryList.length === 0 ? (
-                      <p className="text-xs text-slate-400 italic">
-                        No non-zero product quantities in draft yet.
-                      </p>
-                    ) : (
-                      <div className="border border-slate-200 rounded-xl overflow-x-auto">
-                        <table className="w-full text-[11px] text-left border-collapse">
-                          <thead className="bg-slate-100 text-slate-600">
-                            <tr>
-                              <th className="px-2.5 py-2">Product</th>
-                              <th className="px-2 py-2 text-right">Qty</th>
-                              <th className="px-2 py-2 text-right">HH</th>
-                              <th className="px-2 py-2 text-right">Stock</th>
-                              <th className="px-2.5 py-2 text-right">Rem.</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {productSummaryList.map((ps) => (
-                              <tr
-                                key={ps.key}
-                                className={ps.is_shortage ? 'bg-rose-50 text-rose-900' : ''}
-                              >
-                                <td className="px-2.5 py-2 font-semibold break-words">
-                                  <span
-                                    className={`inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded mr-1 text-white ${
-                                      ps.stream === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
-                                    }`}
-                                  >
-                                    {ps.stream}
-                                  </span>
-                                  {ps.product_name}
-                                  {isAllDpsMode && (
-                                    <span className="block text-[9px] text-slate-400 font-normal">
-                                      {ps.dp_name}
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="px-2 py-2 text-right font-black text-slate-900">
-                                  {ps.draft_qty}
-                                </td>
-                                <td className="px-2 py-2 text-right font-bold text-indigo-700">
-                                  {ps.draft_hh}
-                                </td>
-                                <td className="px-2 py-2 text-right font-mono">
-                                  {ps.is_open_stock
-                                    ? '∞'
-                                    : ps.warehouse_id
-                                    ? ps.effective_available
-                                    : '-'}
-                                </td>
-                                <td
-                                  className={`px-2.5 py-2 text-right font-mono font-bold ${
-                                    ps.is_shortage ? 'text-rose-700' : 'text-emerald-700'
-                                  }`}
-                                >
-                                  {ps.is_open_stock
-                                    ? '∞'
-                                    : ps.warehouse_id
-                                    ? ps.remaining_after
-                                    : '-'}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="space-y-2 pt-2 border-t border-slate-100">
-                    <button
-                      type="button"
-                      onClick={handleInitiateSubmit}
-                      disabled={saveGroups.length === 0 || checkingDuplicate || savingReport}
-                      className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-40 shadow-sm cursor-pointer"
-                    >
-                      {checkingDuplicate
-                        ? 'Checking Same-Day Reports...'
-                        : loadedDist
-                        ? `Review & Update DIST-${loadedDist.id.split('-')[0].toUpperCase()}`
-                        : saveGroups.length > 1
-                        ? `Review & Submit ${saveGroups.length} DP Reports (${totalLinesToSave} Lines)`
-                        : `Review & Submit Combined Report (${totalLinesToSave} Lines)`}
-                    </button>
-
-                    {!loadedDist ? (
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => persistDraftNow(true)}
-                          disabled={
-                            draftSaveState === 'saving' ||
-                            (saveGroups.length === 0 && !remarks.trim())
-                          }
-                          className="py-2 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-900 text-xs font-extrabold disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          {draftSaveState === 'saving' ? (
-                            <Loader2 size={13} className="animate-spin" />
-                          ) : (
-                            <Save size={13} />
-                          )}
-                          <span>{draftSaveState === 'saving' ? 'Saving...' : 'Save Draft'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleCopyWhatsAppSummary}
-                          disabled={saveGroups.length === 0}
-                          className="py-2 px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
-                        >
-                          WhatsApp EOD
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={handleCopyWhatsAppSummary}
-                        disabled={saveGroups.length === 0}
-                        className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
-                      >
-                        Copy WhatsApp EOD Summary
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* STATIC Load Previous Report Card */}
-              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-                <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-800">
-                    Load Previous Report ({formatDisplayDate(reportDate)}) •{' '}
-                    {reportsOnSelectedDate.length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => fetchData(reportDate, activeJobIds, historyLimit)}
-                    className="text-[11px] font-semibold text-indigo-600 hover:underline shrink-0 cursor-pointer"
-                  >
-                    Refresh
-                  </button>
-                </div>
-
-                {reportsOnSelectedDate.length === 0 ? (
-                  <div className="p-5 text-center text-xs text-slate-400">
-                    No distribution reports submitted yet for {formatDisplayDate(reportDate)}.
-                  </div>
-                ) : (
-                  <div className="divide-y divide-slate-100">
-                    {reportsOnSelectedDate.map((dist) => {
-                      const dItems = dist.distribution_items || [];
-                      const sumQty = dItems.reduce((a, b) => a + (Number(b.quantity) || 0), 0);
-                      const streamLbl = (dist.distribution_type || '').trim().toUpperCase();
-                      const isLoaded = loadedDist?.id === dist.id;
-                      const dpLabel =
-                        dist.distribution_points?.name || dpNameById(dist.distribution_point_id);
-
-                      return (
-                        <div
-                          key={dist.id}
-                          className={`p-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
-                            isLoaded ? 'bg-amber-50/70' : 'hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {streamLbl && (
-                                <span
-                                  className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getStreamBadgeClass(
-                                    streamLbl
-                                  )}`}
-                                >
-                                  {streamLbl}
-                                </span>
-                              )}
-                              <span className="font-bold text-slate-900 truncate">{dpLabel}</span>
-                            </div>
-                            <p className="text-[11px] text-slate-500">
-                              <span className="font-mono font-bold text-indigo-600">
-                                DIST-{dist.id.split('-')[0].toUpperCase()}
-                              </span>{' '}
-                              • {dItems.length} line(s) • Qty: <strong>{sumQty}</strong>
-                            </p>
-                            <p className="text-[10px] text-slate-400">
-                              By {getDisplayUserName(dist.created_by_name, dist.created_by_email)} •{' '}
-                              {dist.submitted_at_gmt6 || formatStoredWallTime(dist.created_at)}
-                            </p>
-                          </div>
-
-                          <div className="shrink-0">
-                            {isLoaded ? (
-                              <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-amber-200 text-amber-950">
-                                Loaded
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleLoadPreviousReport(dist)}
-                                className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
-                              >
-                                Load
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
+            {/* RIGHT (4 cols): Reusable Floating Summary Sidebar (Sticky on Desktop, Normal on Mobile) */}
+            <ReportSummarySidebar
+              dpLabel={isAllDpsMode ? 'All Distribution Points' : selectedDp?.name || 'DP'}
+              streamFilter={streamFilter}
+              reportDate={reportDate}
+              isAllDpsMode={isAllDpsMode}
+              totalLinesToSave={totalLinesToSave}
+              missingHhTitles={missingHhBlocks.map((m) => m.title)}
+              stockShortagesCount={stockShortages.length}
+              productSummaryList={productSummaryList}
+              canSubmit={saveGroups.length > 0}
+              checkingDuplicate={checkingDuplicate}
+              savingReport={savingReport}
+              loadedDist={loadedDist}
+              onInitiateSubmit={handleInitiateSubmit}
+              draftSaveState={draftSaveState}
+              canSaveDraft={saveGroups.length > 0 || Boolean(remarks.trim())}
+              onSaveDraft={() => persistDraftNow(true)}
+              whatsappTemplates={whatsappTemplates}
+              onCopyWhatsAppTemplate={handleCopyWhatsAppTemplate}
+              onOpenWhatsAppBuilder={() => setWaBuilderModalOpen(true)}
+              previousReports={reportsOnSelectedDate}
+              dpNameById={dpNameById}
+              onRefreshPrevious={() => fetchData(reportDate, activeJobIds, historyLimit)}
+              onLoadPreviousReport={handleLoadPreviousReport}
+            />
           </div>
         )}
 
@@ -3606,6 +3153,24 @@ export default function DpDailyReportGeneratorPage() {
           onDeleteConfirm={handleHistoryDeleteConfirm}
         />
       </div>
+
+      {/* GLOBAL MANIFEST CARD THEME SETTINGS MODAL (AFFECTS BOTH PAGES) */}
+      <ManifestThemeSettingsModal
+        open={themeModalOpen}
+        settings={manifestThemeSettings}
+        saving={savingTheme}
+        onClose={() => setThemeModalOpen(false)}
+        onSave={handleSaveThemeSettings}
+      />
+
+      {/* GLOBAL DYNAMIC WHATSAPP CUBE BUILDER MODAL (AFFECTS BOTH PAGES) */}
+      <WhatsAppBuilderModal
+        open={waBuilderModalOpen}
+        templates={whatsappTemplates}
+        saving={savingWaTemplates}
+        onClose={() => setWaBuilderModalOpen(false)}
+        onSave={handleSaveWhatsAppTemplates}
+      />
 
       <ReportSubmitModals
         reportDate={reportDate}

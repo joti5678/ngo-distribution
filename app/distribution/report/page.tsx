@@ -3,12 +3,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
+import {
+  DEFAULT_MANIFEST_THEME_SETTINGS,
+  ManifestThemeSettings,
+  sanitizeManifestThemeSettings,
+} from '@/lib/manifestThemes';
+import {
+  DEFAULT_WHATSAPP_TEMPLATES,
+  WhatsAppTemplateConfig,
+  buildWhatsAppMessageFromTemplate,
+  sanitizeWhatsAppTemplates,
+} from '@/lib/whatsappBuilder';
 import DistributionHistorySection, {
   HistoryDistributionRecord,
   formatDisplayDate,
-  formatStoredWallTime,
-  getDisplayUserName,
-  getStreamBadgeClass,
 } from '../../automation/dp-daily-report/components/DistributionHistorySection';
 import ReportSubmitModals, {
   ActionSuccessInfo,
@@ -16,22 +24,32 @@ import ReportSubmitModals, {
   StockShortageItem,
 } from '../../automation/dp-daily-report/components/ReportSubmitModals';
 import {
+  DuplicateReportAlertBanner,
+  LoadedEditModeBanner,
+  ReportAnimationsStyle,
+} from '../../automation/dp-daily-report/components/ManifestThemeAndAlertKit';
+import ManifestDraftCard, {
+  SharedDraftProductLine,
+  SharedHhCalcMode,
+} from '../../automation/dp-daily-report/components/ManifestDraftCard';
+import ReportSummarySidebar, {
+  SummaryProductRow,
+} from '../../automation/dp-daily-report/components/ReportSummarySidebar';
+import {
   ArrowLeft,
   CheckCircle2,
   ClipboardCheck,
   ClipboardList,
-  Copy,
   Loader2,
   Plus,
   RefreshCw,
-  RotateCcw,
   Save,
-  Send,
   Trash2,
   XCircle,
 } from 'lucide-react';
 
-type HhCalcMode = 'max_item_hh' | 'sum_item_hh' | 'manual_required';
+type HhCalcMode = SharedHhCalcMode;
+type DraftProductLine = SharedDraftProductLine;
 
 interface PortalItem {
   id: string;
@@ -165,16 +183,6 @@ interface LocalDraftRecord {
   saved_by_name: string;
 }
 
-interface DraftProductLine {
-  key: string;
-  product_id: string;
-  qty_per_hh: number;
-  report_column_header: string;
-  quantity: number;
-  item_hh: number;
-  hh_manually_edited: boolean;
-}
-
 interface DraftManifestBlock {
   manifest_id: string;
   distribution_point_id: string;
@@ -199,27 +207,8 @@ interface DraftManifestBlock {
 
 const LOCAL_DRAFT_PREFIX = 'dp_daily_draft_v1::';
 
-const NO_SPINNER_CLS =
-  '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
-
-const preventArrowKeyStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
-  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-    e.preventDefault();
-  }
-};
-
 function isValidHhCalcMode(val: any): val is HhCalcMode {
   return val === 'max_item_hh' || val === 'sum_item_hh' || val === 'manual_required';
-}
-
-function getHhModeBadgeMeta(mode: HhCalcMode): { label: string; cls: string } {
-  if (mode === 'max_item_hh') {
-    return { label: 'Auto: MAX HH', cls: 'bg-teal-50 text-teal-800 border-teal-200' };
-  }
-  if (mode === 'manual_required') {
-    return { label: 'Manual HH Required', cls: 'bg-orange-50 text-orange-800 border-orange-300' };
-  }
-  return { label: 'Auto: SUM HH', cls: 'bg-blue-50 text-blue-800 border-blue-200' };
 }
 
 function computeAutoManifestHh(mode: HhCalcMode, lines: DraftProductLine[]): string {
@@ -261,7 +250,7 @@ function writeLocalDraft(record: LocalDraftRecord) {
       JSON.stringify(record)
     );
   } catch {
-    // স্টোরেজ কোটা পূর্ণ হলে সাইলেন্টলি স্কিপ করবে
+    // ignore storage quota errors
   }
 }
 
@@ -500,6 +489,12 @@ export default function UserDailyDistributionReportPage() {
 
   const [loading, setLoading] = useState<boolean>(true);
   const [fetchedForDate, setFetchedForDate] = useState<string>('');
+  const [manifestThemeSettings, setManifestThemeSettings] = useState<ManifestThemeSettings>(
+    DEFAULT_MANIFEST_THEME_SETTINGS
+  );
+  const [whatsappTemplates, setWhatsappTemplates] = useState<WhatsAppTemplateConfig[]>(
+    DEFAULT_WHATSAPP_TEMPLATES
+  );
   const [sites, setSites] = useState<PortalItem[]>([]);
   const [dps, setDps] = useState<DpItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
@@ -514,7 +509,7 @@ export default function UserDailyDistributionReportPage() {
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
   const [savedDrafts, setSavedDrafts] = useState<SavedDraftRow[]>([]);
 
-  // Workspace Selection (GMT+6 তারিখ ও URL Query Support)
+  // Workspace Selection
   const preferredDpIdRef = useRef<string>('');
   const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
@@ -616,6 +611,13 @@ export default function UserDailyDistributionReportPage() {
         if (data.auth_user) {
           setAuthUserName(data.auth_user.name || 'User');
           setNoDpAssigned(Boolean(data.auth_user.no_dp_assigned));
+        }
+
+        if (data.manifest_theme_settings) {
+          setManifestThemeSettings(sanitizeManifestThemeSettings(data.manifest_theme_settings));
+        }
+        if (data.whatsapp_templates) {
+          setWhatsappTemplates(sanitizeWhatsAppTemplates(data.whatsapp_templates));
         }
 
         const allowedDps: DpItem[] = data.distribution_points || [];
@@ -1071,11 +1073,7 @@ export default function UserDailyDistributionReportPage() {
         const savedAtText = res.saved_at_gmt6 || formatDhakaTime(new Date().toISOString());
         const savedByName = res.saved_by_name || authUserName;
 
-        setActiveDraftMeta({
-          source: 'cloud',
-          savedAtText,
-          savedByName,
-        });
+        setActiveDraftMeta({ source: 'cloud', savedAtText, savedByName });
         setDraftSaveState('saved');
         setIsUserDirty(false);
 
@@ -1116,7 +1114,6 @@ export default function UserDailyDistributionReportPage() {
     [loadedDist, selectedDpId, reportDate, authUserName, callApi, showNotice]
   );
 
-  // Debounced Auto-Save
   useEffect(() => {
     if (!isUserDirty || loadedDist || !selectedDpId || !reportDate) return;
 
@@ -1149,7 +1146,6 @@ export default function UserDailyDistributionReportPage() {
     persistDraftNow,
   ]);
 
-  // Discard Saved Draft (Cloud + Local) & Restore Fresh / GDT State
   const handleDiscardDraft = async () => {
     if (!selectedDpId || !reportDate) return;
     setDiscardingDraft(true);
@@ -1294,9 +1290,7 @@ export default function UserDailyDistributionReportPage() {
         valid_to: masterM.valid_to,
         effective_active: computeManifestActiveOnDate(masterM, distDateStr),
         total_hh: savedHhStr,
-        total_hh_manually_edited: Boolean(
-          savedManifestHhRow && savedHhStr !== autoFromLoaded
-        ),
+        total_hh_manually_edited: Boolean(savedManifestHhRow && savedHhStr !== autoFromLoaded),
         prefilled_from_portal: false,
         restored_from_draft: false,
         last_synced_at: null,
@@ -1386,11 +1380,11 @@ export default function UserDailyDistributionReportPage() {
     showNotice('ok', 'Switched back to New Report Draft mode.');
   };
 
-  const handleManualRefresh = () => {
+  const handleManualRefresh = async () => {
     if (!isUserDirty && !loadedDist) {
       setDraftInitializedKey('');
     }
-    fetchData(reportDate, historyLimit);
+    await fetchData(reportDate, historyLimit);
   };
 
   const currentContextKey = computeContextKey(selectedDpId, reportDate);
@@ -1597,7 +1591,6 @@ export default function UserDailyDistributionReportPage() {
     return { whId, available: currentStock + prevAddedBack, isOpenStock: false };
   };
 
-  // Mandatory Manifest Total HH Validation
   const missingHhBlocks = useMemo(() => {
     return draftBlocks.filter((b) => {
       const hasActiveLine = b.products.some(
@@ -1614,8 +1607,7 @@ export default function UserDailyDistributionReportPage() {
     return draftBlocks.filter((b) => b.stream_type === streamFilter);
   }, [draftBlocks, streamFilter]);
 
-  // Product Totals vs Warehouse Stock
-  const productSummaryList = (() => {
+  const productSummaryList: SummaryProductRow[] = (() => {
     const totals = new Map<
       string,
       {
@@ -1683,7 +1675,6 @@ export default function UserDailyDistributionReportPage() {
       remaining_after: p.remaining_after,
     }));
 
-  // Combined 1 Transaction per DP (LPG + NFI together)
   const saveGroups: PendingSaveGroup[] = (() => {
     const groupMap = new Map<
       string,
@@ -1767,7 +1758,6 @@ export default function UserDailyDistributionReportPage() {
 
   const prefilledCount = draftBlocks.filter((b) => b.prefilled_from_portal).length;
 
-  // Step 1 on Submit: Mandatory Manifest Total HH Check -> Duplicate Check -> Review Popup
   const handleInitiateSubmit = async () => {
     if (saveGroups.length === 0 || !reportDate) {
       showNotice('err', 'Enter at least one product quantity or HH before submitting.');
@@ -1829,7 +1819,6 @@ export default function UserDailyDistributionReportPage() {
     setReviewModalOpen(true);
   };
 
-  // Step 2: Confirm & Submit via Atomic RPC + Auto-Retry + Clear Draft
   const handleConfirmSubmitReport = async () => {
     if (saveGroups.length === 0 || !reportDate) return;
     setSavingReport(true);
@@ -1995,34 +1984,28 @@ export default function UserDailyDistributionReportPage() {
     }
   };
 
-  const handleCopyWhatsAppSummary = async () => {
-    const lines: string[] = [
-      `*Daily Distribution Report (${streamFilter === 'ALL' ? 'LPG & NFI' : streamFilter})*`,
-      `DP: ${selectedDp?.name || 'Distribution Point'}`,
-      `Date: ${formatDisplayDate(reportDate)} (GMT+6)`,
-      '',
-    ];
-
-    for (const b of visibleDraftBlocks) {
-      const nonZero = b.products.filter((p) => p.product_id && (p.quantity > 0 || p.item_hh > 0));
-      if (nonZero.length === 0) continue;
-      const optHh = b.total_hh.trim() ? ` | Manifest HH: ${b.total_hh.trim()}` : '';
-      lines.push(`• [${b.stream_type}] *${b.title}*${optHh}`);
-      for (const p of nonZero) {
-        const prod = productById(p.product_id);
-        const hhLabel = p.item_hh !== p.quantity ? ` (${p.item_hh} HH)` : '';
-        lines.push(`   - ${prod?.name || 'Item'}: ${p.quantity}${hhLabel}`);
-      }
-    }
-
-    if (remarks.trim()) {
-      lines.push('');
-      lines.push(`Remarks: ${remarks.trim()}`);
-    }
-
+  // Dynamic WhatsApp Copy driven by global Cube Builder templates
+  const handleCopyWhatsAppTemplate = async (tpl: WhatsAppTemplateConfig) => {
+    const dpLabel = selectedDp?.name || 'Distribution Point';
+    const text = buildWhatsAppMessageFromTemplate(tpl, {
+      streamFilter,
+      dpHeaderLabel: dpLabel,
+      formattedDate: formatDisplayDate(reportDate),
+      isAllDpsMode: false,
+      dpGroups: [{ dpName: dpLabel, blocks: visibleDraftBlocks }],
+      getProductMeta: (pid) => {
+        const prod = productById(pid);
+        return {
+          name: prod?.name || 'Item',
+          code: prod?.code || null,
+          unit_type: prod?.unit_type || 'pcs',
+        };
+      },
+      remarks,
+    });
     try {
-      await navigator.clipboard.writeText(lines.join('\n').trim());
-      showNotice('ok', 'Formatted WhatsApp EOD summary copied to clipboard.');
+      await navigator.clipboard.writeText(text);
+      showNotice('ok', `"${tpl.buttonLabel}" copied to clipboard!`);
     } catch {
       showNotice('err', 'Could not access clipboard.');
     }
@@ -2033,30 +2016,7 @@ export default function UserDailyDistributionReportPage() {
 
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-12">
-      <style
-        dangerouslySetInnerHTML={{
-          __html: `
-            @keyframes spinConicRing {
-              0% { transform: rotate(0deg); }
-              100% { transform: rotate(360deg); }
-            }
-            @keyframes hueShiftGlow {
-              0% { background-position: 0% 50%; }
-              50% { background-position: 100% 50%; }
-              100% { background-position: 0% 50%; }
-            }
-            .animate-conic-ring {
-              background: conic-gradient(from 0deg, #fde047, #34d399, #38bdf8, #a78bfa, #f472b6, #fde047);
-              animation: spinConicRing 2.6s linear infinite;
-            }
-            .animate-gradient-pill {
-              background: linear-gradient(90deg, #f59e0b, #10b981, #0ea5e9, #8b5cf6, #ec4899, #f59e0b);
-              background-size: 300% 300%;
-              animation: hueShiftGlow 4s ease infinite;
-            }
-          `,
-        }}
-      />
+      <ReportAnimationsStyle />
 
       {/* Floating Gradient Toast */}
       {notice && (
@@ -2104,7 +2064,7 @@ export default function UserDailyDistributionReportPage() {
               </h1>
               <p className="text-[11px] text-indigo-200/85 font-semibold truncate">
                 Submit combined LPG &amp; NFI daily distribution with dynamic Manifest HH &amp;
-                shared cloud draft (GMT+6)
+                shared cloud draft
               </p>
             </div>
           </div>
@@ -2124,10 +2084,10 @@ export default function UserDailyDistributionReportPage() {
         </div>
       </header>
 
-      <div className="w-full max-w-[1680px] mx-auto p-3.5 sm:p-5 space-y-5">
-        {/* Spacious 2-Row Top Control Bar */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+      <div className="w-full max-w-[1680px] mx-auto p-3 sm:p-5 space-y-4 sm:space-y-5">
+        {/* Top Control Bar */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5 shadow-sm space-y-3.5">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-end">
             <div className="lg:col-span-7">
               <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
                 Assigned Distribution Point (DP) *
@@ -2161,8 +2121,8 @@ export default function UserDailyDistributionReportPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
-            <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-2.5">
               <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">
                 Stream View:
               </span>
@@ -2170,7 +2130,7 @@ export default function UserDailyDistributionReportPage() {
                 <button
                   type="button"
                   onClick={() => setStreamFilter('ALL')}
-                  className={`px-3.5 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
                     streamFilter === 'ALL'
                       ? 'bg-slate-900 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -2181,7 +2141,7 @@ export default function UserDailyDistributionReportPage() {
                 <button
                   type="button"
                   onClick={() => setStreamFilter('LPG')}
-                  className={`px-3.5 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
                     streamFilter === 'LPG'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -2192,7 +2152,7 @@ export default function UserDailyDistributionReportPage() {
                 <button
                   type="button"
                   onClick={() => setStreamFilter('NFI')}
-                  className={`px-3.5 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg font-black text-xs transition cursor-pointer ${
                     streamFilter === 'NFI'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-white'
@@ -2221,7 +2181,7 @@ export default function UserDailyDistributionReportPage() {
                   <Save size={12} />
                   <span>
                     {activeDraftMeta.source === 'cloud' ? 'Shared Draft Saved' : 'Local Backup'}:{' '}
-                    {activeDraftMeta.savedAtText} ({activeDraftMeta.savedByName})
+                    {activeDraftMeta.savedAtText}
                   </span>
                 </span>
               )}
@@ -2229,8 +2189,7 @@ export default function UserDailyDistributionReportPage() {
                 <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
                   <CheckCircle2 size={13} className="text-emerald-600" />
                   <span>
-                    Pre-filled for <strong>{prefilledCount}</strong> manifest(s) on{' '}
-                    <strong>{formatDisplayDate(reportDate)}</strong>
+                    Pre-filled for <strong>{prefilledCount}</strong> manifest(s)
                   </span>
                 </span>
               )}
@@ -2273,8 +2232,7 @@ export default function UserDailyDistributionReportPage() {
                     </p>
                     <p className="text-sky-800 font-semibold mt-0.5">
                       Last saved by <strong>{activeDraftMeta.savedByName}</strong> at{' '}
-                      <strong>{activeDraftMeta.savedAtText}</strong>. Draft takes priority over GDT
-                      auto-fill until submitted or discarded.
+                      <strong>{activeDraftMeta.savedAtText}</strong>.
                     </p>
                   </div>
                 </div>
@@ -2301,97 +2259,26 @@ export default function UserDailyDistributionReportPage() {
               </div>
             )}
 
-            {/* Editing Loaded Report Banner OR High-Visibility Duplicate Report Alert Banner */}
+            {/* Shared High-Visibility Edit Mode Banner OR Duplicate Report Alert Banner */}
             {loadedDist ? (
-              <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white rounded-2xl px-5 py-4 shadow-lg border-2 border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-start sm:items-center gap-3">
-                  <div className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center text-xl shrink-0">
-                    ✏️
-                  </div>
-                  <div className="text-xs sm:text-sm leading-snug">
-                    <p className="font-black tracking-wide uppercase text-[11px] text-amber-100">
-                      Full Manifest Edit Mode Active
-                    </p>
-                    <p className="font-bold mt-0.5">
-                      Updating{' '}
-                      <span className="px-2 py-0.5 rounded bg-white text-amber-950 font-mono font-black mx-0.5">
-                        DIST-{loadedDist.id.split('-')[0].toUpperCase()}
-                      </span>{' '}
-                      ({dpNameById(loadedDist.distribution_point_id)} •{' '}
-                      {formatDisplayDate(loadedDist.distribution_date)}). Any new items added will
-                      save into this same transaction.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleExitLoadedEditMode}
-                  className="px-4 py-2 rounded-xl bg-white text-amber-950 font-extrabold text-xs hover:bg-amber-50 shadow-md shrink-0 transition-transform active:scale-95 cursor-pointer"
-                >
-                  ✕ Cancel Edit Mode
-                </button>
-              </div>
+              <LoadedEditModeBanner
+                txnShortId={loadedDist.id.split('-')[0].toUpperCase()}
+                dpLabel={dpNameById(loadedDist.distribution_point_id)}
+                formattedDate={formatDisplayDate(loadedDist.distribution_date)}
+                onCancel={handleExitLoadedEditMode}
+              />
             ) : (
               sameDateReportsForSelectedDp.length > 0 && (
-                <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-red-700 via-rose-600 to-red-700 text-white p-4 sm:p-5 shadow-xl border-2 border-red-400">
-                  <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                    <div className="flex items-start gap-3.5">
-                      <div className="relative flex items-center justify-center w-11 h-11 rounded-full bg-white/15 border border-white/30 shrink-0 mt-0.5">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-yellow-300 opacity-30" />
-                        <span className="text-xl relative">⚠️</span>
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="inline-block text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-yellow-300 text-red-950 shadow-xs">
-                            Report Already Submitted
-                          </span>
-                          <span className="text-xs font-extrabold text-rose-100">
-                            {sameDateReportsForSelectedDp.length} existing report
-                            {sameDateReportsForSelectedDp.length > 1 ? 's' : ''} found
-                          </span>
-                        </div>
-                        <p className="text-xs sm:text-sm font-bold leading-relaxed text-white">
-                          A report is already submitted for{' '}
-                          <span className="px-1.5 py-0.5 rounded bg-white text-red-800 font-black">
-                            {formatDisplayDate(reportDate)}
-                          </span>{' '}
-                          at{' '}
-                          <span className="underline decoration-yellow-300 decoration-2 underline-offset-2 font-black text-yellow-100">
-                            {selectedDp?.name}
-                          </span>
-                          . Click <strong className="text-yellow-200">Load to Edit / Add Items</strong>{' '}
-                          to update the existing transaction, or proceed with double confirmation
-                          for an urgent separate report.
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="shrink-0 flex justify-start lg:justify-end">
-                      <button
-                        type="button"
-                        onClick={() => handleLoadPreviousReport(sameDateReportsForSelectedDp[0])}
-                        className="relative inline-flex items-center justify-center p-[3px] rounded-full overflow-hidden group shadow-2xl hover:scale-[1.04] active:scale-[0.98] transition-all cursor-pointer"
-                      >
-                        <span className="animate-conic-ring absolute inset-[-120%] opacity-95 group-hover:opacity-100" />
-                        <span className="relative inline-flex items-center gap-2.5 px-5 py-2.5 rounded-full bg-slate-950 group-hover:bg-slate-900 text-white font-black text-xs sm:text-sm tracking-wide transition-colors">
-                          <span className="relative flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-yellow-300 opacity-75" />
-                            <span className="animate-gradient-pill relative inline-flex rounded-full h-3.5 w-3.5 border border-white/70" />
-                          </span>
-                          <span>Load to Edit / Add Items</span>
-                          <span className="transition-transform duration-200 group-hover:translate-x-1 text-yellow-300 font-black">
-                            →
-                          </span>
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                <DuplicateReportAlertBanner
+                  existingCount={sameDateReportsForSelectedDp.length}
+                  formattedDate={formatDisplayDate(reportDate)}
+                  dpLabel={selectedDp?.name}
+                  onLoadExisting={() => handleLoadPreviousReport(sameDateReportsForSelectedDp[0])}
+                />
               )
             )}
 
-            {/* Main 2-Column Workspace */}
+            {/* Main 2-Column Workspace (Desktop: Sticky Floating Summary on Right) */}
             {loading ? (
               <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center flex flex-col items-center justify-center gap-2 text-slate-500 font-bold">
                 <Loader2 size={26} className="animate-spin text-indigo-600" />
@@ -2427,11 +2314,11 @@ export default function UserDailyDistributionReportPage() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-slate-100">
                       <select
                         value={manualAddManifestId}
                         onChange={(e) => setManualAddManifestId(e.target.value)}
-                        className="flex-1 min-w-[220px] text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold outline-none focus:border-indigo-500 cursor-pointer"
+                        className="w-full sm:flex-1 text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold outline-none focus:border-indigo-500 cursor-pointer"
                       >
                         <option value="">+ Add another existing manifest manually...</option>
                         {manifests
@@ -2450,7 +2337,7 @@ export default function UserDailyDistributionReportPage() {
                         type="button"
                         onClick={handleAddManualManifestBlock}
                         disabled={!manualAddManifestId}
-                        className="text-xs font-bold px-4 py-2 rounded-xl bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
+                        className="w-full sm:w-auto text-xs font-bold px-4 py-2 rounded-xl bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
                       >
                         Add to Draft
                       </button>
@@ -2478,297 +2365,25 @@ export default function UserDailyDistributionReportPage() {
                       </div>
                     </div>
                   ) : (
-                    visibleDraftBlocks.map((block, idx) => {
-                      const isLpg = block.stream_type === 'LPG';
-                      const hhBadge = getHhModeBadgeMeta(block.hh_calc_mode);
-                      const hasActiveLine = block.products.some(
-                        (pl) => pl.product_id && (pl.quantity > 0 || pl.item_hh > 0)
-                      );
-                      const parsedHh = parseInt(block.total_hh.trim(), 10);
-                      const isMissingRequiredHh =
-                        hasActiveLine && (!Number.isFinite(parsedHh) || parsedHh <= 0);
-
-                      return (
-                        <div
-                          id={`manifest-block-${block.manifest_id}`}
-                          key={block.manifest_id}
-                          className={`bg-white rounded-2xl border overflow-hidden shadow-sm border-l-4 ${
-                            isLpg ? 'border-l-indigo-600' : 'border-l-emerald-600'
-                          } ${
-                            isMissingRequiredHh
-                              ? 'border-rose-400 ring-2 ring-rose-100'
-                              : block.restored_from_draft
-                              ? 'border-sky-300'
-                              : block.prefilled_from_portal
-                              ? 'border-emerald-300'
-                              : 'border-slate-200'
-                          }`}
-                        >
-                          <div
-                            className={`p-3.5 border-b flex flex-wrap items-start justify-between gap-3 ${
-                              isMissingRequiredHh
-                                ? 'bg-rose-50/50 border-rose-200'
-                                : block.restored_from_draft
-                                ? 'bg-sky-50/40 border-sky-200'
-                                : block.prefilled_from_portal
-                                ? 'bg-emerald-50/40 border-emerald-200'
-                                : 'bg-slate-50 border-slate-200'
-                            }`}
-                          >
-                            <div className="space-y-1 min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-200 text-slate-800">
-                                  #{idx + 1}
-                                </span>
-                                <span
-                                  className={`text-[10px] font-extrabold uppercase px-2.5 py-0.5 rounded-full text-white ${
-                                    isLpg ? 'bg-indigo-600' : 'bg-emerald-600'
-                                  }`}
-                                >
-                                  {block.stream_type}
-                                </span>
-                                {block.manifest_type && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
-                                    {block.manifest_type}
-                                  </span>
-                                )}
-                                <span
-                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${hhBadge.cls}`}
-                                >
-                                  {hhBadge.label}
-                                </span>
-                                {block.restored_from_draft && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800">
-                                    💾 From Draft
-                                  </span>
-                                )}
-                                {block.prefilled_from_portal && !block.restored_from_draft && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                                    ✓ Data Synced ({formatDhakaTime(block.last_synced_at)})
-                                  </span>
-                                )}
-                              </div>
-                              <h3 className="text-sm font-bold text-slate-900 [overflow-wrap:anywhere]">
-                                {block.title}
-                              </h3>
-                            </div>
-
-                            {/* Dynamic & Mandatory Manifest Total HH Input */}
-                            <div className="flex flex-col items-end gap-1 shrink-0">
-                              <div
-                                className={`flex items-center gap-2 rounded-xl px-3 py-1.5 border-2 transition ${
-                                  isMissingRequiredHh
-                                    ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-200'
-                                    : block.hh_calc_mode === 'manual_required' && !block.total_hh
-                                    ? 'bg-amber-50 border-amber-400'
-                                    : block.total_hh_manually_edited
-                                    ? 'bg-indigo-50 border-indigo-400'
-                                    : 'bg-white border-slate-300'
-                                }`}
-                                title="Manifest-level Total HH (required whenever distributed quantity > 0)"
-                              >
-                                <label
-                                  className={`text-xs font-black ${
-                                    isMissingRequiredHh ? 'text-rose-700' : 'text-slate-700'
-                                  }`}
-                                >
-                                  Total HH{hasActiveLine ? ' *' : ''}:
-                                </label>
-                                <input
-                                  type="number"
-                                  inputMode="numeric"
-                                  min={0}
-                                  value={block.total_hh}
-                                  placeholder={
-                                    hasActiveLine
-                                      ? 'Required'
-                                      : block.hh_calc_mode === 'manual_required'
-                                      ? 'Manual'
-                                      : 'Auto'
-                                  }
-                                  onWheel={(e) => e.currentTarget.blur()}
-                                  onKeyDown={preventArrowKeyStep}
-                                  onChange={(e) =>
-                                    updateBlockTotalHh(block.manifest_id, e.target.value)
-                                  }
-                                  className={`w-20 text-right font-black text-sm focus:outline-none bg-transparent ${NO_SPINNER_CLS} ${
-                                    isMissingRequiredHh
-                                      ? 'text-rose-700 placeholder:text-rose-400'
-                                      : 'text-indigo-700 placeholder:text-slate-300 placeholder:font-semibold'
-                                  }`}
-                                />
-                                {block.hh_calc_mode !== 'manual_required' &&
-                                  block.total_hh_manually_edited && (
-                                    <button
-                                      type="button"
-                                      onClick={() => resetBlockTotalHhToAuto(block.manifest_id)}
-                                      className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-0.5 cursor-pointer"
-                                      title="Restore automatic HH calculation"
-                                    >
-                                      <RotateCcw size={10} />
-                                      <span>Auto</span>
-                                    </button>
-                                  )}
-                              </div>
-
-                              {isMissingRequiredHh && (
-                                <span className="text-[10px] font-black text-rose-600">
-                                  ⚠ Enter Manifest Total HH before submit
-                                </span>
-                              )}
-                              {!isMissingRequiredHh && block.total_hh_manually_edited && (
-                                <span className="text-[10px] font-bold text-indigo-700">
-                                  Manual override active
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="p-3.5 space-y-2">
-                            {block.products.length === 0 ? (
-                              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
-                                <span>
-                                  No warehouse products assigned to this manifest yet. Add a product
-                                  row below.
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => addManualProductLine(block.manifest_id)}
-                                  className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white cursor-pointer"
-                                >
-                                  + Add Product Row
-                                </button>
-                              </div>
-                            ) : (
-                              <>
-                                <div className="overflow-x-auto">
-                                  <table className="w-full text-xs text-left border-collapse">
-                                    <thead>
-                                      <tr className="border-b border-slate-200 text-[11px] text-slate-500 uppercase">
-                                        <th className="py-1.5 pr-2">Warehouse Product</th>
-                                        <th className="py-1.5 px-2 text-right w-28">
-                                          Avail. Stock
-                                        </th>
-                                        <th className="py-1.5 px-2 text-right w-32">
-                                          Distributed Qty
-                                        </th>
-                                        <th className="py-1.5 pl-2 text-right w-32">Item HH</th>
-                                      </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100">
-                                      {block.products.map((pl) => {
-                                        const { whId, available, isOpenStock } =
-                                          getAvailableStockFor(
-                                            block.distribution_point_id,
-                                            block.stream_type,
-                                            pl.product_id
-                                          );
-                                        const isOver =
-                                          !isOpenStock && Boolean(whId) && pl.quantity > available;
-
-                                        return (
-                                          <tr key={pl.key} className="hover:bg-slate-50/70">
-                                            <td className="py-2 pr-2 min-w-[220px]">
-                                              <select
-                                                value={pl.product_id}
-                                                onChange={(e) =>
-                                                  updateProductLine(block.manifest_id, pl.key, {
-                                                    product_id: e.target.value,
-                                                  })
-                                                }
-                                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-semibold cursor-pointer"
-                                              >
-                                                <option value="">-- Select Product --</option>
-                                                {products.map((p) => (
-                                                  <option key={p.id} value={p.id}>
-                                                    {p.name} {p.code ? `[${p.code}]` : ''}
-                                                  </option>
-                                                ))}
-                                              </select>
-                                            </td>
-                                            <td className="py-2 px-2 text-right font-mono tabular-nums">
-                                              {isOpenStock ? (
-                                                <span className="font-bold text-amber-600">∞</span>
-                                              ) : whId && pl.product_id ? (
-                                                <span
-                                                  className={`font-bold ${
-                                                    isOver ? 'text-rose-600' : 'text-slate-700'
-                                                  }`}
-                                                >
-                                                  {available}
-                                                </span>
-                                              ) : (
-                                                <span className="text-slate-400">-</span>
-                                              )}
-                                            </td>
-                                            <td className="py-2 px-2 text-right">
-                                              <input
-                                                type="number"
-                                                inputMode="numeric"
-                                                min={0}
-                                                value={pl.quantity === 0 ? '' : pl.quantity}
-                                                placeholder="0"
-                                                onWheel={(e) => e.currentTarget.blur()}
-                                                onKeyDown={preventArrowKeyStep}
-                                                onChange={(e) =>
-                                                  handleProductQtyChange(
-                                                    block.manifest_id,
-                                                    pl,
-                                                    e.target.value
-                                                  )
-                                                }
-                                                className={`w-28 px-2.5 py-1.5 text-right font-bold rounded-lg border ${NO_SPINNER_CLS} ${
-                                                  isOver
-                                                    ? 'border-rose-400 bg-rose-50 text-rose-800'
-                                                    : 'border-slate-300 bg-white text-slate-900'
-                                                }`}
-                                              />
-                                            </td>
-                                            <td className="py-2 pl-2 text-right">
-                                              <input
-                                                type="number"
-                                                inputMode="numeric"
-                                                min={0}
-                                                value={pl.item_hh === 0 ? '' : pl.item_hh}
-                                                placeholder="0"
-                                                onWheel={(e) => e.currentTarget.blur()}
-                                                onKeyDown={preventArrowKeyStep}
-                                                onChange={(e) =>
-                                                  handleProductHhChange(
-                                                    block.manifest_id,
-                                                    pl,
-                                                    e.target.value
-                                                  )
-                                                }
-                                                className={`w-28 px-2.5 py-1.5 text-right font-bold rounded-lg border ${NO_SPINNER_CLS} ${
-                                                  pl.hh_manually_edited
-                                                    ? 'border-indigo-400 bg-indigo-50/70 text-indigo-900'
-                                                    : 'border-slate-300 bg-white text-indigo-700'
-                                                }`}
-                                              />
-                                            </td>
-                                          </tr>
-                                        );
-                                      })}
-                                    </tbody>
-                                  </table>
-                                </div>
-
-                                <div className="pt-1 flex justify-end">
-                                  <button
-                                    type="button"
-                                    onClick={() => addManualProductLine(block.manifest_id)}
-                                    className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
-                                  >
-                                    + Add Manual Product Row
-                                  </button>
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })
+                    visibleDraftBlocks.map((block, idx) => (
+                      <ManifestDraftCard
+                        key={block.manifest_id}
+                        block={block}
+                        index={idx}
+                        themeSettings={manifestThemeSettings}
+                        products={products}
+                        reportDate={reportDate}
+                        isAutomationView={false}
+                        formatSyncTime={formatDhakaTime}
+                        getAvailableStockFor={getAvailableStockFor}
+                        onUpdateTotalHh={updateBlockTotalHh}
+                        onResetTotalHh={resetBlockTotalHhToAuto}
+                        onUpdateProductLine={updateProductLine}
+                        onProductQtyChange={handleProductQtyChange}
+                        onProductHhChange={handleProductHhChange}
+                        onAddManualProductLine={addManualProductLine}
+                      />
+                    ))
                   )}
 
                   {/* Remarks Box */}
@@ -2789,270 +2404,31 @@ export default function UserDailyDistributionReportPage() {
                   </div>
                 </div>
 
-                {/* RIGHT (4 cols): Stock Check Summary + Save Draft + Load Previous Report */}
-                <div className="xl:col-span-4 space-y-4">
-                  <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-                    <div className="p-4 bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 text-white space-y-1">
-                      <h2 className="text-sm font-black">Stock Check &amp; Final Report Summary</h2>
-                      <p className="text-[11px] text-slate-300">
-                        {selectedDp?.name || 'DP'} •{' '}
-                        {streamFilter === 'ALL' ? 'LPG & NFI Combined' : streamFilter} •{' '}
-                        <span className="text-amber-300 font-bold">
-                          {formatDisplayDate(reportDate)}
-                        </span>
-                      </p>
-                    </div>
-
-                    <div className="p-4 space-y-4">
-                      {missingHhBlocks.length > 0 && (
-                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
-                          <p className="font-extrabold">
-                            ⚠ Manifest Total HH Missing ({missingHhBlocks.length})
-                          </p>
-                          <p className="text-[11px]">
-                            Enter <strong>Total HH</strong> for:{' '}
-                            {missingHhBlocks.map((m) => m.title).join(', ')}
-                          </p>
-                        </div>
-                      )}
-
-                      {stockShortages.length > 0 && (
-                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
-                          <p className="font-extrabold">
-                            ⚠ Stock Mismatch Warning ({stockShortages.length} product(s))
-                          </p>
-                          <p className="text-[11px]">
-                            Distributed quantity exceeds available warehouse inventory for highlighted
-                            items below. Review before submitting!
-                          </p>
-                        </div>
-                      )}
-
-                      <div className="space-y-1.5">
-                        <h3 className="text-xs font-bold text-slate-700">
-                          Product Totals vs Warehouse Stock
-                        </h3>
-                        {productSummaryList.length === 0 ? (
-                          <p className="text-xs text-slate-400 italic">
-                            No non-zero product quantities entered yet.
-                          </p>
-                        ) : (
-                          <div className="border border-slate-200 rounded-xl overflow-x-auto">
-                            <table className="w-full text-[11px] text-left border-collapse">
-                              <thead className="bg-slate-100 text-slate-600">
-                                <tr>
-                                  <th className="px-2.5 py-2">Product</th>
-                                  <th className="px-2 py-2 text-right">Qty</th>
-                                  <th className="px-2 py-2 text-right">HH</th>
-                                  <th className="px-2 py-2 text-right">Stock</th>
-                                  <th className="px-2.5 py-2 text-right">Rem.</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-100 tabular-nums">
-                                {productSummaryList.map((ps) => (
-                                  <tr
-                                    key={ps.key}
-                                    className={ps.is_shortage ? 'bg-rose-50 text-rose-900' : ''}
-                                  >
-                                    <td className="px-2.5 py-2 font-semibold break-words">
-                                      <span
-                                        className={`inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded mr-1 text-white ${
-                                          ps.stream === 'LPG' ? 'bg-indigo-600' : 'bg-emerald-600'
-                                        }`}
-                                      >
-                                        {ps.stream}
-                                      </span>
-                                      {ps.product_name}
-                                    </td>
-                                    <td className="px-2 py-2 text-right font-black text-slate-900">
-                                      {ps.draft_qty}
-                                    </td>
-                                    <td className="px-2 py-2 text-right font-bold text-indigo-700">
-                                      {ps.draft_hh}
-                                    </td>
-                                    <td className="px-2 py-2 text-right font-mono">
-                                      {ps.is_open_stock
-                                        ? '∞'
-                                        : ps.warehouse_id
-                                        ? ps.effective_available
-                                        : '-'}
-                                    </td>
-                                    <td
-                                      className={`px-2.5 py-2 text-right font-mono font-bold ${
-                                        ps.is_shortage ? 'text-rose-700' : 'text-emerald-700'
-                                      }`}
-                                    >
-                                      {ps.is_open_stock
-                                        ? '∞'
-                                        : ps.warehouse_id
-                                        ? ps.remaining_after
-                                        : '-'}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="space-y-2 pt-2 border-t border-slate-100">
-                        <button
-                          type="button"
-                          onClick={handleInitiateSubmit}
-                          disabled={saveGroups.length === 0 || checkingDuplicate || savingReport}
-                          className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-black disabled:opacity-40 shadow-md inline-flex items-center justify-center gap-2 cursor-pointer"
-                        >
-                          <Send size={13} />
-                          <span>
-                            {checkingDuplicate
-                              ? 'Checking Same-Day Reports...'
-                              : loadedDist
-                              ? `Review & Update DIST-${loadedDist.id.split('-')[0].toUpperCase()}`
-                              : `Review & Submit Combined Report (${totalLinesToSave} Lines)`}
-                          </span>
-                        </button>
-
-                        {!loadedDist && (
-                          <div className="grid grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              onClick={() => persistDraftNow(true)}
-                              disabled={
-                                draftSaveState === 'saving' ||
-                                (saveGroups.length === 0 && !remarks.trim())
-                              }
-                              className="py-2 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-900 text-xs font-extrabold disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              {draftSaveState === 'saving' ? (
-                                <Loader2 size={13} className="animate-spin" />
-                              ) : (
-                                <Save size={13} />
-                              )}
-                              <span>
-                                {draftSaveState === 'saving' ? 'Saving...' : 'Save Draft'}
-                              </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={handleCopyWhatsAppSummary}
-                              disabled={saveGroups.length === 0}
-                              className="py-2 px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Copy size={13} />
-                              <span>WhatsApp EOD</span>
-                            </button>
-                          </div>
-                        )}
-
-                        {loadedDist && (
-                          <button
-                            type="button"
-                            onClick={handleCopyWhatsAppSummary}
-                            disabled={saveGroups.length === 0}
-                            className="w-full py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-bold hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                          >
-                            <Copy size={13} />
-                            <span>Copy WhatsApp EOD Summary</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Load Previous Report Card */}
-                  <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-                    <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
-                      <span className="text-xs font-black text-slate-800">
-                        Load Previous Report ({formatDisplayDate(reportDate)}) •{' '}
-                        {sameDateReportsForSelectedDp.length}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleManualRefresh}
-                        className="text-[11px] font-bold text-indigo-600 hover:underline shrink-0 cursor-pointer"
-                      >
-                        Refresh
-                      </button>
-                    </div>
-
-                    {sameDateReportsForSelectedDp.length === 0 ? (
-                      <div className="p-5 text-center text-xs text-slate-400">
-                        No reports submitted yet for {formatDisplayDate(reportDate)}.
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-slate-100">
-                        {sameDateReportsForSelectedDp.map((dist) => {
-                          const dItems = dist.distribution_items || [];
-                          const sumQty = dItems.reduce((a, b) => a + (Number(b.quantity) || 0), 0);
-                          const streamLbl = (dist.distribution_type || '').trim().toUpperCase();
-                          const isLoaded = loadedDist?.id === dist.id;
-                          const dpLabel =
-                            dist.distribution_points?.name ||
-                            dpNameById(dist.distribution_point_id);
-
-                          return (
-                            <div
-                              key={dist.id}
-                              className={`p-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
-                                isLoaded ? 'bg-amber-50/70' : 'hover:bg-slate-50'
-                              }`}
-                            >
-                              <div className="min-w-0 flex-1 space-y-0.5">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  {streamLbl && (
-                                    <span
-                                      className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getStreamBadgeClass(
-                                        streamLbl
-                                      )}`}
-                                    >
-                                      {streamLbl}
-                                    </span>
-                                  )}
-                                  <span className="font-bold text-slate-900 truncate">
-                                    {dpLabel}
-                                  </span>
-                                </div>
-                                <p className="text-[11px] text-slate-500">
-                                  <span className="font-mono font-bold text-indigo-600">
-                                    DIST-{dist.id.split('-')[0].toUpperCase()}
-                                  </span>{' '}
-                                  • {dItems.length} line(s) • Qty: <strong>{sumQty}</strong>
-                                </p>
-                                <p className="text-[10px] text-slate-400">
-                                  By{' '}
-                                  {getDisplayUserName(
-                                    dist.created_by_name,
-                                    dist.created_by_email
-                                  )}{' '}
-                                  •{' '}
-                                  {dist.submitted_at_gmt6 || formatStoredWallTime(dist.created_at)}
-                                </p>
-                              </div>
-
-                              <div className="shrink-0">
-                                {isLoaded ? (
-                                  <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-amber-200 text-amber-950">
-                                    Loaded
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleLoadPreviousReport(dist)}
-                                    className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
-                                  >
-                                    Load
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                {/* RIGHT (4 cols): Reusable Floating Summary Sidebar (Sticky on Desktop, Normal on Mobile) */}
+                <ReportSummarySidebar
+                  dpLabel={selectedDp?.name || 'DP'}
+                  streamFilter={streamFilter}
+                  reportDate={reportDate}
+                  isAllDpsMode={false}
+                  totalLinesToSave={totalLinesToSave}
+                  missingHhTitles={missingHhBlocks.map((m) => m.title)}
+                  stockShortagesCount={stockShortages.length}
+                  productSummaryList={productSummaryList}
+                  canSubmit={saveGroups.length > 0}
+                  checkingDuplicate={checkingDuplicate}
+                  savingReport={savingReport}
+                  loadedDist={loadedDist}
+                  onInitiateSubmit={handleInitiateSubmit}
+                  draftSaveState={draftSaveState}
+                  canSaveDraft={saveGroups.length > 0 || Boolean(remarks.trim())}
+                  onSaveDraft={() => persistDraftNow(true)}
+                  whatsappTemplates={whatsappTemplates}
+                  onCopyWhatsAppTemplate={handleCopyWhatsAppTemplate}
+                  previousReports={sameDateReportsForSelectedDp}
+                  dpNameById={dpNameById}
+                  onRefreshPrevious={handleManualRefresh}
+                  onLoadPreviousReport={handleLoadPreviousReport}
+                />
               </div>
             )}
 
