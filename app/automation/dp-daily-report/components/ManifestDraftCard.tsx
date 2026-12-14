@@ -36,6 +36,8 @@ export interface SharedManifestCardBlock {
   total_hh_manually_edited: boolean;
   restored_from_draft: boolean;
   products: SharedDraftProductLine[];
+  // GDT V2 Daily Store source indicator (FINAL / TEST)
+  v2_source_status?: 'FINAL' | 'TEST' | null;
   // User report page fields
   prefilled_from_portal?: boolean;
   last_synced_at?: string | null;
@@ -179,6 +181,18 @@ export default function ManifestDraftCard({
               {block.restored_from_draft && (
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800">
                   💾 From Draft
+                </span>
+              )}
+
+              {!block.restored_from_draft && block.v2_source_status && (
+                <span
+                  className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${
+                    block.v2_source_status === 'FINAL'
+                      ? 'bg-emerald-600 text-white border-emerald-700'
+                      : 'bg-amber-400 text-slate-950 border-amber-500'
+                  }`}
+                >
+                  ⚡ GDT V2 {block.v2_source_status}
                 </span>
               )}
 

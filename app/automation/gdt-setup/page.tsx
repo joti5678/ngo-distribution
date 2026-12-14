@@ -1,12 +1,19 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import RemoteFolderBrowserModal from './components/RemoteFolderBrowserModal';
+import CloudArchivePanel from './components/CloudArchivePanel';
 import {
+  Cloud,
   Eye,
   EyeOff,
+  FolderOpen,
+  FolderSearch,
   KeyRound,
   Lock,
+  RotateCcw,
+  Save,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
@@ -50,6 +57,7 @@ interface WorkerPcItem {
   browser_ready: boolean;
   browser_mode: string;
   is_paused: boolean;
+  pdf_base_dir: string | null;
   last_heartbeat: string | null;
 }
 
@@ -134,6 +142,11 @@ const COMMAND_LABELS: Record<string, string> = {
   sleep_pc: 'Sleep PC',
   restart_pc: 'Restart PC',
   shutdown_pc: 'Shutdown PC',
+  list_directory: 'Browse PC Folder',
+  create_directory: 'Create PC Folder',
+  set_pdf_base_dir: 'Update PC Download Folder',
+  remote_download_file: 'Download File from PC',
+  remote_download_folder: 'Download Folder ZIP from PC',
 };
 
 export default function DpSetupPage() {
@@ -142,7 +155,9 @@ export default function DpSetupPage() {
   const [authError, setAuthError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'sites' | 'camps' | 'workers' | 'security'>('sites');
+  const [activeTab, setActiveTab] = useState<
+    'sites' | 'camps' | 'workers' | 'security' | 'cloud'
+  >('sites');
   const [workerStatus, setWorkerStatus] = useState<'online' | 'busy' | 'offline'>('offline');
   const [onlineWorkerCount, setOnlineWorkerCount] = useState<number>(0);
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
@@ -153,8 +168,15 @@ export default function DpSetupPage() {
   const [sites, setSites] = useState<SiteItem[]>([]);
   const [camps, setCamps] = useState<CampItem[]>([]);
   const [pdfBaseDir, setPdfBaseDir] = useState('E:\\Distribution\\DP_Reports');
+  const [cloudBackupEnabled, setCloudBackupEnabled] = useState<boolean>(true);
+  const [savingCloudToggle, setSavingCloudToggle] = useState<boolean>(false);
   const [defaultTargetWorker, setDefaultTargetWorker] = useState<string>('AUTO');
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Per-PC Dedicated Folder Drafts & Remote Browser Modal
+  const [workerFolderDrafts, setWorkerFolderDrafts] = useState<Record<string, string>>({});
+  const [savingWorkerFolderId, setSavingWorkerFolderId] = useState<string | null>(null);
+  const [folderBrowserWorker, setFolderBrowserWorker] = useState<WorkerPcItem | null>(null);
 
   // Portal form state (URL obscured by default so IP never flashes accidentally)
   const [editingSiteId, setEditingSiteId] = useState<string | null>(null);
@@ -187,9 +209,21 @@ export default function DpSetupPage() {
   const [modalTypedWord, setModalTypedWord] = useState('');
   const [modalSubmitting, setModalSubmitting] = useState(false);
 
-  const showNotice = (type: 'ok' | 'err', text: string) => {
+  const showNotice = useCallback((type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
     setTimeout(() => setNotice(null), 5500);
+  }, []);
+
+  const syncWorkerFolderDrafts = (workerList: WorkerPcItem[], overwriteExisting = false) => {
+    setWorkerFolderDrafts((prev) => {
+      const next = { ...prev };
+      for (const w of workerList) {
+        if (overwriteExisting || next[w.worker_id] === undefined) {
+          next[w.worker_id] = w.pdf_base_dir || '';
+        }
+      }
+      return next;
+    });
   };
 
   const callVault = async (action: string, payload?: any, customPass?: string) => {
@@ -212,14 +246,17 @@ export default function DpSetupPage() {
     return data;
   };
 
-  const reloadVault = async (passOverride?: string) => {
+  const reloadVault = async (passOverride?: string, overwriteFolderDrafts = false) => {
     const data = await callVault('unlock', {}, passOverride);
+    const loadedWorkers: WorkerPcItem[] = data.workers || [];
     setSites(data.sites || []);
     setCamps(data.camps || []);
-    setWorkers(data.workers || []);
+    setWorkers(loadedWorkers);
+    syncWorkerFolderDrafts(loadedWorkers, overwriteFolderDrafts);
     setRecentCommands(data.recent_commands || []);
     setReleaseInfo(data.release_info || null);
     setPdfBaseDir(data.settings?.pdf_base_dir || 'E:\\Distribution\\DP_Reports');
+    setCloudBackupEnabled(data.settings?.cloud_backup_enabled !== false);
     const savedDefaultWorker = data.settings?.default_target_worker || 'AUTO';
     setDefaultTargetWorker(savedDefaultWorker);
     setTestTargetWorker((prev) => (prev === 'AUTO' ? savedDefaultWorker : prev));
@@ -247,7 +284,10 @@ export default function DpSetupPage() {
         if (typeof data.worker?.online_count === 'number') {
           setOnlineWorkerCount(data.worker.online_count);
         }
-        if (Array.isArray(data.workers)) setWorkers(data.workers);
+        if (Array.isArray(data.workers)) {
+          setWorkers(data.workers);
+          syncWorkerFolderDrafts(data.workers, false);
+        }
         if (Array.isArray(data.recent_commands)) setRecentCommands(data.recent_commands);
         if (data.release_info !== undefined) setReleaseInfo(data.release_info);
 
@@ -278,7 +318,7 @@ export default function DpSetupPage() {
     setAuthError('');
     setLoading(true);
     try {
-      await reloadVault(masterPassword);
+      await reloadVault(masterPassword, true);
       setUnlocked(true);
     } catch (err: any) {
       setAuthError(err.message);
@@ -305,6 +345,50 @@ export default function DpSetupPage() {
       showNotice('err', err.message || 'Operation failed.');
     } finally {
       setModalSubmitting(false);
+    }
+  };
+
+  const handleToggleCloudBackup = async (nextEnabled: boolean) => {
+    setSavingCloudToggle(true);
+    try {
+      await callVault('update_settings', { cloud_backup_enabled: nextEnabled });
+      setCloudBackupEnabled(nextEnabled);
+      showNotice(
+        'ok',
+        nextEnabled
+          ? 'Cloud Auto-Backup enabled! Future PDF/Excel/Word reports will mirror to Cloud Server.'
+          : 'Cloud Auto-Backup disabled — files will save only on the local office PC.'
+      );
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Could not update Cloud Auto-Backup setting.');
+    } finally {
+      setSavingCloudToggle(false);
+    }
+  };
+
+  const handleSaveWorkerFolder = async (workerId: string, folderPath: string) => {
+    setSavingWorkerFolderId(workerId);
+    try {
+      const cleanPath = folderPath.trim();
+      const res = await callVault('set_worker_folder', {
+        worker_id: workerId,
+        pdf_base_dir: cleanPath,
+      });
+      setWorkerFolderDrafts((prev) => ({ ...prev, [workerId]: cleanPath }));
+      setWorkers((prev) =>
+        prev.map((w) =>
+          w.worker_id === workerId ? { ...w, pdf_base_dir: cleanPath || null } : w
+        )
+      );
+      if (res.command) {
+        setRecentCommands((prev) => [res.command, ...prev].slice(0, 25));
+      }
+      showNotice('ok', res.message || 'PC download folder updated.');
+    } catch (err: any) {
+      showNotice('err', err?.message || 'Could not update PC download folder.');
+      throw err;
+    } finally {
+      setSavingWorkerFolderId(null);
     }
   };
 
@@ -556,7 +640,7 @@ export default function DpSetupPage() {
     e.preventDefault();
     try {
       await callVault('update_settings', { pdf_base_dir: pdfBaseDir });
-      showNotice('ok', 'PC download folder path updated.');
+      showNotice('ok', 'Global fallback download folder updated.');
     } catch (err: any) {
       showNotice('err', err.message);
     }
@@ -588,7 +672,8 @@ export default function DpSetupPage() {
                 DP Automation Setup &amp; Secure Vault
               </h1>
               <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-                Encrypted portal server details, login testing, Multi-PC remote control &amp; camps
+                Encrypted portal server details, per-PC folders, remote ZIP download &amp; Cloud
+                Archive
               </p>
             </div>
           </div>
@@ -608,10 +693,10 @@ export default function DpSetupPage() {
               Master Manifests &amp; Sync
             </Link>
             <Link
-              href="/automation/gdt-live"
-              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-500 transition"
+              href="/automation/gdt-v2"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-cyan-600 text-white hover:bg-cyan-500 transition"
             >
-              DP Live Reports
+              GDT V2 Store
             </Link>
             <Link
               href="/automation/dp-daily-report"
@@ -674,7 +759,8 @@ export default function DpSetupPage() {
             </div>
             <p className="text-xs text-slate-500 font-medium leading-relaxed">
               Enter your centralized <strong>Common Master Password</strong> (managed in Database
-              Management) to configure DP portals, camps, and Multi-PC remote controls.
+              Management) to configure DP portals, camps, per-PC download folders, remote PC
+              controls, and Cloud Archive.
             </p>
             <form onSubmit={handleUnlock} className="space-y-3">
               <input
@@ -702,7 +788,7 @@ export default function DpSetupPage() {
           </div>
         ) : (
           <>
-            {/* 4-Tab Navigation */}
+            {/* 5-Tab Navigation */}
             <div className="flex flex-wrap gap-2 border-b border-slate-300 pb-2.5">
               <button
                 type="button"
@@ -746,12 +832,24 @@ export default function DpSetupPage() {
                     : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
                 }`}
               >
-                4. Download Folder &amp; Security
+                4. Per-PC Folders &amp; Security
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('cloud')}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-extrabold rounded-xl transition cursor-pointer ${
+                  activeTab === 'cloud'
+                    ? 'bg-cyan-700 text-white shadow-sm'
+                    : 'bg-white border border-cyan-200 text-cyan-900 hover:bg-cyan-50'
+                }`}
+              >
+                <Cloud size={15} />
+                <span>5. Cloud Report Archive</span>
               </button>
             </div>
 
             {/* ============================================================= */}
-            {/* TAB 1: PORTALS & SERVER VAULT (WHOLE SERVER DETAILS BLURRED)  */}
+            {/* TAB 1: PORTALS & SERVER VAULT                                 */}
             {/* ============================================================= */}
             {activeTab === 'sites' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -814,7 +912,6 @@ export default function DpSetupPage() {
                       onDrop={() => handleSiteDrop(idx)}
                       className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm hover:border-indigo-300 cursor-move space-y-3"
                     >
-                      {/* Header Row: Name + Actions Only (No IP / URL shown) */}
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-black px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">
@@ -853,9 +950,7 @@ export default function DpSetupPage() {
                         </div>
                       </div>
 
-                      {/* WHOLE SERVER DETAILS AREA PERMANENTLY BLURRED — NO IP, URL, EMAIL, OR PASSWORD VISIBLE */}
                       <div className="relative rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 overflow-hidden select-none">
-                        {/* Heavily Blurred Dummy/Masked Layer (zero real IP rendered in DOM text) */}
                         <div
                           aria-hidden="true"
                           className="blur-[9px] pointer-events-none select-none opacity-65 space-y-2.5"
@@ -879,7 +974,6 @@ export default function DpSetupPage() {
                           </div>
                         </div>
 
-                        {/* Clean Frosted Privacy Overlay */}
                         <div className="absolute inset-0 bg-slate-900/5 backdrop-blur-[5px] flex items-center justify-center p-3">
                           <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/95 border border-slate-200 shadow-sm text-[11px] font-black text-slate-700">
                             <Lock size={13} className="text-indigo-600 shrink-0" />
@@ -947,7 +1041,6 @@ export default function DpSetupPage() {
                   )}
                 </div>
 
-                {/* Add / Edit Portal Form (Masked URL input so IP never shows accidentally) */}
                 <div className="lg:col-span-5">
                   <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm sticky top-20">
                     <h3 className="text-sm font-black text-slate-900 mb-3">
@@ -1176,7 +1269,7 @@ export default function DpSetupPage() {
             )}
 
             {/* ============================================================= */}
-            {/* TAB 3: MULTI-PC WORKERS & REMOTE PC CONTROL                   */}
+            {/* TAB 3: MULTI-PC WORKERS & REMOTE PC CONTROL + PER-PC FOLDERS  */}
             {/* ============================================================= */}
             {activeTab === 'workers' && (
               <div className="space-y-4">
@@ -1251,6 +1344,9 @@ export default function DpSetupPage() {
                               releaseInfo?.latest_engine_version || '1.0.0',
                               w.engine_version || '1.0.0'
                             ) > 0;
+                          const draftPath =
+                            workerFolderDrafts[w.worker_id] ?? w.pdf_base_dir ?? '';
+                          const isSavingThisFolder = savingWorkerFolderId === w.worker_id;
 
                           const badgeCls =
                             w.status === 'online'
@@ -1338,7 +1434,59 @@ export default function DpSetupPage() {
                                 </div>
                               </div>
 
-                              <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                              {/* DEDICATED SAVING FOLDER + LIVE FILE/ZIP BROWSER BAR */}
+                              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px]">
+                                  <span className="font-black uppercase text-slate-600 inline-flex items-center gap-1">
+                                    <FolderOpen size={12} className="text-indigo-600" />
+                                    <span>Dedicated Saving Folder (This PC)</span>
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.2 rounded-full font-bold text-[9.5px] ${
+                                      w.pdf_base_dir
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-slate-200 text-slate-600'
+                                    }`}
+                                  >
+                                    {w.pdf_base_dir ? 'Custom PC Path' : 'Using Global Fallback'}
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={draftPath}
+                                    onChange={(e) =>
+                                      setWorkerFolderDrafts((prev) => ({
+                                        ...prev,
+                                        [w.worker_id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder={`Global fallback: ${pdfBaseDir}`}
+                                    className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono text-[11px] font-bold text-slate-900 outline-none focus:border-indigo-500"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThisFolder}
+                                    onClick={() => handleSaveWorkerFolder(w.worker_id, draftPath)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-black text-white text-[11px] font-black disabled:opacity-45 cursor-pointer shrink-0"
+                                  >
+                                    <Save size={11} />
+                                    <span>{isSavingThisFolder ? 'Saving...' : 'Save'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setFolderBrowserWorker(w)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-black cursor-pointer shrink-0"
+                                    title="Remotely browse drives, create folders, set path & download files or ZIP from this PC"
+                                  >
+                                    <FolderSearch size={12} />
+                                    <span>Browse / Download</span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   {w.status === 'paused' ? (
                                     <button
@@ -1528,22 +1676,18 @@ export default function DpSetupPage() {
                       </h3>
                       <ol className="list-decimal pl-4 space-y-1.5 text-xs text-slate-600">
                         <li>
-                          Run <code>Daily-Helper-Setup-1.0.0.exe</code> on any Windows PC connected
-                          to the office network.
+                          Run <code>Daily-Helper-Setup.exe</code> on any Windows PC connected to the
+                          office network.
                         </li>
                         <li>
                           Enter a display name for that PC (e.g., <code>Camp04-Desk</code>) and
                           click <strong>Connect</strong>.
                         </li>
                         <li>
-                          Daily Helper automatically downloads Chromium, enables Auto-Start &amp;
-                          Keep-Awake, and appears here as <strong>ONLINE</strong>.
+                          Click <strong>Browse / Download</strong> on any online PC to pick a
+                          folder, create new folders, or download saved files &amp; ZIPs directly.
                         </li>
                       </ol>
-                      <p className="text-[11px] text-slate-400 pt-1 border-t border-slate-100">
-                        Tip: Lock the office PC screen (<code>Win + L</code>) instead of shutting
-                        down — background sync continues normally while locked.
-                      </p>
                     </div>
                   </div>
                 </div>
@@ -1551,63 +1695,243 @@ export default function DpSetupPage() {
             )}
 
             {/* ============================================================= */}
-            {/* TAB 4: DOWNLOAD FOLDER & CENTRALIZED SECURITY NOTICE          */}
+            {/* TAB 4: PER-PC DOWNLOAD FOLDERS, CLOUD BACKUP & SECURITY       */}
             {/* ============================================================= */}
             {activeTab === 'security' && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-                  <h3 className="text-sm font-black text-slate-900 mb-3">
-                    PC Download Folder (PDF &amp; Excel)
-                  </h3>
-                  <form onSubmit={handleSaveFolderPath} className="space-y-3">
-                    <input
-                      type="text"
-                      value={pdfBaseDir}
-                      onChange={(e) => setPdfBaseDir(e.target.value)}
-                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm font-mono font-bold"
-                    />
-                    <p className="text-xs text-slate-500">
-                      Daily reports will be stored inside date-based subfolders (e.g.,{' '}
-                      <code>2026-12-01\LPG\</code>) on whichever PC runs the job.
-                    </p>
-                    <button
-                      type="submit"
-                      className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-black hover:bg-black cursor-pointer"
-                    >
-                      Save Folder Path
-                    </button>
-                  </form>
+              <div className="space-y-4">
+                {/* Per-PC Dedicated Saving Folder Table */}
+                <div className="bg-white border border-indigo-200 rounded-2xl overflow-hidden shadow-sm">
+                  <div className="px-5 py-3.5 bg-gradient-to-r from-slate-900 via-indigo-950 to-cyan-950 text-white flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-black">
+                        Per-PC Dedicated Download Folders ({workers.length} PC
+                        {workers.length === 1 ? '' : 's'})
+                      </h3>
+                      <p className="text-[11px] text-cyan-200/85 font-semibold mt-0.5">
+                        Configure a separate folder for each office PC — browse drives remotely,
+                        create new folders, download PC files/ZIPs, or type any path directly.
+                      </p>
+                    </div>
+                  </div>
+
+                  {workers.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500">
+                      No office PC registered yet. Start Daily Helper on any PC to assign its
+                      dedicated folder here.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200">
+                      {workers.map((w) => {
+                        const draftPath = workerFolderDrafts[w.worker_id] ?? w.pdf_base_dir ?? '';
+                        const isSavingThis = savingWorkerFolderId === w.worker_id;
+
+                        return (
+                          <div
+                            key={w.worker_id}
+                            className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-50/70"
+                          >
+                            <div className="min-w-[200px]">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                    w.status === 'online'
+                                      ? 'bg-emerald-500'
+                                      : w.status === 'busy'
+                                      ? 'bg-amber-500'
+                                      : w.status === 'paused'
+                                      ? 'bg-purple-500'
+                                      : 'bg-slate-400'
+                                  }`}
+                                />
+                                <span className="text-sm font-black text-slate-900">
+                                  {w.worker_name}
+                                </span>
+                                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                                  {w.status}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-500 mt-0.5">
+                                {w.hostname || w.worker_id} •{' '}
+                                {w.pdf_base_dir ? (
+                                  <span className="text-emerald-700 font-bold">
+                                    Custom PC Folder Active
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-500">Using Global Fallback</span>
+                                )}
+                              </p>
+                            </div>
+
+                            <div className="flex-1 flex flex-wrap sm:flex-nowrap items-center gap-2">
+                              <input
+                                type="text"
+                                value={draftPath}
+                                onChange={(e) =>
+                                  setWorkerFolderDrafts((prev) => ({
+                                    ...prev,
+                                    [w.worker_id]: e.target.value,
+                                  }))
+                                }
+                                placeholder={`Leave blank to use Global Fallback (${pdfBaseDir})`}
+                                className="flex-1 min-w-[220px] px-3 py-2 border-2 border-slate-200 rounded-xl font-mono text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 bg-white"
+                              />
+                              <button
+                                type="button"
+                                disabled={isSavingThis}
+                                onClick={() => handleSaveWorkerFolder(w.worker_id, draftPath)}
+                                className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-black disabled:opacity-45 cursor-pointer shrink-0"
+                              >
+                                <Save size={13} />
+                                <span>{isSavingThis ? 'Saving...' : 'Save'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setFolderBrowserWorker(w)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-black cursor-pointer shrink-0"
+                              >
+                                <FolderSearch size={13} />
+                                <span>Browse / ZIP</span>
+                              </button>
+                              {w.pdf_base_dir && (
+                                <button
+                                  type="button"
+                                  disabled={isSavingThis}
+                                  onClick={() => handleSaveWorkerFolder(w.worker_id, '')}
+                                  title="Clear custom folder and fall back to Global Default"
+                                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-600 border border-slate-200 text-xs font-bold cursor-pointer shrink-0"
+                                >
+                                  <RotateCcw size={12} />
+                                  <span>Reset</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
-                <div className="bg-gradient-to-br from-indigo-50 to-slate-50 border border-indigo-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between gap-4">
-                  <div className="space-y-2">
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-600 text-white text-[10px] font-black uppercase tracking-wider">
-                      <ShieldAlert size={12} /> Centralized Security
+                {/* Global Fallback Folder + Cloud Auto-Backup + Centralized Security */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
+                    <div>
+                      <h3 className="text-sm font-black text-slate-900 mb-1.5">
+                        Global Fallback Download Folder (PDF, Excel &amp; Word)
+                      </h3>
+                      <p className="text-xs text-slate-500 mb-3">
+                        Used by any PC without a custom path above. 1-day reports save into{' '}
+                        <code>YYYY-MM-DD\Portal\</code> and range summaries save into{' '}
+                        <code>FROM_to_TO\Portal\</code>.
+                      </p>
+                      <form onSubmit={handleSaveFolderPath} className="space-y-2.5">
+                        <input
+                          type="text"
+                          value={pdfBaseDir}
+                          onChange={(e) => setPdfBaseDir(e.target.value)}
+                          className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm font-mono font-bold"
+                        />
+                        <button
+                          type="submit"
+                          className="px-5 py-2 rounded-xl bg-slate-900 text-white text-xs font-black hover:bg-black cursor-pointer"
+                        >
+                          Save Global Fallback Path
+                        </button>
+                      </form>
                     </div>
-                    <h3 className="text-sm font-black text-slate-900">
-                      Common Master Password Management
-                    </h3>
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      This vault is synchronized with your system-wide{' '}
-                      <strong>Common Master Password</strong> stored in Supabase. To change or
-                      rotate the Master Password, use the centralized{' '}
-                      <strong>Database Management</strong> console.
-                    </p>
+
+                    <div className="pt-3.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <h4 className="text-xs font-black text-slate-900">
+                          ☁️ Cloud Server Auto-Backup (Dual Save)
+                        </h4>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Mirror downloaded files to Cloud Archive for offline-PC access.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={savingCloudToggle}
+                          onClick={() => handleToggleCloudBackup(!cloudBackupEnabled)}
+                          className={`px-3.5 py-2 rounded-xl text-xs font-black transition cursor-pointer disabled:opacity-50 ${
+                            cloudBackupEnabled
+                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              : 'bg-slate-200 hover:bg-slate-300 text-slate-700'
+                          }`}
+                        >
+                          {savingCloudToggle
+                            ? 'Saving...'
+                            : cloudBackupEnabled
+                            ? 'ON (Active)'
+                            : 'OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('cloud')}
+                          className="px-3 py-2 rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-900 border border-cyan-200 text-xs font-black cursor-pointer"
+                        >
+                          Open Cloud Archive →
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                  <div>
-                    <Link
-                      href="/settings/database"
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black transition"
-                    >
-                      <KeyRound size={14} /> Open Database Management →
-                    </Link>
+
+                  <div className="bg-gradient-to-br from-indigo-50 to-slate-50 border border-indigo-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between gap-4">
+                    <div className="space-y-2">
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-600 text-white text-[10px] font-black uppercase tracking-wider">
+                        <ShieldAlert size={12} /> Centralized Security
+                      </div>
+                      <h3 className="text-sm font-black text-slate-900">
+                        Common Master Password Management
+                      </h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        This vault is synchronized with your system-wide{' '}
+                        <strong>Common Master Password</strong> stored in Supabase. To change or
+                        rotate the Master Password, use the centralized{' '}
+                        <strong>Database Management</strong> console.
+                      </p>
+                    </div>
+                    <div>
+                      <Link
+                        href="/settings/database"
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black transition"
+                      >
+                        <KeyRound size={14} /> Open Database Management →
+                      </Link>
+                    </div>
                   </div>
                 </div>
               </div>
+            )}
+
+            {/* ============================================================= */}
+            {/* TAB 5: CLOUD REPORT ARCHIVE (PC-OFFLINE DOWNLOADS & CLEANUP)  */}
+            {/* ============================================================= */}
+            {activeTab === 'cloud' && (
+              <CloudArchivePanel
+                masterPassword={masterPassword}
+                cloudBackupEnabled={cloudBackupEnabled}
+                onToggleCloudBackup={handleToggleCloudBackup}
+                onNotice={showNotice}
+              />
             )}
           </>
         )}
       </div>
+
+      {/* REMOTE PC FILE & FOLDER EXPLORER MODAL */}
+      <RemoteFolderBrowserModal
+        open={Boolean(folderBrowserWorker)}
+        worker={folderBrowserWorker}
+        masterPassword={masterPassword}
+        fallbackPath={pdfBaseDir}
+        onClose={() => setFolderBrowserWorker(null)}
+        onSelectFolder={async (folderPath) => {
+          if (!folderBrowserWorker) return;
+          await handleSaveWorkerFolder(folderBrowserWorker.worker_id, folderPath);
+        }}
+      />
 
       {/* Interactive Confirmation Modal */}
       {confirmModal && (

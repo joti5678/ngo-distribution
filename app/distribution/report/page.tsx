@@ -14,6 +14,11 @@ import {
   buildWhatsAppMessageFromTemplate,
   sanitizeWhatsAppTemplates,
 } from '@/lib/whatsappBuilder';
+import {
+  V2DailyResultRow,
+  extractAutoLinesFromV2Result,
+  findBestV2DailyResult,
+} from '@/lib/gdtV2/dailyReportResolver';
 import DistributionHistorySection, {
   HistoryDistributionRecord,
   formatDisplayDate,
@@ -200,6 +205,7 @@ interface DraftManifestBlock {
   total_hh: string;
   total_hh_manually_edited: boolean;
   prefilled_from_portal: boolean;
+  v2_source_status?: 'FINAL' | 'TEST' | null;
   restored_from_draft: boolean;
   last_synced_at: string | null;
   products: DraftProductLine[];
@@ -507,24 +513,21 @@ export default function UserDailyDistributionReportPage() {
   const [historyLimit, setHistoryLimit] = useState<number>(25);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState<boolean>(false);
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
+  const [v2DailyResults, setV2DailyResults] = useState<V2DailyResultRow[]>([]);
   const [savedDrafts, setSavedDrafts] = useState<SavedDraftRow[]>([]);
 
-  // Workspace Selection
   const preferredDpIdRef = useRef<string>('');
   const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
   const [remarks, setRemarks] = useState<string>('');
 
-  // Loaded Previous Report Editing Mode
   const [loadedDist, setLoadedDist] = useState<HistoryDistributionRecord | null>(null);
 
-  // Unified Draft State
   const [draftBlocks, setDraftBlocks] = useState<DraftManifestBlock[]>([]);
   const [draftInitializedKey, setDraftInitializedKey] = useState<string>('');
   const [manualAddManifestId, setManualAddManifestId] = useState<string>('');
 
-  // Hybrid Shared Draft (Cloud + LocalStorage) States
   const [isUserDirty, setIsUserDirty] = useState<boolean>(false);
   const [draftSaveState, setDraftSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>(
     'idle'
@@ -549,10 +552,8 @@ export default function UserDailyDistributionReportPage() {
     latestRemarksRef.current = remarks;
   }, [remarks]);
 
-  // Notification banner
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Duplicate Warning, Review Modal, Idempotent Retry & Green Tick Success Popup
   const [checkingDuplicate, setCheckingDuplicate] = useState<boolean>(false);
   const [duplicateExistingReports, setDuplicateExistingReports] = useState<
     HistoryDistributionRecord[]
@@ -631,6 +632,7 @@ export default function UserDailyDistributionReportPage() {
         setHistoryDistributions(data.history_distributions || []);
         setTotalHistoryCount(data.total_history_count || 0);
         setLiveResults(data.live_results || []);
+        setV2DailyResults(data.v2_daily_results || []);
         setSavedDrafts(data.saved_drafts || []);
         setFetchedForDate(targetDate);
 
@@ -746,7 +748,6 @@ export default function UserDailyDistributionReportPage() {
     throw lastError || new Error('Submission failed after multiple attempts.');
   };
 
-  // Helpers
   const selectedDp = dps.find((d) => d.id === selectedDpId) || null;
   const siteById = (id: string | null) => sites.find((s) => s.id === id) || null;
   const dpById = (id: string | null) => dps.find((d) => d.id === id) || null;
@@ -788,7 +789,7 @@ export default function UserDailyDistributionReportPage() {
 
   const computeContextKey = (dpId: string, dt: string) => `${dpId}|${dt}`;
 
-  // Build blocks with strict priority: Saved Draft (Cloud/Local) > GDT Live Pre-fill > Blank
+  // Build blocks with strict priority: Saved Draft > GDT V2 (FINAL -> TEST) > Legacy Live > Blank
   const buildDraftBlocksForContext = (ignoreSavedDraft = false) => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
@@ -943,12 +944,52 @@ export default function UserDailyDistributionReportPage() {
           total_hh: restoredTotalHh,
           total_hh_manually_edited: savedManuallyEdited,
           prefilled_from_portal: false,
+          v2_source_status: null,
           restored_from_draft: Boolean(savedM),
           last_synced_at: null,
           products: prodLines,
         };
       }
 
+      // PRIORITY 1: GDT V2 Daily Store (FINAL > TEST) — Direct product_id match!
+      const matchedV2 =
+        m.report_category !== 'manual_only'
+          ? findBestV2DailyResult(v2DailyResults, reportDate, m)
+          : undefined;
+
+      if (matchedV2) {
+        const v2Parsed = extractAutoLinesFromV2Result({
+          v2Res: matchedV2,
+          manifestId: m.id,
+          hhMode,
+          rules,
+        });
+
+        return {
+          manifest_id: m.id,
+          distribution_point_id: selectedDpId,
+          stream_type: stream,
+          title: m.title,
+          portal_site_id: m.portal_site_id,
+          portal_manifest_name: m.portal_manifest_name,
+          manifest_type: m.manifest_type,
+          report_category: m.report_category,
+          source_daily_report_name: matchedV2.report_name || m.source_daily_report_name,
+          hh_calc_mode: hhMode,
+          valid_from: m.valid_from,
+          valid_to: m.valid_to,
+          effective_active: true,
+          total_hh: v2Parsed.totalHh,
+          total_hh_manually_edited: false,
+          prefilled_from_portal: v2Parsed.hasData,
+          v2_source_status: v2Parsed.v2Status,
+          restored_from_draft: false,
+          last_synced_at: v2Parsed.syncedAt,
+          products: v2Parsed.productLines,
+        };
+      }
+
+      // PRIORITY 2: Legacy gdt_live_results fallback
       const matchedLive = findLatestLiveResult(
         liveResults,
         reportDate,
@@ -996,6 +1037,7 @@ export default function UserDailyDistributionReportPage() {
           total_hh: autoHh,
           total_hh_manually_edited: false,
           prefilled_from_portal: parsed.hasData,
+          v2_source_status: null,
           restored_from_draft: false,
           last_synced_at: matchedLive.updated_at || matchedLive.created_at,
           products: prodLines,
@@ -1029,6 +1071,7 @@ export default function UserDailyDistributionReportPage() {
         total_hh: '',
         total_hh_manually_edited: false,
         prefilled_from_portal: false,
+        v2_source_status: null,
         restored_from_draft: false,
         last_synced_at: null,
         products: prodLines,
@@ -1042,7 +1085,6 @@ export default function UserDailyDistributionReportPage() {
     setIsUserDirty(needsCloudSyncFromLocal);
   };
 
-  // Save Draft to Cloud DB + LocalStorage
   const persistDraftNow = useCallback(
     async (manualTrigger = false) => {
       if (loadedDist || !selectedDpId || !reportDate) return;
@@ -1170,7 +1212,7 @@ export default function UserDailyDistributionReportPage() {
         )
       );
       buildDraftBlocksForContext(true);
-      showNotice('ok', 'Saved draft discarded. Restored fresh / synced portal inputs.');
+      showNotice('ok', 'Saved draft discarded. Restored fresh / GDT V2 synced inputs.');
     } catch (err: any) {
       showNotice('err', err?.message || 'Failed to discard draft.');
     } finally {
@@ -1178,7 +1220,6 @@ export default function UserDailyDistributionReportPage() {
     }
   };
 
-  // Load a saved previous report for Full Manifest Edit
   const handleLoadPreviousReport = (dist: HistoryDistributionRecord) => {
     const dpId = dist.distribution_points?.id || dist.distribution_point_id;
     const distDateStr = String(dist.distribution_date || '').split('T')[0];
@@ -1292,6 +1333,7 @@ export default function UserDailyDistributionReportPage() {
         total_hh: savedHhStr,
         total_hh_manually_edited: Boolean(savedManifestHhRow && savedHhStr !== autoFromLoaded),
         prefilled_from_portal: false,
+        v2_source_status: null,
         restored_from_draft: false,
         last_synced_at: null,
         products: prodLines,
@@ -1338,6 +1380,7 @@ export default function UserDailyDistributionReportPage() {
           : computeAutoManifestHh('sum_item_hh', prodLines),
         total_hh_manually_edited: Boolean(savedManifestHhRow),
         prefilled_from_portal: false,
+        v2_source_status: null,
         restored_from_draft: false,
         last_synced_at: null,
         products: prodLines,
@@ -1401,9 +1444,8 @@ export default function UserDailyDistributionReportPage() {
       buildDraftBlocksForContext(false);
       setDraftInitializedKey(currentContextKey);
     }
-  }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, savedDrafts]);
+  }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, v2DailyResults, savedDrafts]);
 
-  // Input Handlers
   const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
     const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
@@ -1539,6 +1581,7 @@ export default function UserDailyDistributionReportPage() {
         total_hh: '',
         total_hh_manually_edited: false,
         prefilled_from_portal: false,
+        v2_source_status: null,
         restored_from_draft: false,
         last_synced_at: null,
         products: rules.map((r, idx) => ({
@@ -1556,7 +1599,6 @@ export default function UserDailyDistributionReportPage() {
     if (!loadedDist) setIsUserDirty(true);
   };
 
-  // --- LIVE WAREHOUSE STOCK LOOKUP ---
   const stockByWhAndProduct = new Map<string, number>();
   for (const inv of inventoryRows) {
     stockByWhAndProduct.set(`${inv.warehouse_id}::${inv.product_id}`, Number(inv.quantity) || 0);
@@ -1901,7 +1943,6 @@ export default function UserDailyDistributionReportPage() {
     }
   };
 
-  // History Handlers
   const handleLoadMoreHistory = async () => {
     setIsLoadingMoreHistory(true);
     const nextLimit = historyLimit + 25;
@@ -1984,7 +2025,6 @@ export default function UserDailyDistributionReportPage() {
     }
   };
 
-  // Dynamic WhatsApp Copy driven by global Cube Builder templates
   const handleCopyWhatsAppTemplate = async (tpl: WhatsAppTemplateConfig) => {
     const dpLabel = selectedDp?.name || 'Distribution Point';
     const text = buildWhatsAppMessageFromTemplate(tpl, {
@@ -2278,7 +2318,7 @@ export default function UserDailyDistributionReportPage() {
               )
             )}
 
-            {/* Main 2-Column Workspace (Desktop: Sticky Floating Summary on Right) */}
+            {/* Main 2-Column Workspace */}
             {loading ? (
               <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center flex flex-col items-center justify-center gap-2 text-slate-500 font-bold">
                 <Loader2 size={26} className="animate-spin text-indigo-600" />
@@ -2404,7 +2444,7 @@ export default function UserDailyDistributionReportPage() {
                   </div>
                 </div>
 
-                {/* RIGHT (4 cols): Reusable Floating Summary Sidebar (Sticky on Desktop, Normal on Mobile) */}
+                {/* RIGHT (4 cols): Reusable Floating Summary Sidebar */}
                 <ReportSummarySidebar
                   dpLabel={selectedDp?.name || 'DP'}
                   streamFilter={streamFilter}

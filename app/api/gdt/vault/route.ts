@@ -8,6 +8,8 @@ import {
 import { resolveWarehouseAuth } from '@/lib/warehouseServer';
 import { verifyGlobalMasterPassword } from '@/lib/masterPassword';
 
+const CLOUD_REPORTS_BUCKET = 'dp-reports-cloud';
+
 const ALLOWED_WORKER_COMMANDS = new Set([
   'pause_worker',
   'resume_worker',
@@ -18,6 +20,11 @@ const ALLOWED_WORKER_COMMANDS = new Set([
   'sleep_pc',
   'restart_pc',
   'shutdown_pc',
+  'list_directory',
+  'create_directory',
+  'set_pdf_base_dir',
+  'remote_download_file',
+  'remote_download_folder',
 ]);
 
 function normalizeWorkers(rows: any[]) {
@@ -51,6 +58,7 @@ function normalizeWorkers(rows: any[]) {
       browser_ready: Boolean(w.browser_ready),
       browser_mode: w.browser_mode || 'chromium',
       is_paused: effectiveStatus === 'paused' || Boolean(w.is_paused),
+      pdf_base_dir: w.pdf_base_dir || null,
       last_heartbeat: w.last_heartbeat || null,
     };
   });
@@ -68,6 +76,23 @@ export async function GET(req: NextRequest) {
 
     const supabase = getGdtAdminSupabase();
     const jobId = req.nextUrl.searchParams.get('jobId');
+    const commandId = req.nextUrl.searchParams.get('commandId');
+
+    // Fast path for Remote Folder Browser & File Transfer command polling
+    if (commandId) {
+      const { data: cmdData, error: cmdErr } = await supabase
+        .from('gdt_worker_commands')
+        .select('*')
+        .eq('id', commandId)
+        .maybeSingle();
+
+      if (cmdErr) throw cmdErr;
+
+      return NextResponse.json(
+        { ok: true, command: cmdData || null },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
 
     const [
       { data: workerRows },
@@ -80,6 +105,7 @@ export async function GET(req: NextRequest) {
       supabase
         .from('gdt_worker_commands')
         .select('*')
+        .neq('command', 'list_directory')
         .order('created_at', { ascending: false })
         .limit(25),
       supabase.from('gdt_worker_releases').select('*').eq('id', 1).maybeSingle(),
@@ -148,7 +174,6 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { action, masterPassword, payload } = body || {};
 
-    // কেন্দ্রীয় Supabase Common Master Password যাচাই
     const isValid = await verifyGlobalMasterPassword(String(masterPassword || ''));
     if (!isValid) {
       return NextResponse.json(
@@ -173,13 +198,14 @@ export async function POST(req: NextRequest) {
         supabase.from('gdt_camps').select('*').order('sort_order', { ascending: true }),
         supabase
           .from('gdt_system_settings')
-          .select('pdf_base_dir, default_target_worker, updated_at')
+          .select('pdf_base_dir, default_target_worker, cloud_backup_enabled, updated_at')
           .eq('id', 1)
           .maybeSingle(),
         supabase.from('gdt_workers').select('*').order('worker_name', { ascending: true }),
         supabase
           .from('gdt_worker_commands')
           .select('*')
+          .neq('command', 'list_directory')
           .order('created_at', { ascending: false })
           .limit(25),
         supabase.from('gdt_worker_releases').select('*').eq('id', 1).maybeSingle(),
@@ -220,6 +246,7 @@ export async function POST(req: NextRequest) {
         settings: {
           pdf_base_dir: settings?.pdf_base_dir || 'E:\\Distribution\\DP_Reports',
           default_target_worker: settings?.default_target_worker || null,
+          cloud_backup_enabled: settings?.cloud_backup_enabled !== false,
           updated_at: settings?.updated_at || null,
         },
         workers,
@@ -352,7 +379,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true });
     }
 
-    // 8. Update global download folder & default target PC
+    // 8. Update global fallback download folder, default target PC & Cloud Auto-Backup toggle
     if (action === 'update_settings') {
       const updateObj: Record<string, any> = {
         id: 1,
@@ -367,10 +394,66 @@ export async function POST(req: NextRequest) {
         updateObj.default_target_worker =
           !cleanWorker || cleanWorker === 'AUTO' ? null : cleanWorker;
       }
+      if (typeof payload.cloud_backup_enabled === 'boolean') {
+        updateObj.cloud_backup_enabled = payload.cloud_backup_enabled;
+      }
 
       const { error } = await supabase.from('gdt_system_settings').upsert(updateObj);
       if (error) throw error;
       return NextResponse.json({ ok: true, message: 'System settings saved globally.' });
+    }
+
+    // 8B. Set / Update Dedicated Saving Folder for a Specific Worker PC
+    if (action === 'set_worker_folder') {
+      const workerId = String(payload?.worker_id || '').trim();
+      const folderPath = String(payload?.pdf_base_dir || '').trim();
+      if (!workerId) {
+        return NextResponse.json({ error: 'Worker ID is required.' }, { status: 400 });
+      }
+
+      const nowIso = new Date().toISOString();
+      const { error: updErr } = await supabase
+        .from('gdt_workers')
+        .update({
+          pdf_base_dir: folderPath || null,
+          updated_at: nowIso,
+        })
+        .eq('worker_id', workerId);
+      if (updErr) throw updErr;
+
+      const { data: createdCmd } = await supabase
+        .from('gdt_worker_commands')
+        .insert({
+          worker_id: workerId,
+          command: 'set_pdf_base_dir',
+          payload: { pdf_base_dir: folderPath },
+          status: 'pending',
+          issued_by: auth.userName || 'Web Admin',
+        })
+        .select('*')
+        .single();
+
+      return NextResponse.json({
+        ok: true,
+        command: createdCmd || null,
+        pdf_base_dir: folderPath || null,
+        message: folderPath
+          ? `Dedicated folder saved for PC (${folderPath}) & synced to Daily Helper.`
+          : 'Cleared custom PC folder — this PC will use the Global Fallback folder.',
+      });
+    }
+
+    // 8C. Cleanup Temporary Relay File After Remote PC File/ZIP Download Completes
+    if (action === 'cleanup_temp_transfer') {
+      const storagePath = String(payload?.storage_path || '').trim();
+      if (!storagePath || !storagePath.startsWith('_temp_transfers/')) {
+        return NextResponse.json({ ok: true, skipped: true });
+      }
+      await supabase.storage
+        .from(CLOUD_REPORTS_BUCKET)
+        .remove([storagePath])
+        .catch(() => {});
+      return NextResponse.json({ ok: true });
     }
 
     // 9. Remove stale offline PC record from Multi-PC Worker registry
@@ -422,6 +505,11 @@ export async function POST(req: NextRequest) {
         sleep_pc: 'Sleep PC',
         restart_pc: 'Restart PC',
         shutdown_pc: 'Shutdown PC',
+        list_directory: 'Browse PC Folder',
+        create_directory: 'Create Folder on PC',
+        set_pdf_base_dir: 'Update PC Download Folder',
+        remote_download_file: 'Download File from PC',
+        remote_download_folder: 'Download Folder ZIP from PC',
       };
 
       return NextResponse.json({
@@ -441,7 +529,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Completed remote command history cleared.' });
     }
 
-    // Master password changes are centralized in Database Management
     if (action === 'change_master_password') {
       return NextResponse.json(
         {

@@ -175,6 +175,7 @@ export async function GET(req: NextRequest) {
           history_distributions: [],
           total_history_count: 0,
           live_results: [],
+          v2_daily_results: [],
           saved_drafts: [],
           workers: [],
           default_target_worker: 'AUTO',
@@ -246,6 +247,7 @@ export async function GET(req: NextRequest) {
       { data: historyDistributions },
       { count: totalHistoryCount },
       { data: liveResults },
+      v2DailyRes,
       draftsRes,
       appSettingsRes,
       { data: workerRows },
@@ -279,6 +281,14 @@ export async function GET(req: NextRequest) {
         .eq('begin_date', targetDate)
         .order('created_at', { ascending: false })
         .limit(250),
+      supabase
+        .from('gdt_v2_daily_store')
+        .select(
+          'id, record_status, source_type, report_category, manifest_id, manifest_name, distribution_point_id, report_name, report_date, total_hh, total_qty, unmapped_count, total_check_status, item_lines, source_file_name, updated_at, finalized_at'
+        )
+        .eq('report_date', targetDate)
+        .order('updated_at', { ascending: false })
+        .limit(300),
       draftsQuery,
       supabase
         .from('app_settings')
@@ -349,6 +359,7 @@ export async function GET(req: NextRequest) {
     });
 
     const savedDrafts = draftsRes.error ? [] : draftsRes.data || [];
+    const v2DailyResults = v2DailyRes.error ? [] : v2DailyRes.data || [];
 
     const workers = normalizeWorkers(workerRows || []);
     const onlineWorkers = workers.filter((w) => w.status === 'online' || w.status === 'busy');
@@ -384,6 +395,7 @@ export async function GET(req: NextRequest) {
         history_distributions: historyDistributions || [],
         total_history_count: totalHistoryCount || 0,
         live_results: liveResults || [],
+        v2_daily_results: v2DailyResults,
         saved_drafts: savedDrafts,
         workers,
         default_target_worker: sysSettings?.default_target_worker || 'AUTO',

@@ -580,6 +580,9 @@ export default function DpInteractiveDashboardPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load dashboard data');
 
+      if (data.auth_user?.name) {
+        setAuthUserName(String(data.auth_user.name).trim() || 'Admin');
+      }
       if (data.today_dhaka) setTodayDhaka(data.today_dhaka);
       setSettings(
         data.settings || {
@@ -1421,6 +1424,12 @@ export default function DpInteractiveDashboardPage() {
               Daily Report
             </Link>
             <Link
+              href="/automation/gdt-v2"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-cyan-500/25 border border-cyan-400/40 text-cyan-100 hover:bg-cyan-500/35"
+            >
+              GDT V2 Store
+            </Link>
+            <Link
               href="/automation/gdt-live"
               className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-500/25 border border-indigo-400/40 text-indigo-100 hover:bg-indigo-500/35"
             >
@@ -1445,7 +1454,7 @@ export default function DpInteractiveDashboardPage() {
         )}
 
         {/* SPACIOUS 3-ROW FILTER BAR (Dedicated 50/50 Wide Row for SportyDatePicker) */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+        <div className="relative z-20 bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
           {/* Row 1: Dedicated Spacious 50/50 Row for From Date & To Date */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <SportyDatePicker
@@ -1464,6 +1473,7 @@ export default function DpInteractiveDashboardPage() {
                 setEndDate(d);
                 if (startDate && d < startDate) setStartDate(d);
               }}
+              align="right"
               required
             />
           </div>
@@ -1621,7 +1631,7 @@ export default function DpInteractiveDashboardPage() {
               3. Global Dashboard Settings
             </button>
 
-            {totalVerifiedAlertManifests > 0 && activeTab !== 'settings' && (
+            {(totalVerifiedAlertManifests > 0 || verifiedOnly) && activeTab !== 'settings' && (
               <button
                 type="button"
                 onClick={() => setVerifiedOnly((v) => !v)}

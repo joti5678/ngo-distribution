@@ -14,6 +14,11 @@ import {
   buildWhatsAppMessageFromTemplate,
   sanitizeWhatsAppTemplates,
 } from '@/lib/whatsappBuilder';
+import {
+  V2DailyResultRow,
+  extractAutoLinesFromV2Result,
+  findBestV2DailyResult,
+} from '@/lib/gdtV2/dailyReportResolver';
 import DistributionHistorySection, {
   HistoryDistributionRecord,
   formatDisplayDate,
@@ -219,6 +224,7 @@ interface DraftManifestBlock {
   total_hh_manually_edited: boolean;
   entry_mode: 'auto' | 'manual' | 'hybrid';
   fetch_status: 'not_fetched' | 'matched' | 'no_rows' | 'manual_only';
+  v2_source_status?: 'FINAL' | 'TEST' | null;
   restored_from_draft: boolean;
   last_fetched_at: string | null;
   pdf_saved_path: string | null;
@@ -532,7 +538,6 @@ function extractAutoQuantitiesFromLiveResult(
 export default function DpDailyReportGeneratorPage() {
   const defaultWorkerInitialized = useRef(false);
 
-  // Auto-detected logged-in user via secure /api/auth/me
   const [authUserId, setAuthUserId] = useState<string | null>(null);
   const [authUserName, setAuthUserName] = useState<string>('Unknown User');
   const [authUserEmail, setAuthUserEmail] = useState<string>('');
@@ -545,7 +550,6 @@ export default function DpDailyReportGeneratorPage() {
   const [workers, setWorkers] = useState<WorkerPcItem[]>([]);
   const [targetWorkerId, setTargetWorkerId] = useState<string>('AUTO');
 
-  // Global Manifest Card Theme & Dynamic WhatsApp Builder Settings (Controlled here, applies to BOTH pages)
   const [manifestThemeSettings, setManifestThemeSettings] = useState<ManifestThemeSettings>(
     DEFAULT_MANIFEST_THEME_SETTINGS
   );
@@ -558,7 +562,6 @@ export default function DpDailyReportGeneratorPage() {
   const [waBuilderModalOpen, setWaBuilderModalOpen] = useState<boolean>(false);
   const [savingWaTemplates, setSavingWaTemplates] = useState<boolean>(false);
 
-  // Master data, Saved Drafts & History
   const [sites, setSites] = useState<PortalItem[]>([]);
   const [dps, setDps] = useState<DpItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
@@ -571,9 +574,9 @@ export default function DpDailyReportGeneratorPage() {
   const [historyLimit, setHistoryLimit] = useState<number>(25);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState<boolean>(false);
   const [liveResults, setLiveResults] = useState<LiveResultRow[]>([]);
+  const [v2DailyResults, setV2DailyResults] = useState<V2DailyResultRow[]>([]);
   const [savedDrafts, setSavedDrafts] = useState<SavedDraftRow[]>([]);
 
-  // Workspace Selection
   const [reportDate, setReportDate] = useState<string>('');
   const [selectedDpId, setSelectedDpId] = useState<string>('');
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
@@ -581,24 +584,20 @@ export default function DpDailyReportGeneratorPage() {
   const [includeInactiveManifests, setIncludeInactiveManifests] = useState<boolean>(false);
   const [remarks, setRemarks] = useState<string>('');
 
-  // Loaded Previous Report Editing Mode (null = New Report Mode)
   const [loadedDist, setLoadedDist] = useState<HistoryDistributionRecord | null>(null);
 
-  // Auto-Fetch Options & Polling
   const [downloadPdf, setDownloadPdf] = useState<boolean>(false);
   const [showBrowser, setShowBrowser] = useState<boolean>(true);
   const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
   const [activeJobs, setActiveJobs] = useState<JobStatusItem[]>([]);
   const [triggeringFetch, setTriggeringFetch] = useState<boolean>(false);
 
-  // Unified Draft State + Ref for deterministic Auto-Fetch & Auto-Save
   const [draftBlocks, setDraftBlocks] = useState<DraftManifestBlock[]>([]);
   const draftBlocksRef = useRef<DraftManifestBlock[]>([]);
   const latestRemarksRef = useRef<string>('');
   const [draftInitializedKey, setDraftInitializedKey] = useState<string>('');
   const [manualAddManifestId, setManualAddManifestId] = useState<string>('');
 
-  // Hybrid Shared Draft (Cloud + LocalStorage) States
   const [isUserDirty, setIsUserDirty] = useState<boolean>(false);
   const [draftSaveState, setDraftSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>(
     'idle'
@@ -622,10 +621,8 @@ export default function DpDailyReportGeneratorPage() {
     latestRemarksRef.current = remarks;
   }, [remarks]);
 
-  // Notification banner
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Duplicate Warning, Review Modal, Safe Idempotent Retry & Big Green Tick Success Popup States
   const [checkingDuplicate, setCheckingDuplicate] = useState<boolean>(false);
   const [duplicateExistingReports, setDuplicateExistingReports] = useState<
     HistoryDistributionRecord[]
@@ -644,7 +641,6 @@ export default function DpDailyReportGeneratorPage() {
     setTimeout(() => setNotice(null), 6000);
   }, []);
 
-  // Detect logged-in user securely from /api/auth/me
   useEffect(() => {
     const loadLoggedInUser = async () => {
       try {
@@ -661,7 +657,7 @@ export default function DpDailyReportGeneratorPage() {
           return;
         }
       } catch {
-        // fallback to cached display session if available
+        // fallback
       }
       try {
         const sessionStr =
@@ -742,6 +738,7 @@ export default function DpDailyReportGeneratorPage() {
       setHistoryDistributions(data.history_distributions || []);
       setTotalHistoryCount(data.total_history_count || 0);
       setLiveResults(data.live_results || []);
+      setV2DailyResults(data.v2_daily_results || []);
       setSavedDrafts(data.saved_drafts || []);
       setWorkers(data.workers || []);
       setFetchedForDate(targetDate);
@@ -773,7 +770,8 @@ export default function DpDailyReportGeneratorPage() {
             data.live_results || [],
             data.manifests || [],
             data.manifest_items || [],
-            targetDate
+            targetDate,
+            data.v2_daily_results || []
           );
 
           if (hasErr) {
@@ -784,7 +782,7 @@ export default function DpDailyReportGeneratorPage() {
               title: 'Portal Data Extracted Successfully!',
               subtitle:
                 summary.matchedManifests > 0
-                  ? `Auto-populated ${summary.matchedManifests} manifest(s) from LPG & NFI portals. Review quantities below before submitting.`
+                  ? `Auto-populated ${summary.matchedManifests} manifest(s) from GDT V2 & live portals. Review quantities below before submitting.`
                   : 'Portal fetch completed. No distribution rows were found for this date on the portal.',
               reportDate: targetDate,
               fetchSummary: summary,
@@ -891,7 +889,6 @@ export default function DpDailyReportGeneratorPage() {
     throw lastError || new Error('Submission failed after multiple attempts.');
   };
 
-  // Save Global Card Theme Settings (applies to BOTH pages)
   const handleSaveThemeSettings = async (next: ManifestThemeSettings) => {
     setSavingTheme(true);
     try {
@@ -911,7 +908,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Save Global Dynamic WhatsApp Templates (applies to BOTH pages)
   const handleSaveWhatsAppTemplates = async (nextTemplates: WhatsAppTemplateConfig[]) => {
     setSavingWaTemplates(true);
     try {
@@ -929,7 +925,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Helpers
   const isAllDpsMode = selectedDpId === ALL_DPS_VALUE;
   const selectedDp = !isAllDpsMode ? dps.find((d) => d.id === selectedDpId) || null : null;
 
@@ -974,10 +969,11 @@ export default function DpDailyReportGeneratorPage() {
   const computeContextKey = (dpId: string, dt: string, incPend: boolean, incInact: boolean) =>
     `${dpId}|${dt}|${incPend}|${incInact}`;
 
-  // Build blocks with strict per-DP priority: Saved Draft (Cloud/Local) > GDT Live Pre-fill > Blank
+  // Build blocks with strict per-DP priority: Saved Draft > GDT V2 (FINAL -> TEST) > Legacy Live > Blank
   const buildDraftBlocksForContext = (
     ignoreSavedDraft = false,
-    overrideLiveResults?: LiveResultRow[]
+    overrideLiveResults?: LiveResultRow[],
+    overrideV2Results?: V2DailyResultRow[]
   ) => {
     if (!selectedDpId || !reportDate) {
       setDraftBlocks([]);
@@ -993,6 +989,7 @@ export default function DpDailyReportGeneratorPage() {
     }
 
     const lrSource = overrideLiveResults || liveResults;
+    const v2Source = overrideV2Results || v2DailyResults;
     const targetDpIds = isAllDpsMode ? dps.map((d) => d.id) : [selectedDpId];
     const targetDpSet = new Set(targetDpIds);
 
@@ -1162,6 +1159,7 @@ export default function DpDailyReportGeneratorPage() {
           total_hh_manually_edited: savedManuallyEdited,
           entry_mode: savedM ? 'hybrid' : m.report_category === 'manual_only' ? 'manual' : 'auto',
           fetch_status: m.report_category === 'manual_only' ? 'manual_only' : 'not_fetched',
+          v2_source_status: null,
           restored_from_draft: Boolean(savedM),
           last_fetched_at: null,
           pdf_saved_path: null,
@@ -1170,6 +1168,48 @@ export default function DpDailyReportGeneratorPage() {
         };
       }
 
+      // PRIORITY 1: GDT V2 Daily Store (FINAL > TEST) — Direct product_id match!
+      const matchedV2 =
+        m.report_category !== 'manual_only'
+          ? findBestV2DailyResult(v2Source, reportDate, m)
+          : undefined;
+
+      if (matchedV2) {
+        const v2Parsed = extractAutoLinesFromV2Result({
+          v2Res: matchedV2,
+          manifestId: m.id,
+          hhMode,
+          rules,
+        });
+
+        return {
+          manifest_id: m.id,
+          distribution_point_id: dpId,
+          stream_type: stream,
+          title: m.title,
+          portal_site_id: m.portal_site_id,
+          portal_manifest_name: m.portal_manifest_name,
+          manifest_type: m.manifest_type,
+          report_category: m.report_category,
+          source_daily_report_name: matchedV2.report_name || m.source_daily_report_name,
+          hh_calc_mode: hhMode,
+          valid_from: m.valid_from,
+          valid_to: m.valid_to,
+          effective_active: m.effective_active,
+          total_hh: v2Parsed.totalHh,
+          total_hh_manually_edited: false,
+          entry_mode: 'auto',
+          fetch_status: v2Parsed.hasData ? 'matched' : 'no_rows',
+          v2_source_status: v2Parsed.v2Status,
+          restored_from_draft: false,
+          last_fetched_at: v2Parsed.syncedAt,
+          pdf_saved_path: null,
+          raw_preview: v2Parsed.rawPreview,
+          products: v2Parsed.productLines,
+        };
+      }
+
+      // PRIORITY 2: Legacy gdt_live_results fallback
       const matchedLive = findLatestLiveResult(
         lrSource,
         reportDate,
@@ -1218,6 +1258,7 @@ export default function DpDailyReportGeneratorPage() {
           total_hh_manually_edited: false,
           entry_mode: 'auto',
           fetch_status: parsed.hasData ? 'matched' : 'no_rows',
+          v2_source_status: null,
           restored_from_draft: false,
           last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
           pdf_saved_path: matchedLive.pdf_saved_path || null,
@@ -1254,6 +1295,7 @@ export default function DpDailyReportGeneratorPage() {
         total_hh_manually_edited: false,
         entry_mode: m.report_category === 'manual_only' ? 'manual' : 'auto',
         fetch_status: m.report_category === 'manual_only' ? 'manual_only' : 'not_fetched',
+        v2_source_status: null,
         restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
@@ -1290,7 +1332,6 @@ export default function DpDailyReportGeneratorPage() {
     setIsUserDirty(needsCloudSyncFromLocal);
   };
 
-  // Save Draft(s) to Cloud DB + LocalStorage
   const persistDraftNow = useCallback(
     async (manualTrigger = false) => {
       if (loadedDist || !selectedDpId || !reportDate) return;
@@ -1487,7 +1528,7 @@ export default function DpDailyReportGeneratorPage() {
         )
       );
       buildDraftBlocksForContext(true);
-      showNotice('ok', 'Saved draft discarded. Restored fresh / synced portal inputs.');
+      showNotice('ok', 'Saved draft discarded. Restored fresh / GDT V2 synced inputs.');
     } catch (err: any) {
       showNotice('err', err?.message || 'Failed to discard draft.');
     } finally {
@@ -1604,6 +1645,7 @@ export default function DpDailyReportGeneratorPage() {
         total_hh_manually_edited: Boolean(savedManifestHhRow && savedHhStr !== autoFromLoaded),
         entry_mode: savedLines.length > 0 ? 'hybrid' : 'manual',
         fetch_status: 'not_fetched',
+        v2_source_status: null,
         restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
@@ -1653,6 +1695,7 @@ export default function DpDailyReportGeneratorPage() {
         total_hh_manually_edited: Boolean(savedManifestHhRow),
         entry_mode: 'hybrid',
         fetch_status: 'not_fetched',
+        v2_source_status: null,
         restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
@@ -1721,16 +1764,18 @@ export default function DpDailyReportGeneratorPage() {
       buildDraftBlocksForContext(false);
       setDraftInitializedKey(currentContextKey);
     }
-  }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, savedDrafts]);
+  }, [loading, currentContextKey, fetchedForDate, manifests, liveResults, v2DailyResults, savedDrafts]);
 
-  // Apply Live GDT Results
+  // Apply GDT V2 (FINAL -> TEST) first, falling back to Legacy Live Results
   const applyLiveResultsToDraft = (
     latestLiveResults: LiveResultRow[],
     allManifests: MasterManifest[],
     allRules: ManifestItemRule[],
-    targetDateOverride?: string
+    targetDateOverride?: string,
+    latestV2Results?: V2DailyResultRow[]
   ) => {
     const activeDate = targetDateOverride || reportDate;
+    const v2Source = latestV2Results !== undefined ? latestV2Results : v2DailyResults;
     let matchedManifests = 0;
     let zeroRowManifests = 0;
     let totalProductsPopulated = 0;
@@ -1738,13 +1783,57 @@ export default function DpDailyReportGeneratorPage() {
     const details: { title: string; stream: 'LPG' | 'NFI'; preview: string }[] = [];
 
     const nextBlocks = draftBlocksRef.current.map((block) => {
-      if (block.report_category === 'manual_only' || !block.portal_manifest_name) {
+      if (block.report_category === 'manual_only') {
         return block;
       }
       const mObj = allManifests.find((m) => m.id === block.manifest_id);
       if (!mObj) return block;
 
       const rules = allRules.filter((r) => r.manifest_id === block.manifest_id);
+
+      // PRIORITY 1: GDT V2 Daily Store (FINAL -> TEST)
+      const matchedV2 = findBestV2DailyResult(v2Source, activeDate, mObj);
+      if (matchedV2) {
+        const v2Parsed = extractAutoLinesFromV2Result({
+          v2Res: matchedV2,
+          manifestId: block.manifest_id,
+          hhMode: block.hh_calc_mode,
+          rules,
+          existingLines: block.products,
+        });
+
+        const nextTotalHh = block.total_hh_manually_edited
+          ? block.total_hh
+          : v2Parsed.totalHh || block.total_hh;
+
+        if (v2Parsed.hasData) {
+          matchedManifests += 1;
+          totalQtyExtracted += v2Parsed.totalQty;
+          totalProductsPopulated += v2Parsed.productLines.filter((p) => p.quantity > 0).length;
+          details.push({
+            title: `${block.title} [V2 ${v2Parsed.v2Status}]`,
+            stream: block.stream_type,
+            preview: v2Parsed.rawPreview || `Qty: ${v2Parsed.totalQty}`,
+          });
+        } else {
+          zeroRowManifests += 1;
+        }
+
+        return {
+          ...block,
+          total_hh: nextTotalHh,
+          entry_mode: 'auto' as const,
+          fetch_status: (v2Parsed.hasData ? 'matched' : 'no_rows') as 'matched' | 'no_rows',
+          v2_source_status: v2Parsed.v2Status,
+          restored_from_draft: false,
+          last_fetched_at: v2Parsed.syncedAt,
+          raw_preview: v2Parsed.rawPreview,
+          products: v2Parsed.productLines,
+        };
+      }
+
+      // PRIORITY 2: Legacy gdt_live_results fallback
+      if (!block.portal_manifest_name) return block;
       const matchedLive = findLatestLiveResult(
         latestLiveResults,
         activeDate,
@@ -1810,6 +1899,7 @@ export default function DpDailyReportGeneratorPage() {
         total_hh: nextTotalHh,
         entry_mode: 'auto' as const,
         fetch_status: (parsed.hasData ? 'matched' : 'no_rows') as 'matched' | 'no_rows',
+        v2_source_status: null,
         restored_from_draft: false,
         last_fetched_at: matchedLive.updated_at || matchedLive.created_at,
         pdf_saved_path: matchedLive.pdf_saved_path || null,
@@ -1909,7 +1999,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Input Handlers
   const updateBlockTotalHh = (manifestId: string, rawVal: string) => {
     const cleaned = rawVal.replace(/[^0-9]/g, '');
     setDraftBlocks((prev) =>
@@ -2051,6 +2140,7 @@ export default function DpDailyReportGeneratorPage() {
         total_hh_manually_edited: false,
         entry_mode: 'manual',
         fetch_status: 'manual_only',
+        v2_source_status: null,
         restored_from_draft: false,
         last_fetched_at: null,
         pdf_saved_path: null,
@@ -2070,7 +2160,6 @@ export default function DpDailyReportGeneratorPage() {
     if (!loadedDist) setIsUserDirty(true);
   };
 
-  // --- LIVE WAREHOUSE STOCK LOOKUP ---
   const stockByWhAndProduct = new Map<string, number>();
   for (const inv of inventoryRows) {
     stockByWhAndProduct.set(`${inv.warehouse_id}::${inv.product_id}`, Number(inv.quantity) || 0);
@@ -2526,7 +2615,6 @@ export default function DpDailyReportGeneratorPage() {
     }
   };
 
-  // Dynamic WhatsApp Copy driven by global Cube Builder templates
   const handleCopyWhatsAppTemplate = async (tpl: WhatsAppTemplateConfig) => {
     const headerTitle = isAllDpsMode
       ? 'All Distribution Points'
@@ -2614,8 +2702,8 @@ export default function DpDailyReportGeneratorPage() {
               DP Daily Distribution Report Generator (Auto + Manual)
             </h1>
             <p className="text-[11px] font-semibold text-indigo-200/85 truncate">
-              Combined LPG &amp; NFI single transaction per DP, dynamic Manifest HH, shared cloud
-              draft &amp; atomic ledger save
+              Combined LPG &amp; NFI single transaction per DP, GDT V2 auto-match, dynamic Manifest
+              HH &amp; atomic ledger save
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -2633,7 +2721,6 @@ export default function DpDailyReportGeneratorPage() {
                 : 'Workers: Offline'}
             </span>
 
-            {/* Global Card Theme Settings Button (Applies to BOTH Pages) */}
             <button
               type="button"
               onClick={() => setThemeModalOpen(true)}
@@ -2644,7 +2731,6 @@ export default function DpDailyReportGeneratorPage() {
               <span>Card Theme</span>
             </button>
 
-            {/* Global Dynamic WhatsApp Cube Builder Button (Applies to BOTH Pages) */}
             <button
               type="button"
               onClick={() => setWaBuilderModalOpen(true)}
@@ -2662,16 +2748,16 @@ export default function DpDailyReportGeneratorPage() {
               Master Manifests &amp; Sync
             </Link>
             <Link
+              href="/automation/gdt-v2"
+              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-cyan-600 text-white hover:bg-cyan-500 transition"
+            >
+              GDT V2 Store
+            </Link>
+            <Link
               href="/automation/gdt-live"
               className="text-xs font-bold px-3 py-1.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-500 transition"
             >
               DP Live Reports
-            </Link>
-            <Link
-              href="/automation/gdt-setup"
-              className="text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 border border-white/20 text-white hover:bg-white/25 transition"
-            >
-              DP Setup &amp; Vault
             </Link>
           </div>
         </div>
@@ -2680,7 +2766,6 @@ export default function DpDailyReportGeneratorPage() {
       <div className="w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-6 space-y-4 sm:space-y-5">
         {/* Spacious Control & Auto-Fetch Bar */}
         <div className="bg-white border border-indigo-200 rounded-2xl p-3.5 sm:p-5 shadow-sm space-y-4">
-          {/* Row 1: Distribution Point + Stream View */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end text-xs">
             <div className="lg:col-span-7">
               <div className="flex items-center justify-between mb-1.5">
@@ -2759,7 +2844,6 @@ export default function DpDailyReportGeneratorPage() {
             </div>
           </div>
 
-          {/* Row 2: Dedicated Spacious Row for SportyDatePicker + Auto-Fetch Actions */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
             <div className="lg:col-span-5">
               <SportyDatePicker
@@ -2792,31 +2876,31 @@ export default function DpDailyReportGeneratorPage() {
                     liveResults,
                     manifests,
                     manifestItems,
-                    reportDate
+                    reportDate,
+                    v2DailyResults
                   );
                   if (summary.matchedManifests > 0) {
                     setSuccessPopup({
                       kind: 'fetched',
-                      title: 'Portal Data Applied Successfully!',
-                      subtitle: `Applied cached portal results to ${
+                      title: 'GDT V2 / Live Data Applied Successfully!',
+                      subtitle: `Applied GDT V2 & cached portal results to ${
                         summary.matchedManifests
                       } manifest(s) for ${formatDisplayDate(reportDate)}.`,
                       reportDate,
                       fetchSummary: summary,
                     });
                   } else {
-                    showNotice('ok', 'No cached portal rows found for this date.');
+                    showNotice('ok', 'No GDT V2 or cached portal rows found for this date.');
                   }
                 }}
-                title="Re-calculate quantities from live results already fetched today"
+                title="Re-calculate quantities from GDT V2 Daily Store & live results already fetched today"
                 className="py-3 px-4 rounded-2xl border-2 border-slate-300 bg-white hover:bg-slate-100 text-xs font-black text-slate-800 transition cursor-pointer shrink-0"
               >
-                Re-Apply Live
+                Re-Apply V2 / Live
               </button>
             </div>
           </div>
 
-          {/* Row 3: Secondary options + Draft Status */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
             <div className="flex flex-wrap items-center gap-3.5">
               <div className="flex items-center gap-1.5">
@@ -2895,7 +2979,6 @@ export default function DpDailyReportGeneratorPage() {
             </div>
           </div>
 
-          {/* Live Worker Console */}
           {allConsoleLogs.length > 0 && (
             <div className="bg-slate-900 text-slate-100 rounded-xl p-3.5 text-xs font-mono">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
@@ -2925,7 +3008,6 @@ export default function DpDailyReportGeneratorPage() {
           )}
         </div>
 
-        {/* Saved Shared Draft Recovery Banner */}
         {!loadedDist && activeDraftMeta && (
           <div className="bg-sky-50 border-2 border-sky-300 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs shadow-xs">
             <div className="flex items-start sm:items-center gap-2.5 text-sky-950">
@@ -2969,7 +3051,6 @@ export default function DpDailyReportGeneratorPage() {
           </div>
         )}
 
-        {/* Shared High-Visibility Edit Mode Banner OR Red Gradient Duplicate Alert Banner */}
         {loadedDist ? (
           <LoadedEditModeBanner
             txnShortId={loadedDist.id.split('-')[0].toUpperCase()}
@@ -2988,14 +3069,12 @@ export default function DpDailyReportGeneratorPage() {
           )
         )}
 
-        {/* Main 2-Column Workspace (Desktop: Sticky Floating Summary on Right) */}
         {loading ? (
           <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm font-bold text-slate-500">
             Loading Distribution Report Generator...
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-            {/* LEFT (8 cols): Unified LPG + NFI Manifest Draft Blocks */}
             <div className="xl:col-span-8 space-y-4">
               <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3110,7 +3189,6 @@ export default function DpDailyReportGeneratorPage() {
               </div>
             </div>
 
-            {/* RIGHT (4 cols): Reusable Floating Summary Sidebar (Sticky on Desktop, Normal on Mobile) */}
             <ReportSummarySidebar
               dpLabel={isAllDpsMode ? 'All Distribution Points' : selectedDp?.name || 'DP'}
               streamFilter={streamFilter}
@@ -3154,7 +3232,6 @@ export default function DpDailyReportGeneratorPage() {
         />
       </div>
 
-      {/* GLOBAL MANIFEST CARD THEME SETTINGS MODAL (AFFECTS BOTH PAGES) */}
       <ManifestThemeSettingsModal
         open={themeModalOpen}
         settings={manifestThemeSettings}
@@ -3163,7 +3240,6 @@ export default function DpDailyReportGeneratorPage() {
         onSave={handleSaveThemeSettings}
       />
 
-      {/* GLOBAL DYNAMIC WHATSAPP CUBE BUILDER MODAL (AFFECTS BOTH PAGES) */}
       <WhatsAppBuilderModal
         open={waBuilderModalOpen}
         templates={whatsappTemplates}

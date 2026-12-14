@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
 import { resolveWarehouseAuth } from '@/lib/warehouseServer';
+import { normalizeManifestKey } from '@/lib/gdtV2/engine';
 
 export const maxDuration = 60;
 
@@ -20,6 +21,15 @@ export interface DashboardSettingsData {
   manifest_overrides: Record<string, CountingRuleConfig>;
   updated_by_name?: string | null;
   updated_at?: string | null;
+}
+
+interface ParsedGdtStatus {
+  delivered: number;
+  pending_delivery: number;
+  litigation: number;
+  verified: number;
+  total: number;
+  fetched_at: string | null;
 }
 
 const SHORT_MONTHS = [
@@ -324,31 +334,32 @@ function evaluateDistributionForManifest(
   return rows.reduce((sum, r) => sum + readMetric(r, rule.metric), 0);
 }
 
-function parseLiveBeneficiaryStatus(row: any): {
-  delivered: number;
-  pending_delivery: number;
-  litigation: number;
-  verified: number;
-  total: number;
-  fetched_at: string | null;
-} | null {
+function parseLiveBeneficiaryStatus(row: any): ParsedGdtStatus | null {
   if (!row) return null;
   const bs = row.beneficiary_status;
   if (bs && typeof bs === 'object') {
-    const delivered = Math.max(0, Number(bs.delivered) || 0);
-    const pending_delivery = Math.max(0, Number(bs.pending_delivery) || 0);
-    const litigation = Math.max(0, Number(bs.litigation) || 0);
-    const verified = Math.max(0, Number(bs.verified) || 0);
-    const total =
-      Math.max(0, Number(bs.total) || 0) || delivered + pending_delivery + litigation + verified;
-    return {
-      delivered,
-      pending_delivery,
-      litigation,
-      verified,
-      total,
-      fetched_at: bs.fetched_at || row.updated_at || row.created_at || null,
-    };
+    const delivered = Math.max(0, Number(bs.delivered ?? bs.Delivered) || 0);
+    const pending_delivery = Math.max(
+      0,
+      Number(bs.pending_delivery ?? bs['Pending Delivery'] ?? bs.pending ?? bs.Pending) || 0
+    );
+    const litigation = Math.max(0, Number(bs.litigation ?? bs.Litigation) || 0);
+    const verified = Math.max(0, Number(bs.verified ?? bs.Verified) || 0);
+    const explicitTotal = Math.max(
+      0,
+      Number(bs.total ?? bs.total_beneficiaries ?? bs.Total) || 0
+    );
+    const total = explicitTotal || delivered + pending_delivery + litigation + verified;
+    if (total > 0) {
+      return {
+        delivered,
+        pending_delivery,
+        litigation,
+        verified,
+        total,
+        fetched_at: bs.fetched_at || row.finalized_at || row.updated_at || row.created_at || null,
+      };
+    }
   }
 
   const sum = row.status_summary;
@@ -380,6 +391,17 @@ function parseLiveBeneficiaryStatus(row: any): {
     }
   }
   return null;
+}
+
+function pickNewerGdtStatus(
+  a: ParsedGdtStatus | null,
+  b: ParsedGdtStatus | null
+): ParsedGdtStatus | null {
+  if (!a) return b;
+  if (!b) return a;
+  const tA = a.fetched_at ? new Date(a.fetched_at).getTime() : 0;
+  const tB = b.fetched_at ? new Date(b.fetched_at).getTime() : 0;
+  return tB > tA ? b : a;
 }
 
 async function fetchAllDistributionsUpTo(
@@ -442,7 +464,6 @@ export async function GET(req: NextRequest) {
     const endDate = rawStart <= rawEnd ? rawEnd : rawStart;
     const includeInactive = req.nextUrl.searchParams.get('includeInactive') === 'true';
 
-    // সার্ভার-ভেরিফাইড DP স্কোপ: সাধারণ ইউজার URL বদলে অন্য DP দেখতে পারবে না
     let scopedDpIds: string[] = [];
     let hasDpScope = false;
     let isNoAccess = false;
@@ -526,6 +547,7 @@ export async function GET(req: NextRequest) {
     let manifestsQuery = supabase
       .from('manifests')
       .select('*')
+      .is('deleted_at', null)
       .order('sort_order', { ascending: true })
       .order('created_at', { ascending: false });
     if (hasDpScope) manifestsQuery = manifestsQuery.in('distribution_point_id', scopedDpIds);
@@ -539,6 +561,7 @@ export async function GET(req: NextRequest) {
       { data: manifestItems },
       { data: settingsRow },
       { data: liveResults },
+      v2StatusRes,
       { data: lpgTargets },
       { data: lpgBacklogs },
       distributions,
@@ -564,6 +587,12 @@ export async function GET(req: NextRequest) {
         .select('site_id, manifest_name, beneficiary_status, status_summary, created_at, updated_at')
         .order('updated_at', { ascending: false })
         .order('created_at', { ascending: false })
+        .limit(1000),
+      supabase
+        .from('gdt_v2_daily_store')
+        .select('manifest_id, manifest_name, portal_site_id, beneficiary_status, updated_at, finalized_at')
+        .not('beneficiary_status', 'is', null)
+        .order('updated_at', { ascending: false })
         .limit(1000),
       supabase
         .from('lpg_refill_targets')
@@ -631,17 +660,8 @@ export async function GET(req: NextRequest) {
       itemsByManifest.set(mi.manifest_id, list);
     }
 
-    const latestLiveStatusMap = new Map<
-      string,
-      {
-        delivered: number;
-        pending_delivery: number;
-        litigation: number;
-        verified: number;
-        total: number;
-        fetched_at: string | null;
-      }
-    >();
+    // Build latest GDT status lookup from legacy gdt_live_results
+    const latestLiveStatusMap = new Map<string, ParsedGdtStatus>();
     for (const lr of liveResults || []) {
       const parsed = parseLiveBeneficiaryStatus(lr);
       if (!parsed) continue;
@@ -654,6 +674,26 @@ export async function GET(req: NextRequest) {
       const fallbackKey = `ANY::${mKey}`;
       if (!latestLiveStatusMap.has(fallbackKey)) {
         latestLiveStatusMap.set(fallbackKey, parsed);
+      }
+    }
+
+    // Build latest GDT status lookup from new GDT V2 Daily Store
+    const latestV2StatusByManifestId = new Map<string, ParsedGdtStatus>();
+    const latestV2StatusByNormName = new Map<string, ParsedGdtStatus>();
+    const v2StatusRows = v2StatusRes?.error ? [] : v2StatusRes?.data || [];
+    for (const v2r of v2StatusRows) {
+      const parsed = parseLiveBeneficiaryStatus(v2r);
+      if (!parsed) continue;
+      if (v2r.manifest_id) {
+        const prev = latestV2StatusByManifestId.get(String(v2r.manifest_id)) || null;
+        const winner = pickNewerGdtStatus(prev, parsed);
+        if (winner) latestV2StatusByManifestId.set(String(v2r.manifest_id), winner);
+      }
+      const normName = normalizeManifestKey(v2r.manifest_name);
+      if (normName) {
+        const prev = latestV2StatusByNormName.get(normName) || null;
+        const winner = pickNewerGdtStatus(prev, parsed);
+        if (winner) latestV2StatusByNormName.set(normName, winner);
       }
     }
 
@@ -850,7 +890,16 @@ export async function GET(req: NextRequest) {
       const anyKey = `ANY::${String(m.portal_manifest_name || m.title || '')
         .trim()
         .toLowerCase()}`;
-      const liveStat = latestLiveStatusMap.get(portalKey) || latestLiveStatusMap.get(anyKey) || null;
+      const legacyLiveStat =
+        latestLiveStatusMap.get(portalKey) || latestLiveStatusMap.get(anyKey) || null;
+
+      const v2Stat =
+        latestV2StatusByManifestId.get(String(m.id)) ||
+        latestV2StatusByNormName.get(normalizeManifestKey(m.portal_manifest_name)) ||
+        latestV2StatusByNormName.get(normalizeManifestKey(m.title)) ||
+        null;
+
+      const bestSyncedStat = pickNewerGdtStatus(legacyLiveStat, v2Stat);
 
       let gdt_target = Math.max(0, Number(m.target_total) || 0);
       let gdt_delivered = Math.max(0, Number(m.delivered_count) || 0);
@@ -859,19 +908,25 @@ export async function GET(req: NextRequest) {
       let gdt_verified = Math.max(0, Number(m.verified_count) || 0);
       let last_gdt_synced_at: string | null = m.last_status_synced_at || null;
 
-      if (liveStat) {
+      if (bestSyncedStat) {
         const masterTime = m.last_status_synced_at
           ? new Date(m.last_status_synced_at).getTime()
           : 0;
-        const liveTime = liveStat.fetched_at ? new Date(liveStat.fetched_at).getTime() : 0;
+        const syncedTime = bestSyncedStat.fetched_at
+          ? new Date(bestSyncedStat.fetched_at).getTime()
+          : 0;
 
-        if (liveTime >= masterTime || (gdt_verified === 0 && liveStat.verified > 0)) {
-          gdt_delivered = liveStat.delivered;
-          gdt_pending_delivery = liveStat.pending_delivery;
-          gdt_litigation = liveStat.litigation;
-          gdt_verified = liveStat.verified;
-          if (liveStat.total > 0) gdt_target = liveStat.total;
-          last_gdt_synced_at = liveStat.fetched_at || last_gdt_synced_at;
+        if (
+          syncedTime >= masterTime ||
+          (gdt_target === 0 && bestSyncedStat.total > 0) ||
+          (gdt_verified === 0 && bestSyncedStat.verified > 0)
+        ) {
+          gdt_delivered = bestSyncedStat.delivered;
+          gdt_pending_delivery = bestSyncedStat.pending_delivery;
+          gdt_litigation = bestSyncedStat.litigation;
+          gdt_verified = bestSyncedStat.verified;
+          if (bestSyncedStat.total > 0) gdt_target = bestSyncedStat.total;
+          last_gdt_synced_at = bestSyncedStat.fetched_at || last_gdt_synced_at;
         }
       }
 

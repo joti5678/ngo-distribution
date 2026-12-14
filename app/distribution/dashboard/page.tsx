@@ -9,11 +9,7 @@ import {
   colIndexToLetter,
   exportStyledExcelWorkbook,
 } from '@/lib/styledExcel';
-import InteractiveDateCalendar, {
-  formatShortPrettyDate,
-  getOffsetDateGmt6,
-  getTodayGmt6,
-} from '../components/InteractiveDateCalendar';
+import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
   DailyDistributionReportTab,
   DailyReportEntry,
@@ -22,6 +18,45 @@ import {
   buildManifestProductMatrices,
   formatCompactColDate,
 } from './components/DailyReportMatrixTabs';
+
+const MONTHS_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+function getTodayGmt6(): string {
+  const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+}
+
+function getOffsetDateGmt6(offsetDays: number): string {
+  const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000 + offsetDays * 86400000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+}
+
+function formatShortPrettyDate(iso?: string | null): string {
+  if (!iso) return '?';
+  const clean = String(iso).split('T')[0].trim();
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return clean;
+  return `${String(d).padStart(2, '0')} ${MONTHS_SHORT[m - 1] || ''} ${y}`;
+}
 
 interface CountingRuleConfig {
   target_source: 'gdt_manifest' | 'lpg_monthly_db';
@@ -362,7 +397,6 @@ function UserTwoColumnProgressGrid({
 }
 
 export default function UserDistributionDashboardPage() {
-  // সার্ভার-ভেরিফাইড ইউজার ইনফো ও DP অ্যাক্সেস
   const [authUserName, setAuthUserName] = useState<string>('User');
   const [noDpAssigned, setNoDpAssigned] = useState<boolean>(false);
 
@@ -371,7 +405,6 @@ export default function UserDistributionDashboardPage() {
   const [endDate, setEndDate] = useState<string>('');
   const [includeInactive, setIncludeInactive] = useState<boolean>(false);
 
-  // 4 User Tabs (Default = Tab 1: Daily Distribution Report)
   const [activeTab, setActiveTab] = useState<
     'daily_report' | 'overview' | 'drilldown' | 'manifest_products'
   >('daily_report');
@@ -380,7 +413,6 @@ export default function UserDistributionDashboardPage() {
   const [exportingExcel, setExportingExcel] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string>('');
 
-  // API Data
   const [effectiveTypeRules, setEffectiveTypeRules] = useState<Record<string, CountingRuleConfig>>(
     {}
   );
@@ -389,7 +421,6 @@ export default function UserDistributionDashboardPage() {
   const [dps, setDps] = useState<DpLite[]>([]);
   const [manifestTypes, setManifestTypes] = useState<ManifestTypeLite[]>([]);
 
-  // Interactive Filters & Folding States
   const [selectedDpId, setSelectedDpId] = useState<string>('');
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'LPG' | 'NFI'>('ALL');
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
@@ -399,11 +430,9 @@ export default function UserDistributionDashboardPage() {
     {}
   );
 
-  // Matrix Options shared by Tab 1 & Tab 4
   const [reportMetric, setReportMetric] = useState<'qty' | 'hh'>('qty');
   const [showZeroDates, setShowZeroDates] = useState<boolean>(false);
 
-  // Step 1: Init GMT+6 current month
   useEffect(() => {
     const today = getTodayGmt6();
     const mBounds = getMonthBoundsGmt6(today);
@@ -456,9 +485,8 @@ export default function UserDistributionDashboardPage() {
       setSelectedDpId((prev) => {
         if (allowedDps.length === 0) return '';
         if (allowedDps.length === 1) return allowedDps[0].id;
-        if (prev === 'ALL') return 'ALL';
-        if (prev && allowedDps.some((d) => d.id === prev)) return prev;
-        return allowedDps[0].id;
+        if (prev && (prev === 'ALL' || allowedDps.some((d) => d.id === prev))) return prev;
+        return 'ALL';
       });
     } catch (err: any) {
       setErrorText(err?.message || 'Could not load dashboard metrics.');
@@ -496,7 +524,6 @@ export default function UserDistributionDashboardPage() {
     [startDate, endDate]
   );
 
-  // Filtered Manifests (for Tab 2 & Tab 3)
   const filteredManifests = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return manifests.filter((m) => {
@@ -601,7 +628,6 @@ export default function UserDistributionDashboardPage() {
     }
   };
 
-  // Tab 1 Matrix (Product Catalog sequence)
   const dailyReportMatrix = useMemo(
     () =>
       buildDailyReportMatrix({
@@ -626,7 +652,6 @@ export default function UserDistributionDashboardPage() {
     ]
   );
 
-  // Tab 4 Manifest-Wise Product Matrices (Product Catalog sequence per Manifest)
   const manifestProductGroups = useMemo(
     () =>
       buildManifestProductMatrices({
@@ -675,9 +700,6 @@ export default function UserDistributionDashboardPage() {
       ? manifestProductGroups.length > 0
       : filteredManifests.length > 0;
 
-  // =========================================================================
-  // STYLED EXCEL EXPORT (ALL 4 TABS — STRICTLY VISIBLE DATA IN DATE RANGE)
-  // =========================================================================
   const handleExportExcel = async () => {
     if (!canExportCurrentTab) return;
     setExportingExcel(true);
@@ -1024,11 +1046,8 @@ export default function UserDistributionDashboardPage() {
     }
   };
 
-  // =========================================================================
-  // PDF EXPORT (ALL 4 TABS — STRICTLY VISIBLE DATA IN DATE RANGE)
-  // =========================================================================
   const handleExportPDF = () => {
-    if (!canExportCurrentTab) return;
+    if (filteredManifests.length === 0 && !canExportCurrentTab) return;
 
     const doc = new jsPDF('landscape');
     doc.setFont('helvetica', 'bold');
@@ -1267,7 +1286,6 @@ export default function UserDistributionDashboardPage() {
     doc.save(`Distribution_Dashboard_${tabSlug}_${startDate}_to_${endDate}.pdf`);
   };
 
-  // Shared Individual Manifest Card Renderer
   const renderManifestProgressCard = (m: ManifestDashboardRow) => {
     const isLpg = m.stream === 'LPG';
     const isSharedSecondary = m.target_source_used === 'lpg_monthly_shared_secondary';
@@ -1351,7 +1369,7 @@ export default function UserDistributionDashboardPage() {
             <button
               type="button"
               onClick={() => window.history.back()}
-              className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors shrink-0"
+              className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors shrink-0 cursor-pointer"
               title="Go Back"
             >
               <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1381,7 +1399,7 @@ export default function UserDistributionDashboardPage() {
               type="button"
               onClick={() => fetchDashboard()}
               disabled={loading}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 disabled:opacity-50"
+              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 disabled:opacity-50 cursor-pointer"
             >
               {loading ? 'Refreshing...' : '↻ Refresh'}
             </button>
@@ -1389,7 +1407,7 @@ export default function UserDistributionDashboardPage() {
               type="button"
               onClick={handleExportExcel}
               disabled={!canExportCurrentTab || exportingExcel}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-40"
+              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-40 cursor-pointer"
               title="Export styled Excel workbook for current tab & selected date range"
             >
               {exportingExcel ? 'Exporting...' : '⬇ Excel'}
@@ -1398,7 +1416,7 @@ export default function UserDistributionDashboardPage() {
               type="button"
               onClick={handleExportPDF}
               disabled={!canExportCurrentTab}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-40"
+              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-40 cursor-pointer"
               title="Export PDF for current tab & selected date range"
             >
               ⬇ PDF
@@ -1414,7 +1432,7 @@ export default function UserDistributionDashboardPage() {
             <button
               type="button"
               onClick={() => setErrorText('')}
-              className="font-black text-rose-700"
+              className="font-black text-rose-700 cursor-pointer"
             >
               ✕
             </button>
@@ -1434,44 +1452,41 @@ export default function UserDistributionDashboardPage() {
           </div>
         ) : (
           <>
-            {/* DATE RANGE & ASSIGNED DP FILTER BAR */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3.5">
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
-                <div className="md:col-span-6 lg:col-span-3">
-                  <InteractiveDateCalendar
-                    label="From Date *"
-                    value={startDate}
-                    onChange={(d) => {
-                      setStartDate(d);
-                      if (endDate && d > endDate) setEndDate(d);
-                    }}
-                    highlighted={true}
-                    compact={true}
-                  />
-                </div>
+            {/* SPACIOUS 3-ROW FILTER BAR (Dedicated 50/50 Full Calendar Row) */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+              {/* Row 1: Dedicated Spacious 50/50 Row for Full SportyDatePicker */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <SportyDatePicker
+                  label="From Date (GMT+6)"
+                  value={startDate}
+                  onChange={(d) => {
+                    setStartDate(d);
+                    if (endDate && d > endDate) setEndDate(d);
+                  }}
+                  required
+                />
+                <SportyDatePicker
+                  label="To Date (GMT+6)"
+                  value={endDate}
+                  onChange={(d) => {
+                    setEndDate(d);
+                    if (startDate && d < startDate) setStartDate(d);
+                  }}
+                  required
+                />
+              </div>
 
-                <div className="md:col-span-6 lg:col-span-3">
-                  <InteractiveDateCalendar
-                    label="To Date *"
-                    value={endDate}
-                    onChange={(d) => {
-                      setEndDate(d);
-                      if (startDate && d < startDate) setStartDate(d);
-                    }}
-                    highlighted={true}
-                    compact={true}
-                  />
-                </div>
-
-                <div className="md:col-span-6 lg:col-span-3">
-                  <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
+              {/* Row 2: Assigned DP + Stream Filter */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                <div className="md:col-span-7">
+                  <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
                     Assigned Distribution Point (DP)
                   </label>
                   <select
                     value={selectedDpId}
                     onChange={(e) => setSelectedDpId(e.target.value)}
                     disabled={dps.length === 0}
-                    className="w-full px-3 py-2 border-2 border-indigo-200 rounded-xl bg-indigo-50/40 font-extrabold text-xs sm:text-sm text-slate-900 outline-none focus:border-indigo-600 cursor-pointer disabled:opacity-50"
+                    className="w-full px-3.5 py-2.5 border-2 border-indigo-200 rounded-2xl bg-indigo-50/40 font-black text-xs sm:text-sm text-slate-900 outline-none focus:border-indigo-600 cursor-pointer disabled:opacity-50"
                   >
                     {dps.length === 0 && <option value="">No Assigned DPs</option>}
                     {dps.length > 1 && (
@@ -1485,17 +1500,17 @@ export default function UserDistributionDashboardPage() {
                   </select>
                 </div>
 
-                <div className="md:col-span-6 lg:col-span-3">
-                  <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600 mb-1">
+                <div className="md:col-span-5">
+                  <label className="block text-[10.5px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
                     Stream Filter
                   </label>
-                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200">
+                  <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-100 border border-slate-200">
                     {(['ALL', 'LPG', 'NFI'] as const).map((st) => (
                       <button
                         key={st}
                         type="button"
                         onClick={() => setStreamFilter(st)}
-                        className={`py-1.5 rounded-lg font-extrabold text-xs transition ${
+                        className={`py-2 rounded-xl font-black text-xs transition cursor-pointer ${
                           streamFilter === st
                             ? st === 'LPG'
                               ? 'bg-indigo-600 text-white shadow-xs'
@@ -1512,36 +1527,37 @@ export default function UserDistributionDashboardPage() {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100 text-xs">
+              {/* Row 3: Quick Range + Type Filter + Include Completed */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-bold text-slate-400 uppercase mr-1">
+                  <span className="text-[11px] font-black text-slate-400 uppercase mr-1">
                     Quick Range:
                   </span>
                   <button
                     type="button"
                     onClick={() => applyDatePreset('today')}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition"
+                    className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition cursor-pointer"
                   >
                     Today
                   </button>
                   <button
                     type="button"
                     onClick={() => applyDatePreset('last7')}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition"
+                    className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition cursor-pointer"
                   >
                     Last 7 Days
                   </button>
                   <button
                     type="button"
                     onClick={() => applyDatePreset('this_month')}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold transition"
+                    className="px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold transition cursor-pointer"
                   >
                     This Month
                   </button>
                   <button
                     type="button"
                     onClick={() => applyDatePreset('last_month')}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition"
+                    className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 font-bold transition cursor-pointer"
                   >
                     Last Month
                   </button>
@@ -1552,7 +1568,7 @@ export default function UserDistributionDashboardPage() {
                     <select
                       value={typeFilter}
                       onChange={(e) => setTypeFilter(e.target.value)}
-                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-bold text-xs text-slate-800"
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white font-bold text-xs text-slate-800 cursor-pointer"
                     >
                       <option value="ALL">All Manifest Types</option>
                       {availableTypeNames.map((t) => (
@@ -1583,7 +1599,7 @@ export default function UserDistributionDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('daily_report')}
-                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition ${
+                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
                     activeTab === 'daily_report'
                       ? 'bg-emerald-600 text-white shadow-sm'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1594,7 +1610,7 @@ export default function UserDistributionDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('overview')}
-                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition ${
+                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
                     activeTab === 'overview'
                       ? 'bg-slate-900 text-white shadow-sm'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1605,7 +1621,7 @@ export default function UserDistributionDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('drilldown')}
-                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition ${
+                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
                     activeTab === 'drilldown'
                       ? 'bg-indigo-600 text-white shadow-sm'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1616,7 +1632,7 @@ export default function UserDistributionDashboardPage() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('manifest_products')}
-                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition ${
+                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
                     activeTab === 'manifest_products'
                       ? 'bg-teal-700 text-white shadow-sm'
                       : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1719,7 +1735,7 @@ export default function UserDistributionDashboardPage() {
                                 setCollapsedDrilldownTypes({});
                                 setActiveTab('drilldown');
                               }}
-                              className="text-[11px] font-bold px-3 py-1 rounded-lg bg-white border border-slate-200 text-indigo-700 hover:bg-indigo-50 transition"
+                              className="text-[11px] font-bold px-3 py-1 rounded-lg bg-white border border-slate-200 text-indigo-700 hover:bg-indigo-50 transition cursor-pointer"
                             >
                               View Manifests →
                             </button>
@@ -1751,7 +1767,7 @@ export default function UserDistributionDashboardPage() {
                                         [typeItem.type_name]: !prev[typeItem.type_name],
                                       }))
                                     }
-                                    className="text-xs font-extrabold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1.5"
+                                    className="text-xs font-extrabold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1.5 cursor-pointer"
                                   >
                                     <span>
                                       {isExpanded
@@ -1864,7 +1880,7 @@ export default function UserDistributionDashboardPage() {
               </div>
             )}
 
-            {/* TAB 3: MANIFEST-WISE SCOREBOARD (GROUPED BY TYPE WITH FOLDING DARK BAR) */}
+            {/* TAB 3: MANIFEST-WISE SCOREBOARD */}
             {activeTab === 'drilldown' && (
               <div className="space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 shadow-sm px-4 py-3.5 flex flex-wrap items-center justify-between gap-2.5">
@@ -1880,7 +1896,7 @@ export default function UserDistributionDashboardPage() {
                       <button
                         type="button"
                         onClick={() => setTypeFilter('ALL')}
-                        className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-600 text-white"
+                        className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-600 text-white cursor-pointer"
                       >
                         Type: {typeFilter} ✕
                       </button>
@@ -1891,7 +1907,7 @@ export default function UserDistributionDashboardPage() {
                     <button
                       type="button"
                       onClick={toggleAllDrilldownGroups}
-                      className="text-xs font-extrabold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                      className="text-xs font-extrabold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer"
                     >
                       {allDrilldownCollapsed ? '▼ Expand All Types' : '▲ Collapse All Types'}
                     </button>

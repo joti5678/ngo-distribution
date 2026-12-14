@@ -7,7 +7,10 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  ArrowUpDown,
   Calendar,
   CheckCircle2,
   FileSpreadsheet,
@@ -46,6 +49,28 @@ const getPreviousDateStr = (dateStr: string): string => {
   return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
     dt.getUTCDate()
   ).padStart(2, '0')}`;
+};
+
+const getPreviousMonthRange = (dateStr: string): { start: string; end: string } => {
+  if (!dateStr) return { start: '', end: '' };
+  const [y, m] = dateStr.split('-').map(Number);
+  if (!y || !m) return { start: '', end: '' };
+  const prevEnd = new Date(Date.UTC(y, m - 1, 0));
+  const py = prevEnd.getUTCFullYear();
+  const pm = String(prevEnd.getUTCMonth() + 1).padStart(2, '0');
+  const pd = String(prevEnd.getUTCDate()).padStart(2, '0');
+  return {
+    start: `${py}-${pm}-01`,
+    end: `${py}-${pm}-${pd}`,
+  };
+};
+
+const toNativeExcelDate = (dateStr: string): Date | string => {
+  if (!dateStr) return '';
+  const clean = String(dateStr).split('T')[0];
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return clean;
+  return new Date(Date.UTC(y, m - 1, d, 0, 0, 0));
 };
 
 const formatDisplayDate = (dateStr: string): string => {
@@ -87,6 +112,9 @@ interface BoolDict {
   [key: string]: boolean;
 }
 
+type SortField = 'product_code' | 'product_name' | 'opening_qty' | 'closing_qty' | 'difference';
+type SortDir = 'asc' | 'desc';
+
 export default function OurWarehouseStockPage() {
   const [warehouses, setWarehouses] = useState<WarehouseOption[]>([]);
   const [productsById, setProductsById] = useState<ProductDict>({});
@@ -94,13 +122,13 @@ export default function OurWarehouseStockPage() {
   const [todayGmt6, setTodayGmt6] = useState<string>('');
   const [monthStartGmt6, setMonthStartGmt6] = useState<string>('');
 
-  // Main Filters (Default: Single Day = Today GMT+6)
+  // Main Filters (Default: 1st Assigned Warehouse, Single Day = Today GMT+6)
   const [selectedWh, setSelectedWh] = useState('ALL_SUM');
   const [dateMode, setDateMode] = useState<'single' | 'range'>('single');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
 
-  // Table Filters
+  // Table Filters & Interactive Sort
   const [selectedProducts, setSelectedProducts] = useState<string[]>([]);
   const [isProductDropdownOpen, setIsProductDropdownOpen] = useState(false);
   const productDropdownRef = useRef<HTMLDivElement>(null);
@@ -109,6 +137,8 @@ export default function OurWarehouseStockPage() {
   const [filterProductCode, setFilterProductCode] = useState('');
   const [filterDiffMode, setFilterDiffMode] = useState('ALL');
   const [showZeroRows, setShowZeroRows] = useState(false);
+  const [sortField, setSortField] = useState<SortField>('product_code');
+  const [sortDir, setSortDir] = useState<SortDir>('asc');
 
   // Raw & Processed Data States
   const [rawInventoryRows, setRawInventoryRows] = useState<any[]>([]);
@@ -128,6 +158,8 @@ export default function OurWarehouseStockPage() {
     openingSourceDate: '',
     closingSourceDate: '',
   });
+
+  const prevMonthRange = useMemo(() => getPreviousMonthRange(todayGmt6), [todayGmt6]);
 
   const showMessage = (text: string, type: 'success' | 'error' = 'success') => {
     setMsg({ text, type });
@@ -417,13 +449,15 @@ export default function OurWarehouseStockPage() {
         setTodayGmt6(tToday);
         setMonthStartGmt6(mStart);
 
-        // Default: Single Day = Current Date (From & To both = Today GMT+6)
+        // Default: 1st Assigned Warehouse (fallback to ALL_SUM if none) + Single Day Today
+        const defaultWh = myWhs.length > 0 ? myWhs[0].id : 'ALL_SUM';
+        setSelectedWh(defaultWh);
         setDateMode('single');
         setFromDate(tToday);
         setToDate(tToday);
 
         if (myWhs.length > 0 && tToday) {
-          await loadOurStockRange(tToday, tToday, 'ALL_SUM', myWhs, pDict, false);
+          await loadOurStockRange(tToday, tToday, defaultWh, myWhs, pDict, false);
         } else {
           if (myWhs.length === 0) {
             showMessage('No warehouses assigned to your account.', 'error');
@@ -484,6 +518,34 @@ export default function OurWarehouseStockPage() {
     loadOurStockRange(monthStartGmt6, todayGmt6, selectedWh);
   };
 
+  const handlePreviousMonthClick = () => {
+    if (!prevMonthRange.start || !prevMonthRange.end) return;
+    setDateMode('range');
+    setFromDate(prevMonthRange.start);
+    setToDate(prevMonthRange.end);
+    loadOurStockRange(prevMonthRange.start, prevMonthRange.end, selectedWh);
+  };
+
+  const handleToggleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDir(field === 'product_code' || field === 'product_name' ? 'asc' : 'desc');
+    }
+  };
+
+  const renderSortIcon = (field: SortField) => {
+    if (sortField !== field) {
+      return <ArrowUpDown size={11} className="opacity-35 shrink-0" />;
+    }
+    return sortDir === 'asc' ? (
+      <ArrowUp size={11} className="text-indigo-700 shrink-0" />
+    ) : (
+      <ArrowDown size={11} className="text-indigo-700 shrink-0" />
+    );
+  };
+
   const handleToggleZeroRows = (checked: boolean) => {
     setShowZeroRows(checked);
     processViewData(
@@ -535,7 +597,7 @@ export default function OurWarehouseStockPage() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    return displayData.filter((item) => {
+    const list = displayData.filter((item) => {
       const matchSelectedProducts =
         selectedProducts.length === 0 || selectedProducts.includes(item.product_name);
       const matchNameSearch =
@@ -554,7 +616,37 @@ export default function OurWarehouseStockPage() {
 
       return matchSelectedProducts && matchNameSearch && matchCode && matchDiff;
     });
-  }, [displayData, selectedProducts, filterProductName, filterProductCode, filterDiffMode]);
+
+    const mult = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (sortField === 'product_code') {
+        const cmp = String(a.product_code || '').localeCompare(
+          String(b.product_code || ''),
+          undefined,
+          { numeric: true }
+        );
+        return cmp !== 0
+          ? cmp * mult
+          : String(a.warehouse_code || '').localeCompare(
+              String(b.warehouse_code || ''),
+              undefined,
+              { numeric: true }
+            );
+      }
+      if (sortField === 'product_name') {
+        return String(a.product_name || '').localeCompare(String(b.product_name || '')) * mult;
+      }
+      return ((Number(a[sortField]) || 0) - (Number(b[sortField]) || 0)) * mult;
+    });
+  }, [
+    displayData,
+    selectedProducts,
+    filterProductName,
+    filterProductCode,
+    filterDiffMode,
+    sortField,
+    sortDir,
+  ]);
 
   const filteredTotalOpening = filteredData.reduce(
     (acc, item) => acc + (Number(item.opening_qty) || 0),
@@ -576,7 +668,7 @@ export default function OurWarehouseStockPage() {
   );
   const closingDateLabel = formatDisplayDate(toDate);
 
-  // ExcelJS Export
+  // ExcelJS Export (Native Excel Date Format for both Single Day and Date Range)
   const handleExportExcel = async () => {
     if (filteredData.length === 0) return;
     setIsExportingExcel(true);
@@ -611,47 +703,96 @@ export default function OurWarehouseStockPage() {
         right: { style: 'thin', color: { argb: 'FF3730A3' } },
       };
 
-      sheet.columns = [
-        { key: 'sl', width: 7 },
-        { key: 'stock_date', width: isSingleDay ? 14 : 24 },
-        { key: 'wh_code', width: selectedWh === 'ALL_SUM' ? 22 : 13 },
-        { key: 'wh_name', width: 34 },
-        { key: 'product_code', width: 15 },
-        { key: 'product_name', width: 38 },
-        { key: 'opening_qty', width: 20 },
-        { key: 'closing_qty', width: 22 },
-        { key: 'difference', width: 16 },
-      ];
+      const dateColCount = isSingleDay ? 1 : 2;
+      const whCodeCol = 2 + dateColCount;
+      const whNameCol = 3 + dateColCount;
+      const prodCodeCol = 4 + dateColCount;
+      const prodNameCol = 5 + dateColCount;
+      const openCol = 6 + dateColCount;
+      const closeCol = 7 + dateColCount;
+      const diffCol = 8 + dateColCount;
 
-      const headerRow = sheet.addRow([
-        'SL',
-        'Stock Date',
-        'WH Code',
-        'Warehouse Name',
-        'Product Code',
-        'Product Name',
-        `Opening Balance (${openingDateLabel})`,
-        `Our Stock / Closing (${closingDateLabel})`,
-        'Difference',
-      ]);
+      const mergeEndLetter = isSingleDay ? 'F' : 'G';
+      const openColLetter = isSingleDay ? 'G' : 'H';
+      const closeColLetter = isSingleDay ? 'H' : 'I';
+      const diffColLetter = isSingleDay ? 'I' : 'J';
+
+      sheet.columns = isSingleDay
+        ? [
+            { key: 'sl', width: 7 },
+            { key: 'stock_date', width: 15 },
+            { key: 'wh_code', width: selectedWh === 'ALL_SUM' ? 20 : 12 },
+            { key: 'wh_name', width: 30 },
+            { key: 'product_code', width: 14 },
+            { key: 'product_name', width: 46 },
+            { key: 'opening_qty', width: 19 },
+            { key: 'closing_qty', width: 21 },
+            { key: 'difference', width: 15 },
+          ]
+        : [
+            { key: 'sl', width: 7 },
+            { key: 'from_date', width: 15 },
+            { key: 'to_date', width: 15 },
+            { key: 'wh_code', width: selectedWh === 'ALL_SUM' ? 20 : 12 },
+            { key: 'wh_name', width: 30 },
+            { key: 'product_code', width: 14 },
+            { key: 'product_name', width: 46 },
+            { key: 'opening_qty', width: 19 },
+            { key: 'closing_qty', width: 21 },
+            { key: 'difference', width: 15 },
+          ];
+
+      const headerCells = isSingleDay
+        ? [
+            'SL',
+            'Stock Date',
+            'WH Code',
+            'Warehouse Name',
+            'Product Code',
+            'Product Name',
+            `Opening Balance (${openingDateLabel})`,
+            `Our Stock / Closing (${closingDateLabel})`,
+            'Difference',
+          ]
+        : [
+            'SL',
+            'From Date',
+            'To Date',
+            'WH Code',
+            'Warehouse Name',
+            'Product Code',
+            'Product Name',
+            `Opening Balance (${openingDateLabel})`,
+            `Our Stock / Closing (${closingDateLabel})`,
+            'Difference',
+          ];
+
+      const headerRow = sheet.addRow(headerCells);
       headerRow.height = 32;
 
       headerRow.eachCell((cell, colNumber) => {
         cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
         let headerBg = 'FF4F46E5';
-        if (colNumber === 7) headerBg = 'FF0E7490';
-        else if (colNumber === 8) headerBg = 'FF3730A3';
-        else if (colNumber === 9) headerBg = 'FF1E293B';
+        if (colNumber === openCol) headerBg = 'FF0E7490';
+        else if (colNumber === closeCol) headerBg = 'FF3730A3';
+        else if (colNumber === diffCol) headerBg = 'FF1E293B';
 
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: headerBg } };
         cell.border = headerBorder;
         cell.alignment = {
           vertical: 'middle',
           horizontal:
-            colNumber === 4 || colNumber === 6 ? 'left' : colNumber >= 7 ? 'right' : 'center',
+            colNumber === whNameCol || colNumber === prodNameCol
+              ? 'left'
+              : colNumber >= openCol
+              ? 'right'
+              : 'center',
           wrapText: true,
         };
       });
+
+      const nativeFromDate = toNativeExcelDate(effectiveFrom);
+      const nativeToDate = toNativeExcelDate(toDate);
 
       const firstDataRowIdx = 2;
       filteredData.forEach((item, idx) => {
@@ -665,22 +806,43 @@ export default function OurWarehouseStockPage() {
         const closingVal = Number(item.closing_qty) || 0;
         const diffVal = closingVal - openingVal;
 
-        const dataRow = sheet.addRow([
-          idx + 1,
-          stockDateRangeLabel,
-          String(whCodeDisplay || ''),
-          String(item.warehouse_name || ''),
-          String(item.product_code || ''),
-          String(item.product_name || ''),
-          openingVal,
-          closingVal,
-          { formula: `H${currentRowNum}-G${currentRowNum}`, result: diffVal },
-        ]);
+        const rowValues = isSingleDay
+          ? [
+              idx + 1,
+              nativeToDate,
+              String(whCodeDisplay || ''),
+              String(item.warehouse_name || ''),
+              String(item.product_code || ''),
+              String(item.product_name || ''),
+              openingVal,
+              closingVal,
+              {
+                formula: `${closeColLetter}${currentRowNum}-${openColLetter}${currentRowNum}`,
+                result: diffVal,
+              },
+            ]
+          : [
+              idx + 1,
+              nativeFromDate,
+              nativeToDate,
+              String(whCodeDisplay || ''),
+              String(item.warehouse_name || ''),
+              String(item.product_code || ''),
+              String(item.product_name || ''),
+              openingVal,
+              closingVal,
+              {
+                formula: `${closeColLetter}${currentRowNum}-${openColLetter}${currentRowNum}`,
+                result: diffVal,
+              },
+            ];
 
-        const whLines = Math.ceil(String(item.warehouse_name || '').length / 30);
-        const nameLines = Math.ceil(String(item.product_name || '').length / 34);
+        const dataRow = sheet.addRow(rowValues);
+
+        const whLines = Math.ceil(String(item.warehouse_name || '').length / 26);
+        const nameLines = Math.ceil(String(item.product_name || '').length / 42);
         const codeLines = Math.ceil(
-          String(whCodeDisplay || '').length / (selectedWh === 'ALL_SUM' ? 18 : 11)
+          String(whCodeDisplay || '').length / (selectedWh === 'ALL_SUM' ? 16 : 10)
         );
         dataRow.height = Math.max(24, Math.max(1, whLines, nameLines, codeLines) * 16 + 8);
 
@@ -693,36 +855,39 @@ export default function OurWarehouseStockPage() {
         dataRow.eachCell((cell, colNumber) => {
           cell.border = thinBorder;
           let bg = rowBgArgb;
-          if (colNumber === 7) bg = openingBgArgb;
-          else if (colNumber === 8) bg = closingBgArgb;
-          else if (colNumber === 9) bg = diffBgArgb;
+          if (colNumber === openCol) bg = openingBgArgb;
+          else if (colNumber === closeCol) bg = closingBgArgb;
+          else if (colNumber === diffCol) bg = diffBgArgb;
 
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
 
           if (colNumber === 1) {
             cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF64748B' } };
             cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-          } else if (colNumber === 2) {
+          } else if (colNumber >= 2 && colNumber < whCodeCol) {
             cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF334155' } };
             cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-          } else if (colNumber === 3 || colNumber === 5) {
+            if (cell.value instanceof Date) {
+              cell.numFmt = 'dd-mmm-yyyy';
+            }
+          } else if (colNumber === whCodeCol || colNumber === prodCodeCol) {
             cell.font = { name: 'Consolas', size: 10, bold: true, color: { argb: 'FF334155' } };
             cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-          } else if (colNumber === 4) {
+          } else if (colNumber === whNameCol) {
             cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
             cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-          } else if (colNumber === 6) {
+          } else if (colNumber === prodNameCol) {
             cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
             cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-          } else if (colNumber === 7) {
+          } else if (colNumber === openCol) {
             cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF334155' } };
             cell.alignment = { vertical: 'middle', horizontal: 'right', wrapText: true };
             cell.numFmt = '#,##0';
-          } else if (colNumber === 8) {
+          } else if (colNumber === closeCol) {
             cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF3730A3' } };
             cell.alignment = { vertical: 'middle', horizontal: 'right', wrapText: true };
             cell.numFmt = '#,##0';
-          } else if (colNumber === 9) {
+          } else if (colNumber === diffCol) {
             const diffColor = diffVal > 0 ? 'FF059669' : diffVal < 0 ? 'FFE11D48' : 'FF64748B';
             cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: diffColor } };
             cell.alignment = { vertical: 'middle', horizontal: 'right', wrapText: true };
@@ -734,31 +899,28 @@ export default function OurWarehouseStockPage() {
       const lastDataRowIdx = firstDataRowIdx + filteredData.length - 1;
       sheet.autoFilter = {
         from: { row: 1, column: 1 },
-        to: { row: lastDataRowIdx, column: 9 },
+        to: { row: lastDataRowIdx, column: diffCol },
       };
 
+      const totalPrefixBlanks = Array(prodNameCol - 1).fill('');
       const totalRow = sheet.addRow([
         'TOTAL',
-        '',
-        '',
-        '',
-        '',
-        '',
+        ...totalPrefixBlanks,
         {
-          formula: `SUBTOTAL(9,G${firstDataRowIdx}:G${lastDataRowIdx})`,
+          formula: `SUBTOTAL(9,${openColLetter}${firstDataRowIdx}:${openColLetter}${lastDataRowIdx})`,
           result: filteredTotalOpening,
         },
         {
-          formula: `SUBTOTAL(9,H${firstDataRowIdx}:H${lastDataRowIdx})`,
+          formula: `SUBTOTAL(9,${closeColLetter}${firstDataRowIdx}:${closeColLetter}${lastDataRowIdx})`,
           result: filteredTotalClosing,
         },
         {
-          formula: `SUBTOTAL(9,I${firstDataRowIdx}:I${lastDataRowIdx})`,
+          formula: `SUBTOTAL(9,${diffColLetter}${firstDataRowIdx}:${diffColLetter}${lastDataRowIdx})`,
           result: filteredTotalDiff,
         },
       ]);
       const totalRowNum = totalRow.number;
-      sheet.mergeCells(`A${totalRowNum}:F${totalRowNum}`);
+      sheet.mergeCells(`A${totalRowNum}:${mergeEndLetter}${totalRowNum}`);
       totalRow.height = 28;
 
       const totalLabelCell = sheet.getCell(`A${totalRowNum}`);
@@ -767,21 +929,21 @@ export default function OurWarehouseStockPage() {
       totalLabelCell.alignment = { vertical: 'middle', horizontal: 'right', indent: 1 };
       totalLabelCell.border = headerBorder;
 
-      const totalOpenCell = sheet.getCell(`G${totalRowNum}`);
+      const totalOpenCell = sheet.getCell(`${openColLetter}${totalRowNum}`);
       totalOpenCell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFE2E8F0' } };
       totalOpenCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
       totalOpenCell.alignment = { vertical: 'middle', horizontal: 'right' };
       totalOpenCell.numFmt = '#,##0';
       totalOpenCell.border = headerBorder;
 
-      const totalCloseCell = sheet.getCell(`H${totalRowNum}`);
+      const totalCloseCell = sheet.getCell(`${closeColLetter}${totalRowNum}`);
       totalCloseCell.font = { name: 'Calibri', size: 11.5, bold: true, color: { argb: 'FF818CF8' } };
       totalCloseCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
       totalCloseCell.alignment = { vertical: 'middle', horizontal: 'right' };
       totalCloseCell.numFmt = '#,##0';
       totalCloseCell.border = headerBorder;
 
-      const totalDiffCell = sheet.getCell(`I${totalRowNum}`);
+      const totalDiffCell = sheet.getCell(`${diffColLetter}${totalRowNum}`);
       totalDiffCell.font = {
         name: 'Calibri',
         size: 11.5,
@@ -814,7 +976,7 @@ export default function OurWarehouseStockPage() {
     }
   };
 
-  // Landscape PDF Export
+  // Landscape PDF Export (Wider Product Name Column)
   const handleExportPDF = () => {
     if (filteredData.length === 0) return;
 
@@ -902,14 +1064,14 @@ export default function OurWarehouseStockPage() {
       },
       alternateRowStyles: { fillColor: [238, 242, 255] },
       columnStyles: {
-        0: { halign: 'center', cellWidth: 12 },
-        1: { halign: 'center', cellWidth: 26 },
-        2: { halign: 'left', cellWidth: 55 },
-        3: { halign: 'center', cellWidth: 24 },
+        0: { halign: 'center', cellWidth: 10 },
+        1: { halign: 'center', cellWidth: 20 },
+        2: { halign: 'left', cellWidth: 46 },
+        3: { halign: 'center', cellWidth: 20 },
         4: { halign: 'left' },
-        5: { halign: 'right', cellWidth: 30, fontStyle: 'bold' },
-        6: { halign: 'right', cellWidth: 32, fontStyle: 'bold', textColor: [55, 48, 163] },
-        7: { halign: 'right', cellWidth: 26, fontStyle: 'bold' },
+        5: { halign: 'right', cellWidth: 27, fontStyle: 'bold' },
+        6: { halign: 'right', cellWidth: 29, fontStyle: 'bold', textColor: [55, 48, 163] },
+        7: { halign: 'right', cellWidth: 23, fontStyle: 'bold' },
       },
       didParseCell: (data) => {
         if (data.section === 'body' && data.column.index === 7) {
@@ -928,6 +1090,12 @@ export default function OurWarehouseStockPage() {
     const fileDateSuffix = isSingleDay ? toDate : `${effectiveFrom}_to_${toDate}`;
     doc.save(`Our_Warehouse_Stock_${whFileLabel}_${fileDateSuffix}.pdf`);
   };
+
+  const isPrevMonthActive =
+    dateMode === 'range' &&
+    Boolean(prevMonthRange.start) &&
+    fromDate === prevMonthRange.start &&
+    toDate === prevMonthRange.end;
 
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-10">
@@ -958,7 +1126,7 @@ export default function OurWarehouseStockPage() {
 
       {/* Sporty Dark Header */}
       <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-blue-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
-        <div className="max-w-[1580px] mx-auto flex flex-wrap items-center justify-between gap-3">
+        <div className="max-w-[1620px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -1008,11 +1176,10 @@ export default function OurWarehouseStockPage() {
         </div>
       </header>
 
-      <div className="max-w-[1580px] mx-auto p-3.5 sm:p-5 space-y-4">
-        {/* 1. CLEAN ADAPTIVE FILTER BAR (Matches CUBOID Top Line — Zero Congestion) */}
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+      <div className="max-w-[1620px] mx-auto p-3.5 sm:p-5 space-y-4">
+        {/* 1. CLEAN ADAPTIVE FILTER BAR */}
+        <div className="relative z-20 bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
           {dateMode === 'single' ? (
-            /* SINGLE DAY MODE: 1 Spacious Top Line */
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-end">
               <div className="lg:col-span-5">
                 <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
@@ -1061,11 +1228,7 @@ export default function OurWarehouseStockPage() {
                     <span>+ Date Range</span>
                   </button>
                 </div>
-                <SportyDatePicker
-                  value={toDate}
-                  onChange={handleSingleDateChange}
-                  compact
-                />
+                <SportyDatePicker value={toDate} onChange={handleSingleDateChange} compact />
               </div>
 
               <div className="lg:col-span-2">
@@ -1087,7 +1250,6 @@ export default function OurWarehouseStockPage() {
               </div>
             </div>
           ) : (
-            /* DATE RANGE MODE: 1 Line on xl (1280px+), Auto-Wraps Cleanly on Smaller Screens */
             <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
               <div className="md:col-span-12 xl:col-span-4">
                 <label className="block text-[10.5px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
@@ -1180,7 +1342,7 @@ export default function OurWarehouseStockPage() {
             </div>
           )}
 
-          {/* Quick Presets + Recent Transaction Dates + Mode Switcher + Zero Row Toggle */}
+          {/* Quick Presets (Today, This Month, Previous Month) + Recent Dates + Mode Switcher + Zero Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-1.5">
               {todayGmt6 && (
@@ -1199,13 +1361,25 @@ export default function OurWarehouseStockPage() {
               <button
                 type="button"
                 onClick={handleThisMonthClick}
-                className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition mr-1 cursor-pointer ${
+                className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition cursor-pointer ${
                   dateMode === 'range' && fromDate === monthStartGmt6 && toDate === todayGmt6
                     ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
                     : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
                 }`}
               >
                 This Month
+              </button>
+              <button
+                type="button"
+                onClick={handlePreviousMonthClick}
+                disabled={!prevMonthRange.start}
+                className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border transition mr-1 disabled:opacity-40 cursor-pointer ${
+                  isPrevMonthActive
+                    ? 'bg-violet-600 text-white border-violet-600 shadow-xs'
+                    : 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100'
+                }`}
+              >
+                Previous Month
               </button>
               {recentDates.length > 0 && (
                 <>
@@ -1330,9 +1504,9 @@ export default function OurWarehouseStockPage() {
           </div>
         </div>
 
-        {/* 3. PRODUCT LIST CARD */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col w-full">
-          <div className="p-4 border-b border-slate-200 bg-slate-50/80 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        {/* 3. PRODUCT LIST CARD (overflow-visible on wrapper so Product Multiselect never clips) */}
+        <div className="relative z-10 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col w-full">
+          <div className="p-4 border-b border-slate-200 bg-slate-50/80 rounded-t-2xl flex flex-col xl:flex-row xl:items-center justify-between gap-3">
             <div className="flex items-center justify-between">
               <h3 className="font-black text-slate-900 text-xs md:text-sm uppercase tracking-wide flex items-center gap-2">
                 <span>🏢</span> Our Warehouse Stock &amp; Difference
@@ -1472,38 +1646,80 @@ export default function OurWarehouseStockPage() {
             </div>
           ) : (
             <>
-              {/* DESKTOP TABLE */}
-              <div className="hidden md:block w-full overflow-x-auto custom-scrollbar">
-                <table className="w-full text-left border-collapse">
+              {/* DESKTOP TABLE — RESPONSIVE BALANCED WIDTHS WITH WIDE PRODUCT NAME COLUMN */}
+              <div className="hidden md:block w-full overflow-x-auto rounded-b-2xl custom-scrollbar">
+                <table className="w-full table-fixed min-w-[960px] text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-100 border-b border-slate-200 text-[10px] font-black text-slate-600 uppercase tracking-wider">
-                      <th className="py-3.5 px-3 w-14 text-center border-r border-slate-200/70">
+                      <th className="py-3.5 px-2 w-[44px] text-center border-r border-slate-200/70">
                         SL
                       </th>
-                      <th className="py-3.5 px-3 w-28 text-center border-r border-slate-200/70">
+                      <th className="py-3.5 px-2 w-[78px] text-center border-r border-slate-200/70">
                         WH Code
                       </th>
-                      <th className="py-3.5 px-3.5 w-60 border-r border-slate-200/70">
+                      <th className="py-3.5 px-3 w-[19%] border-r border-slate-200/70">
                         Warehouse Name
                       </th>
-                      <th className="py-3.5 px-3 w-28 text-center border-r border-slate-200/70">
-                        Product Code
+                      <th className="py-3.5 px-2 w-[88px] text-center border-r border-slate-200/70">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSort('product_code')}
+                          className="inline-flex items-center justify-center gap-1 hover:text-indigo-700 transition cursor-pointer"
+                          title="Sort by Product Code"
+                        >
+                          <span>Code</span>
+                          {renderSortIcon('product_code')}
+                        </button>
                       </th>
-                      <th className="py-3.5 px-3.5 border-r border-slate-200/70">Product Name</th>
-                      <th className="py-3.5 px-3.5 w-36 text-right border-r border-slate-200/70 bg-cyan-50/60 text-cyan-900">
-                        <div>Opening Balance</div>
+                      <th className="py-3.5 px-3.5 border-r border-slate-200/70">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSort('product_name')}
+                          className="inline-flex items-center gap-1.5 hover:text-indigo-700 transition cursor-pointer"
+                          title="Sort by Product Name"
+                        >
+                          <span>Product Name</span>
+                          {renderSortIcon('product_name')}
+                        </button>
+                      </th>
+                      <th className="py-3.5 px-3 w-[124px] text-right border-r border-slate-200/70 bg-cyan-50/60 text-cyan-900">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSort('opening_qty')}
+                          className="inline-flex items-center justify-end gap-1 hover:text-cyan-700 transition cursor-pointer ml-auto"
+                          title="Sort by Opening Balance"
+                        >
+                          <span>Opening</span>
+                          {renderSortIcon('opening_qty')}
+                        </button>
                         <div className="text-[9px] font-semibold text-cyan-700 normal-case mt-0.5">
                           ({openingDateLabel})
                         </div>
                       </th>
-                      <th className="py-3.5 px-3.5 w-36 text-right border-r border-slate-200/70 bg-indigo-50/70 text-indigo-900">
-                        <div>Our Stock</div>
+                      <th className="py-3.5 px-3 w-[132px] text-right border-r border-slate-200/70 bg-indigo-50/70 text-indigo-900">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSort('closing_qty')}
+                          className="inline-flex items-center justify-end gap-1 hover:text-indigo-700 transition cursor-pointer ml-auto"
+                          title="Sort by Closing Stock"
+                        >
+                          <span>Our Stock</span>
+                          {renderSortIcon('closing_qty')}
+                        </button>
                         <div className="text-[9px] font-semibold text-indigo-700 normal-case mt-0.5">
                           Closing ({closingDateLabel})
                         </div>
                       </th>
-                      <th className="py-3.5 px-4 w-32 text-right bg-slate-200/70 text-slate-800">
-                        Difference
+                      <th className="py-3.5 px-3 w-[106px] text-right bg-slate-200/70 text-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSort('difference')}
+                          className="inline-flex items-center justify-end gap-1 hover:text-indigo-700 transition cursor-pointer ml-auto"
+                          title="Sort by Difference"
+                        >
+                          <span>Difference</span>
+                          {renderSortIcon('difference')}
+                        </button>
                       </th>
                     </tr>
                   </thead>
@@ -1517,13 +1733,13 @@ export default function OurWarehouseStockPage() {
                             idx % 2 === 0 ? 'bg-white' : 'bg-indigo-50/35'
                           } hover:bg-indigo-50/70 transition-colors`}
                         >
-                          <td className="py-3 px-3 text-center text-xs font-bold text-slate-400 border-r border-slate-200/50">
+                          <td className="py-2.5 px-2 text-center text-xs font-bold text-slate-400 border-r border-slate-200/50">
                             {idx + 1}
                           </td>
 
-                          <td className="py-3 px-3 text-center border-r border-slate-200/50">
+                          <td className="py-2.5 px-2 text-center border-r border-slate-200/50">
                             <span
-                              className="inline-block text-[11px] font-mono font-bold text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded-md shadow-2xs"
+                              className="inline-block text-[11px] font-mono font-bold text-slate-700 bg-white border border-slate-200 px-1.5 py-0.5 rounded-md shadow-2xs"
                               title={
                                 item.wh_list_text ? `WH Codes: ${item.wh_list_text}` : undefined
                               }
@@ -1532,13 +1748,16 @@ export default function OurWarehouseStockPage() {
                             </span>
                           </td>
 
-                          <td className="py-3 px-3.5 border-r border-slate-200/50">
-                            <p className="text-xs font-bold text-slate-800 leading-snug">
+                          <td className="py-2.5 px-3 border-r border-slate-200/50">
+                            <p
+                              className="text-xs font-bold text-slate-800 leading-snug break-words"
+                              title={item.warehouse_name}
+                            >
                               {item.warehouse_name}
                             </p>
                             {selectedWh === 'ALL_SUM' && item.wh_list_text && (
                               <p
-                                className="text-[10px] text-slate-400 font-mono mt-0.5 truncate max-w-[220px]"
+                                className="text-[10px] text-slate-400 font-mono mt-0.5 truncate"
                                 title={`WH Codes: ${item.wh_list_text}`}
                               >
                                 {item.wh_list_text}
@@ -1546,25 +1765,25 @@ export default function OurWarehouseStockPage() {
                             )}
                           </td>
 
-                          <td className="py-3 px-3 text-center border-r border-slate-200/50">
+                          <td className="py-2.5 px-2 text-center border-r border-slate-200/50">
                             <span className="inline-block text-xs font-mono font-bold text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded-md shadow-2xs">
                               {item.product_code}
                             </span>
                           </td>
 
-                          <td className="py-3 px-3.5 border-r border-slate-200/50">
-                            <p className="font-bold text-slate-900 text-sm leading-snug">
+                          <td className="py-2.5 px-3.5 border-r border-slate-200/50">
+                            <p className="font-bold text-slate-900 text-sm leading-snug break-words">
                               {item.product_name}
                             </p>
                           </td>
 
-                          <td className="py-3 px-3.5 text-right border-r border-slate-200/50 bg-cyan-50/20 tabular-nums">
+                          <td className="py-2.5 px-3 text-right border-r border-slate-200/50 bg-cyan-50/20 tabular-nums">
                             <span className="text-sm font-bold text-slate-700">
                               {Number(item.opening_qty).toLocaleString()}
                             </span>
                           </td>
 
-                          <td className="py-3 px-3.5 text-right border-r border-slate-200/50 bg-indigo-50/25 tabular-nums">
+                          <td className="py-2.5 px-3 text-right border-r border-slate-200/50 bg-indigo-50/25 tabular-nums">
                             <span
                               className={`text-base font-black ${
                                 item.closing_qty < 0 ? 'text-rose-600' : 'text-indigo-700'
@@ -1574,12 +1793,12 @@ export default function OurWarehouseStockPage() {
                             </span>
                           </td>
 
-                          <td className="py-3 px-4 text-right tabular-nums">
+                          <td className="py-2.5 px-3 text-right tabular-nums">
                             {diff === 0 ? (
                               <span className="text-xs font-bold text-slate-400">0</span>
                             ) : (
                               <span
-                                className={`inline-block text-xs font-black px-2.5 py-1 rounded-lg border ${
+                                className={`inline-block text-xs font-black px-2 py-0.5 rounded-lg border ${
                                   diff > 0
                                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                     : 'bg-rose-50 text-rose-700 border-rose-200'
@@ -1601,14 +1820,14 @@ export default function OurWarehouseStockPage() {
                       >
                         Total ({filteredData.length} Items)
                       </td>
-                      <td className="py-3 px-3.5 text-right text-sm font-black text-cyan-300">
+                      <td className="py-3 px-3 text-right text-sm font-black text-cyan-300">
                         {filteredTotalOpening.toLocaleString()}
                       </td>
-                      <td className="py-3 px-3.5 text-right text-base font-black text-indigo-300">
+                      <td className="py-3 px-3 text-right text-base font-black text-indigo-300">
                         {filteredTotalClosing.toLocaleString()}
                       </td>
                       <td
-                        className={`py-3 px-4 text-right text-base font-black ${
+                        className={`py-3 px-3 text-right text-base font-black ${
                           filteredTotalDiff > 0
                             ? 'text-emerald-400'
                             : filteredTotalDiff < 0
@@ -1625,8 +1844,8 @@ export default function OurWarehouseStockPage() {
                 </table>
               </div>
 
-              {/* MOBILE CARD LIST */}
-              <div className="md:hidden flex flex-col divide-y divide-slate-200">
+              {/* MOBILE CARD LIST (UNCHANGED) */}
+              <div className="md:hidden flex flex-col divide-y divide-slate-200 overflow-hidden rounded-b-2xl">
                 {filteredData.map((item, idx) => {
                   const diff = Number(item.difference) || 0;
                   return (
