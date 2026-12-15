@@ -3,15 +3,15 @@
 import React, { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
+import AvailableDatesDropdown from './AvailableDatesDropdown';
 import {
-  AlertTriangle,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   FileSpreadsheet,
   GitCompare,
   Loader2,
-  RefreshCw,
   Search,
   XCircle,
 } from 'lucide-react';
@@ -79,6 +79,7 @@ interface ReconcileStats {
 
 interface ReconciliationTabProps {
   todayGmt6: string;
+  yesterdayGmt6: string;
   dps: DpLite[];
 }
 
@@ -152,10 +153,20 @@ const STATUS_BADGE: Record<
   },
 };
 
-export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabProps) {
-  const initMonth = useMemo(() => getMonthBounds(todayGmt6), [todayGmt6]);
-  const [fromDate, setFromDate] = useState<string>(initMonth.start);
+export default function ReconciliationTab({
+  todayGmt6,
+  yesterdayGmt6,
+  dps,
+}: ReconciliationTabProps) {
+  const thisMonthBounds = useMemo(() => getMonthBounds(todayGmt6), [todayGmt6]);
+  const lastMonthBounds = useMemo(() => getPrevMonthBounds(todayGmt6), [todayGmt6]);
+
+  // Default: Single Day selection (fromDate auto-syncs to toDate), with Date Range option
+  const [dateMode, setDateMode] = useState<'single' | 'range'>('single');
+  const [fromDate, setFromDate] = useState<string>(todayGmt6);
   const [toDate, setToDate] = useState<string>(todayGmt6);
+  const [allDatesActive, setAllDatesActive] = useState<boolean>(false);
+
   const [dpFilter, setDpFilter] = useState<string>('ALL');
   const [statusMode, setStatusMode] = useState<'FINAL_FIRST' | 'FINAL_ONLY' | 'TEST_ONLY'>(
     'FINAL_FIRST'
@@ -179,7 +190,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
     mode?: 'FINAL_FIRST' | 'FINAL_ONLY' | 'TEST_ONLY';
   }) => {
     const f = overrides?.from ?? fromDate;
-    const t = overrides?.to ?? toDate;
+    const t = overrides?.to ?? (dateMode === 'single' ? f : toDate);
     const d = overrides?.dp ?? dpFilter;
     const m = overrides?.mode ?? statusMode;
 
@@ -209,7 +220,6 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
       setStats(data.summary_stats || null);
       setHasLoaded(true);
 
-      // Auto-expand any mismatched manifest so discrepancies are immediately visible
       const autoExp: Record<string, boolean> = {};
       for (const r of loadedRows) {
         if (r.status === 'MISMATCH') autoExp[r.key] = true;
@@ -219,6 +229,35 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
       setErrorText(err?.message || 'Unable to run 3-way reconciliation.');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleQuickSingleDate = (targetDate: string) => {
+    setDateMode('single');
+    setFromDate(targetDate);
+    setToDate(targetDate);
+    setAllDatesActive(false);
+    runReconciliation({ from: targetDate, to: targetDate });
+  };
+
+  const handleQuickRange = (start: string, end: string, isAllTime = false) => {
+    setDateMode('range');
+    setFromDate(start);
+    setToDate(end);
+    setAllDatesActive(isAllTime);
+    runReconciliation({ from: start, to: end });
+  };
+
+  const handleToggleDateMode = () => {
+    if (dateMode === 'single') {
+      setDateMode('range');
+      if (fromDate && !toDate) setToDate(fromDate);
+    } else {
+      setDateMode('single');
+      const pivot = fromDate || toDate || todayGmt6;
+      setFromDate(pivot);
+      setToDate(pivot);
+      setAllDatesActive(false);
     }
   };
 
@@ -235,6 +274,12 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
       );
     });
   }, [rows, issueFilter, searchQuery]);
+
+  const effectiveTo = dateMode === 'single' ? fromDate : toDate;
+  const periodLabel =
+    fromDate && effectiveTo && fromDate !== effectiveTo
+      ? `${fromDate} → ${effectiveTo}`
+      : fromDate || todayGmt6;
 
   const handleExportExcel = () => {
     if (filteredRows.length === 0) return;
@@ -286,49 +331,105 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
       XLSX.utils.json_to_sheet(productSheetRows),
       'Product Breakdown'
     );
-    XLSX.writeFile(wb, `GDT_V2_3Way_Reconciliation_${fromDate}_to_${toDate}.xlsx`);
+    const fileRangeTag =
+      fromDate === effectiveTo ? fromDate : `${fromDate}_to_${effectiveTo}`;
+    XLSX.writeFile(wb, `GDT_V2_3Way_Reconciliation_${fileRangeTag}.xlsx`);
   };
 
+  const isTodayActive = !allDatesActive && dateMode === 'single' && fromDate === todayGmt6;
+  const isYesterdayActive =
+    !allDatesActive && dateMode === 'single' && fromDate === yesterdayGmt6;
+  const isThisMonthActive =
+    !allDatesActive &&
+    dateMode === 'range' &&
+    fromDate === thisMonthBounds.start &&
+    toDate === todayGmt6;
+  const isLastMonthActive =
+    !allDatesActive &&
+    dateMode === 'range' &&
+    fromDate === lastMonthBounds.start &&
+    toDate === lastMonthBounds.end;
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5 sm:space-y-4 min-w-0 max-w-full">
       {/* Control Bar */}
-      <div className="relative z-20 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+      <div className="relative z-20 bg-white rounded-2xl border border-slate-200 p-3 sm:p-5 shadow-sm space-y-3">
+        {/* Unified 5 Quick Presets + Date Range Toggle + Export Excel */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => {
-                setFromDate(todayGmt6);
-                setToDate(todayGmt6);
-                runReconciliation({ from: todayGmt6, to: todayGmt6 });
-              }}
-              className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-extrabold hover:bg-emerald-100 cursor-pointer"
+              onClick={() => handleQuickSingleDate(todayGmt6)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isTodayActive
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+              }`}
             >
               Today
             </button>
+
             <button
               type="button"
-              onClick={() => {
-                const b = getMonthBounds(todayGmt6);
-                setFromDate(b.start);
-                setToDate(todayGmt6);
-                runReconciliation({ from: b.start, to: todayGmt6 });
-              }}
-              className="px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-extrabold hover:bg-indigo-100 cursor-pointer"
+              onClick={() => handleQuickSingleDate(yesterdayGmt6)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isYesterdayActive
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+              }`}
+            >
+              Yesterday
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleQuickRange(thisMonthBounds.start, todayGmt6, false)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isThisMonthActive
+                  ? 'bg-cyan-700 text-white border-cyan-700'
+                  : 'bg-cyan-50 text-cyan-900 border-cyan-200 hover:bg-cyan-100'
+              }`}
             >
               This Month
             </button>
+
             <button
               type="button"
-              onClick={() => {
-                const b = getPrevMonthBounds(todayGmt6);
-                setFromDate(b.start);
-                setToDate(b.end);
-                runReconciliation({ from: b.start, to: b.end });
-              }}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 border border-slate-200 text-xs font-extrabold hover:bg-slate-200 cursor-pointer"
+              onClick={() => handleQuickRange(lastMonthBounds.start, lastMonthBounds.end, false)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isLastMonthActive
+                  ? 'bg-violet-700 text-white border-violet-700'
+                  : 'bg-violet-50 text-violet-900 border-violet-200 hover:bg-violet-100'
+              }`}
             >
               Last Month
+            </button>
+
+            <AvailableDatesDropdown
+              store="reconcile"
+              isActive={allDatesActive}
+              onSelectSingleDate={handleQuickSingleDate}
+              onSelectDateRange={(f, t) => handleQuickRange(f, t, false)}
+              onSelectAllTime={(bounds) =>
+                handleQuickRange(
+                  bounds.earliest || thisMonthBounds.start,
+                  bounds.latest || todayGmt6,
+                  true
+                )
+              }
+            />
+
+            <button
+              type="button"
+              onClick={handleToggleDateMode}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                dateMode === 'range'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Calendar size={12} className="shrink-0" />
+              <span>{dateMode === 'single' ? 'Date Range' : 'Single Day'}</span>
             </button>
           </div>
 
@@ -336,44 +437,54 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
             type="button"
             disabled={filteredRows.length === 0}
             onClick={handleExportExcel}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs disabled:opacity-40 cursor-pointer"
+            className="w-full lg:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 sm:py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs disabled:opacity-40 cursor-pointer shrink-0"
           >
-            <FileSpreadsheet size={13} />
+            <FileSpreadsheet size={13} className="shrink-0" />
             <span>Export Reconciliation Excel</span>
           </button>
         </div>
 
-        {/* Row 1: Wide Date Pickers + Run Button */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-          <div className="md:col-span-5">
+        {/* Row 1: Single Day (Default) OR Date Range + Compare Now Button */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 sm:gap-3 items-end">
+          <div className={`${dateMode === 'range' ? 'md:col-span-4' : 'md:col-span-8'} min-w-0`}>
             <SportyDatePicker
-              label="From Date (GMT+6)"
+              label={dateMode === 'range' ? 'From Date (GMT+6)' : 'Reconciliation Date (GMT+6)'}
               value={fromDate}
               onChange={(d) => {
                 setFromDate(d);
-                if (toDate && d > toDate) setToDate(d);
+                setAllDatesActive(false);
+                if (dateMode === 'single') {
+                  setToDate(d);
+                } else if (toDate && d && d > toDate) {
+                  setToDate(d);
+                }
               }}
               required
             />
           </div>
-          <div className="md:col-span-5">
-            <SportyDatePicker
-              label="To Date (GMT+6)"
-              value={toDate}
-              onChange={(d) => {
-                setToDate(d);
-                if (fromDate && d < fromDate) setFromDate(d);
-              }}
-              align="right"
-              required
-            />
-          </div>
-          <div className="md:col-span-2">
+
+          {dateMode === 'range' && (
+            <div className="md:col-span-4 min-w-0">
+              <SportyDatePicker
+                label="To Date (GMT+6)"
+                value={toDate}
+                onChange={(d) => {
+                  setToDate(d);
+                  setAllDatesActive(false);
+                  if (fromDate && d && d < fromDate) setFromDate(d);
+                }}
+                align="right"
+                required
+              />
+            </div>
+          )}
+
+          <div className="md:col-span-4 min-w-0">
             <button
               type="button"
               disabled={isLoading}
               onClick={() => runReconciliation()}
-              className="w-full h-[46px] px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:brightness-110 text-white text-xs font-black shadow-sm flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              className="w-full h-[44px] sm:h-[46px] px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:brightness-110 text-white text-xs font-black shadow-sm flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
             >
               {isLoading ? (
                 <Loader2 size={14} className="animate-spin" />
@@ -387,14 +498,14 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
 
         {/* Row 2: DP + GDT Status Priority + Search */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end text-xs">
-          <div className="md:col-span-4">
+          <div className="md:col-span-4 min-w-0">
             <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
               Distribution Point
             </label>
             <select
               value={dpFilter}
               onChange={(e) => setDpFilter(e.target.value)}
-              className="w-full px-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white font-bold cursor-pointer"
+              className="w-full min-w-0 max-w-full px-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white font-bold cursor-pointer"
             >
               <option value="ALL">All Distribution Points</option>
               {dps.map((d) => (
@@ -405,14 +516,14 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
             </select>
           </div>
 
-          <div className="md:col-span-4">
+          <div className="md:col-span-4 min-w-0">
             <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
               GDT V2 Record Priority
             </label>
             <select
               value={statusMode}
               onChange={(e) => setStatusMode(e.target.value as any)}
-              className="w-full px-3 py-2.5 rounded-2xl border-2 border-indigo-200 bg-indigo-50/30 font-bold cursor-pointer"
+              className="w-full min-w-0 max-w-full px-3 py-2.5 rounded-2xl border-2 border-indigo-200 bg-indigo-50/30 font-bold cursor-pointer"
             >
               <option value="FINAL_FIRST">FINAL First, Fallback to TEST</option>
               <option value="FINAL_ONLY">FINAL Records Only</option>
@@ -420,11 +531,11 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
             </select>
           </div>
 
-          <div className="md:col-span-4">
+          <div className="md:col-span-4 min-w-0">
             <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
               Search Manifest / Product
             </label>
-            <div className="relative">
+            <div className="relative w-full min-w-0">
               <Search
                 size={13}
                 className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -434,7 +545,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Filter manifest, DP, item..."
-                className="w-full pl-8 pr-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white font-bold outline-none focus:border-indigo-500"
+                className="w-full min-w-0 pl-8 pr-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white font-bold outline-none focus:border-indigo-500"
               />
             </div>
           </div>
@@ -442,12 +553,12 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
       </div>
 
       {errorText && (
-        <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between">
-          <span>⚠️ {errorText}</span>
+        <div className="px-3.5 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-start justify-between gap-2">
+          <span className="break-words">⚠️ {errorText}</span>
           <button
             type="button"
             onClick={() => setErrorText('')}
-            className="font-black cursor-pointer"
+            className="font-black cursor-pointer shrink-0"
           >
             ✕
           </button>
@@ -455,7 +566,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
       )}
 
       {!hasLoaded ? (
-        <div className="bg-white rounded-2xl border-2 border-dashed border-cyan-200 p-10 text-center space-y-3 shadow-sm">
+        <div className="bg-white rounded-2xl border-2 border-dashed border-cyan-200 p-6 sm:p-10 text-center space-y-3 shadow-sm">
           <p className="text-3xl">⚖️</p>
           <h3 className="text-sm font-black text-slate-900">
             3-Way Reconciliation Engine (GDT Daily vs GDT Summary vs Submitted DP Reports)
@@ -463,26 +574,26 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
           <p className="text-xs text-slate-500 max-w-xl mx-auto leading-relaxed">
             Compare your saved <strong>GDT V2 Daily Store</strong>,{' '}
             <strong>GDT V2 Monthly Summary Store</strong>, and{' '}
-            <strong>Submitted Distribution Reports</strong> side by side across any date range to
-            spot missing reports or product quantity mismatches instantly.
+            <strong>Submitted Distribution Reports</strong> for any single date or date range—or
+            open <strong>All Dates ▾</strong> above to jump directly to any day with saved data.
           </p>
           <button
             type="button"
             onClick={() => runReconciliation()}
-            className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm cursor-pointer"
+            className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm cursor-pointer"
           >
-            Run 3-Way Comparison Now
+            Run 3-Way Comparison ({periodLabel})
           </button>
         </div>
       ) : (
         <>
           {/* Summary KPI Strip */}
           {stats && (
-            <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
               <button
                 type="button"
                 onClick={() => setIssueFilter('ALL')}
-                className={`p-3.5 rounded-2xl border-2 text-left transition cursor-pointer ${
+                className={`col-span-2 sm:col-span-1 p-3 rounded-2xl border-2 text-left transition cursor-pointer ${
                   issueFilter === 'ALL'
                     ? 'bg-slate-900 text-white border-slate-900'
                     : 'bg-white border-slate-200 hover:border-slate-400'
@@ -491,37 +602,41 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                 <span className="text-[10px] font-black uppercase opacity-75 block">
                   All Manifests
                 </span>
-                <span className="text-xl font-black tabular-nums">{stats.total_manifests}</span>
+                <span className="text-lg sm:text-xl font-black tabular-nums">
+                  {stats.total_manifests}
+                </span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setIssueFilter('MISMATCH')}
-                className={`p-3.5 rounded-2xl border-2 text-left transition cursor-pointer ${
+                className={`p-3 rounded-2xl border-2 text-left transition cursor-pointer ${
                   issueFilter === 'MISMATCH'
                     ? 'bg-rose-600 text-white border-rose-600'
                     : 'bg-rose-50/70 border-rose-200 text-rose-950 hover:border-rose-400'
                 }`}
               >
-                <span className="text-[10px] font-black uppercase opacity-80 block">
+                <span className="text-[10px] font-black uppercase opacity-80 block leading-tight">
                   ⚠ Qty Mismatches
                 </span>
-                <span className="text-xl font-black tabular-nums">{stats.mismatch_count}</span>
+                <span className="text-lg sm:text-xl font-black tabular-nums">
+                  {stats.mismatch_count}
+                </span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setIssueFilter('MISSING_SUBMITTED')}
-                className={`p-3.5 rounded-2xl border-2 text-left transition cursor-pointer ${
+                className={`p-3 rounded-2xl border-2 text-left transition cursor-pointer ${
                   issueFilter === 'MISSING_SUBMITTED'
                     ? 'bg-amber-500 text-slate-950 border-amber-600'
                     : 'bg-amber-50/70 border-amber-200 text-amber-950 hover:border-amber-400'
                 }`}
               >
-                <span className="text-[10px] font-black uppercase opacity-80 block">
+                <span className="text-[10px] font-black uppercase opacity-80 block leading-tight">
                   Not Submitted in DP
                 </span>
-                <span className="text-xl font-black tabular-nums">
+                <span className="text-lg sm:text-xl font-black tabular-nums">
                   {stats.missing_submitted_count}
                 </span>
               </button>
@@ -529,64 +644,69 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
               <button
                 type="button"
                 onClick={() => setIssueFilter('MISSING_GDT')}
-                className={`p-3.5 rounded-2xl border-2 text-left transition cursor-pointer ${
+                className={`p-3 rounded-2xl border-2 text-left transition cursor-pointer ${
                   issueFilter === 'MISSING_GDT'
                     ? 'bg-indigo-600 text-white border-indigo-600'
                     : 'bg-indigo-50/70 border-indigo-200 text-indigo-950 hover:border-indigo-400'
                 }`}
               >
-                <span className="text-[10px] font-black uppercase opacity-80 block">
+                <span className="text-[10px] font-black uppercase opacity-80 block leading-tight">
                   Missing in GDT V2
                 </span>
-                <span className="text-xl font-black tabular-nums">{stats.missing_gdt_count}</span>
+                <span className="text-lg sm:text-xl font-black tabular-nums">
+                  {stats.missing_gdt_count}
+                </span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setIssueFilter('MATCHED')}
-                className={`p-3.5 rounded-2xl border-2 text-left transition cursor-pointer ${
+                className={`p-3 rounded-2xl border-2 text-left transition cursor-pointer ${
                   issueFilter === 'MATCHED'
                     ? 'bg-emerald-600 text-white border-emerald-600'
                     : 'bg-emerald-50/70 border-emerald-200 text-emerald-950 hover:border-emerald-400'
                 }`}
               >
-                <span className="text-[10px] font-black uppercase opacity-80 block">
+                <span className="text-[10px] font-black uppercase opacity-80 block leading-tight">
                   ✓ 100% Matched
                 </span>
-                <span className="text-xl font-black tabular-nums">{stats.matched_count}</span>
+                <span className="text-lg sm:text-xl font-black tabular-nums">
+                  {stats.matched_count}
+                </span>
               </button>
             </div>
           )}
 
-          {/* Main Comparison Table */}
+          {/* Main Comparison List */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-            <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-black">
-                Showing {filteredRows.length} Manifest(s) • {fromDate} → {toDate}
+            <div className="px-3.5 sm:px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-black break-words">
+                Showing {filteredRows.length} Manifest(s) • {periodLabel}
               </span>
               {stats && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 font-bold">
-                    GDT Daily: {stats.total_daily_qty.toLocaleString()}
+                <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] sm:text-xs">
+                  <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 font-bold">
+                    Daily: {stats.total_daily_qty.toLocaleString()}
                   </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-200 font-bold">
-                    GDT Summary: {stats.total_summary_qty.toLocaleString()}
+                  <span className="px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-200 font-bold">
+                    Summary: {stats.total_summary_qty.toLocaleString()}
                   </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 font-bold">
-                    Submitted DP: {stats.total_dist_qty.toLocaleString()}
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 font-bold">
+                    Submitted: {stats.total_dist_qty.toLocaleString()}
                   </span>
                 </div>
               )}
             </div>
 
             {isLoading ? (
-              <div className="p-12 text-center text-slate-500 flex flex-col items-center gap-2">
+              <div className="p-10 text-center text-slate-500 flex flex-col items-center gap-2">
                 <Loader2 size={24} className="animate-spin text-indigo-600" />
                 <span className="text-xs font-bold">Reconciling across all 3 data stores...</span>
               </div>
             ) : filteredRows.length === 0 ? (
-              <div className="p-10 text-center text-xs font-bold text-slate-500">
-                No records found for this date range and filter.
+              <div className="p-8 sm:p-10 text-center text-xs font-bold text-slate-500">
+                No records found for <strong>{periodLabel}</strong>. Click{' '}
+                <strong>All Dates ▾</strong> above to jump to any date with saved entries.
               </div>
             ) : (
               <div className="divide-y divide-slate-200">
@@ -596,25 +716,25 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
 
                   return (
                     <div key={row.key} className="bg-white">
-                      <div className="p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3 hover:bg-slate-50/70">
+                      <div className="p-3.5 sm:p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3 hover:bg-slate-50/70">
                         <div className="space-y-1.5 min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span
-                              className={`text-[10px] font-black px-2.5 py-0.5 rounded-full border ${badge.cls}`}
+                              className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${badge.cls}`}
                             >
                               {badge.label}
                             </span>
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 break-words">
                               {row.dp_name}
                             </span>
                             {row.manifest_type && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-900 border border-sky-200">
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-900 border border-sky-200 break-words">
                                 {row.manifest_type}
                               </span>
                             )}
                             {row.daily_status_used && (
                               <span className="text-[9.5px] font-mono font-black px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
-                                GDT Daily: {row.daily_status_used} ({row.daily_days_count}d)
+                                Daily: {row.daily_status_used} ({row.daily_days_count}d)
                               </span>
                             )}
                             {row.has_summary && (
@@ -623,14 +743,13 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                               </span>
                             )}
                           </div>
-                          <h4 className="text-sm font-black text-slate-900 [overflow-wrap:anywhere]">
+                          <h4 className="text-xs sm:text-sm font-black text-slate-900 leading-snug break-words [overflow-wrap:anywhere]">
                             {row.manifest_name}
                           </h4>
                         </div>
 
-                        {/* 3-Way Score Boxes */}
-                        <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs">
-                          <div className="px-3 py-1.5 rounded-xl bg-cyan-50 border border-cyan-200 text-center min-w-[92px]">
+                        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full xl:w-auto shrink-0 text-xs">
+                          <div className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-cyan-50 border border-cyan-200 text-center sm:min-w-[90px]">
                             <span className="block text-[9px] font-black uppercase text-cyan-800">
                               1. GDT Daily
                             </span>
@@ -642,7 +761,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                             </span>
                           </div>
 
-                          <div className="px-3 py-1.5 rounded-xl bg-violet-50 border border-violet-200 text-center min-w-[92px]">
+                          <div className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-violet-50 border border-violet-200 text-center sm:min-w-[90px]">
                             <span className="block text-[9px] font-black uppercase text-violet-800">
                               2. Summary
                             </span>
@@ -654,7 +773,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                             </span>
                           </div>
 
-                          <div className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-center min-w-[92px]">
+                          <div className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-center sm:min-w-[90px]">
                             <span className="block text-[9px] font-black uppercase text-emerald-800">
                               3. Submitted
                             </span>
@@ -666,7 +785,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                             </span>
                           </div>
 
-                          <div className="px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-center min-w-[82px]">
+                          <div className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-center sm:min-w-[82px]">
                             <span className="block text-[9px] font-black uppercase text-slate-500">
                               Diff (1−3)
                             </span>
@@ -678,7 +797,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                             onClick={() =>
                               setExpandedKeys((prev) => ({ ...prev, [row.key]: !prev[row.key] }))
                             }
-                            className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-black cursor-pointer"
+                            className="col-span-2 sm:col-span-1 w-full sm:w-auto inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-black cursor-pointer"
                           >
                             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                             <span>{row.products.length} Item(s)</span>
@@ -686,10 +805,74 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                         </div>
                       </div>
 
-                      {/* Per-Product 3-Way Breakdown */}
                       {isExpanded && (
-                        <div className="px-4 pb-4 pt-2 bg-slate-50/90 border-t border-slate-200">
-                          <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
+                        <div className="px-3 sm:px-4 pb-3.5 sm:pb-4 pt-2 bg-slate-50/90 border-t border-slate-200">
+                          <div className="md:hidden space-y-2">
+                            {row.products.map((p, idx) => (
+                              <div
+                                key={idx}
+                                className={`p-3 rounded-xl border space-y-2 text-xs ${
+                                  p.is_matched
+                                    ? 'bg-white border-slate-200'
+                                    : 'bg-rose-50/60 border-rose-300'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="font-black text-slate-900 leading-snug break-words [overflow-wrap:anywhere] flex-1">
+                                    {p.product_name}
+                                    {p.product_code ? (
+                                      <span className="ml-1 text-[10px] font-mono text-slate-500">
+                                        [{p.product_code}]
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {p.is_matched ? (
+                                    <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                                  ) : (
+                                    <XCircle size={16} className="text-rose-600 shrink-0" />
+                                  )}
+                                </div>
+
+                                <div className="grid grid-cols-3 gap-1.5 text-center text-[10.5px]">
+                                  <div className="p-1.5 rounded-lg bg-cyan-50 border border-cyan-200">
+                                    <span className="block text-[9px] font-black text-cyan-800 uppercase">
+                                      Daily
+                                    </span>
+                                    <span className="font-mono font-black text-cyan-950">
+                                      {p.daily_qty.toLocaleString()}
+                                    </span>
+                                  </div>
+                                  <div className="p-1.5 rounded-lg bg-violet-50 border border-violet-200">
+                                    <span className="block text-[9px] font-black text-violet-800 uppercase">
+                                      Summary
+                                    </span>
+                                    <span className="font-mono font-black text-violet-950">
+                                      {row.has_summary ? p.summary_qty.toLocaleString() : '—'}
+                                    </span>
+                                  </div>
+                                  <div className="p-1.5 rounded-lg bg-emerald-50 border border-emerald-200">
+                                    <span className="block text-[9px] font-black text-emerald-800 uppercase">
+                                      Subm.
+                                    </span>
+                                    <span className="font-mono font-black text-emerald-950">
+                                      {p.dist_qty.toLocaleString()}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] pt-1 border-t border-slate-100">
+                                  <span>
+                                    Daily−Subm: {formatDiffBadge(p.diff_daily_vs_dist)}
+                                  </span>
+                                  <span>
+                                    Daily−Summ: {formatDiffBadge(p.diff_daily_vs_summary)}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="hidden md:block overflow-x-auto bg-white rounded-xl border border-slate-200">
                             <table className="w-full text-left border-collapse text-xs min-w-[700px]">
                               <thead className="bg-slate-100 border-b border-slate-200 text-[10px] font-black uppercase text-slate-600">
                                 <tr>
@@ -714,7 +897,7 @@ export default function ReconciliationTab({ todayGmt6, dps }: ReconciliationTabP
                                     key={idx}
                                     className={p.is_matched ? 'hover:bg-slate-50' : 'bg-rose-50/45'}
                                   >
-                                    <td className="py-2 px-3 font-extrabold text-slate-900">
+                                    <td className="py-2 px-3 font-extrabold text-slate-900 break-words">
                                       {p.product_name}
                                       {p.product_code ? (
                                         <span className="ml-1.5 text-[10px] font-mono text-slate-500">

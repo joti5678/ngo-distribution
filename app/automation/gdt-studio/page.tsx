@@ -16,6 +16,11 @@ import {
 } from '@/lib/gdtV2/types';
 import VisualCubeBoard from './components/VisualCubeBoard';
 import {
+  StudioCatalogReportLite,
+  StudioSiteLite,
+  StudioWorkerLite,
+} from './components/LiveSamplePickerModal';
+import {
   AlertTriangle,
   ArrowLeft,
   Boxes,
@@ -171,12 +176,16 @@ export default function GdtVisualCubeStudioPage() {
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
+  const [todayGmt6, setTodayGmt6] = useState<string>('');
   const [strategies, setStrategies] = useState<GdtStrategyRecord[]>([]);
   const [routes, setRoutes] = useState<ProductRouteRecord[]>([]);
   const [manifests, setManifests] = useState<MasterManifestRef[]>([]);
   const [manifestTypes, setManifestTypes] = useState<ManifestTypeRef[]>([]);
   const [typeDefaultProducts, setTypeDefaultProducts] = useState<TypeDefaultProductRef[]>([]);
   const [products, setProducts] = useState<ProductRef[]>([]);
+  const [sites, setSites] = useState<StudioSiteLite[]>([]);
+  const [catalogReports, setCatalogReports] = useState<StudioCatalogReportLite[]>([]);
+  const [workers, setWorkers] = useState<StudioWorkerLite[]>([]);
 
   const [draft, setDraft] = useState<StrategyFormDraft>(makeEmptyDraft('DAILY'));
   const [detectedSampleHint, setDetectedSampleHint] = useState<{
@@ -225,12 +234,16 @@ export default function GdtVisualCubeStudioPage() {
       if (!res.ok) throw new Error(data.error || 'Failed to load Studio data.');
 
       const loadedStrategies: GdtStrategyRecord[] = data.strategies || [];
+      if (data.today_gmt6) setTodayGmt6(data.today_gmt6);
       setStrategies(loadedStrategies);
       setRoutes(data.routes || []);
       setManifests(data.manifests || []);
       setManifestTypes(data.manifest_types || []);
       setTypeDefaultProducts(data.type_default_products || []);
       setProducts(data.products || []);
+      setSites(data.sites || []);
+      setCatalogReports(data.catalog_reports || []);
+      setWorkers(data.workers || []);
 
       if (keepSelectedId) {
         const refreshed = loadedStrategies.find((s) => s.id === keepSelectedId);
@@ -261,6 +274,11 @@ export default function GdtVisualCubeStudioPage() {
   useEffect(() => {
     fetchStudioData();
   }, [fetchStudioData]);
+
+  const onlineWorkerCount = useMemo(
+    () => workers.filter((w) => w.status === 'online' || w.status === 'busy').length,
+    [workers]
+  );
 
   const dailyStrategies = useMemo(
     () => strategies.filter((s) => s.strategy_scope === 'DAILY'),
@@ -590,13 +608,22 @@ export default function GdtVisualCubeStudioPage() {
                 GDT Visual Cube Strategy &amp; Product Routing Studio
               </h1>
               <p className="text-[11px] text-indigo-200/85 font-semibold hidden md:block truncate">
-                Combined DP-Manifest Type link, Smart Suggestions, Extra Product rules &amp; Visual
-                Cube Drag-and-Drop
+                Build strategies directly from Live GDT Server, Saved Scans, or Excel — with
+                Combined DP-Manifest Links
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${
+                onlineWorkerCount > 0
+                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                  : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+              }`}
+            >
+              Workers: {onlineWorkerCount} Online
+            </span>
             <button
               type="button"
               onClick={() => fetchStudioData(draft.id)}
@@ -1163,7 +1190,7 @@ export default function GdtVisualCubeStudioPage() {
                 </div>
               </form>
 
-              {/* VISUAL DRAG-AND-DROP CUBE BOARD + COMBINED PRODUCT LINKS + LIVE PREVIEW */}
+              {/* VISUAL DRAG-AND-DROP CUBE BOARD + LIVE SERVER SAMPLE PICKER + COMBINED LINKS */}
               <VisualCubeBoard
                 strategy={selectedStrategyObj || liveStrategyPreviewObj}
                 cubes={draft.column_cubes}
@@ -1176,6 +1203,10 @@ export default function GdtVisualCubeStudioPage() {
                 linkedManifestTypes={draft.linked_manifest_types}
                 manifestTypes={manifestTypes}
                 typeDefaultProducts={typeDefaultProducts}
+                todayGmt6={todayGmt6}
+                sites={sites}
+                catalogReports={catalogReports}
+                workers={workers}
                 onQuickSaveRoute={handleQuickSaveRoute}
                 onSampleMetadataDetected={(meta) => setDetectedSampleHint(meta)}
               />

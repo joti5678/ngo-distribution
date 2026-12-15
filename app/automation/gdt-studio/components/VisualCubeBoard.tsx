@@ -18,12 +18,22 @@ import {
   inferColumnRole,
   normalizeColumnKey,
   parseExcelWorkbookBuffer,
+  parseRawGridToSheetResult,
   suggestProductsForColumn,
 } from '@/lib/gdtV2/engine';
+import LiveSamplePickerModal, {
+  LoadedLiveGridSample,
+  StudioCatalogReportLite,
+  StudioManifestLite,
+  StudioSiteLite,
+  StudioWorkerLite,
+} from './LiveSamplePickerModal';
 import {
   AlertTriangle,
   Calendar,
   CheckCircle2,
+  Cloud,
+  Database,
   EyeOff,
   FileSpreadsheet,
   GitBranch,
@@ -50,6 +60,10 @@ interface VisualCubeBoardProps {
   linkedManifestTypes?: string[];
   manifestTypes?: ManifestTypeRef[];
   typeDefaultProducts?: TypeDefaultProductRef[];
+  todayGmt6?: string;
+  sites?: StudioSiteLite[];
+  catalogReports?: StudioCatalogReportLite[];
+  workers?: StudioWorkerLite[];
   onQuickSaveRoute: (payload: {
     route_scope: 'STRATEGY_DEFAULT' | 'MANIFEST_OVERRIDE';
     strategy_id: string | null;
@@ -133,6 +147,10 @@ export default function VisualCubeBoard({
   linkedManifestTypes = [],
   manifestTypes = [],
   typeDefaultProducts = [],
+  todayGmt6 = '',
+  sites = [],
+  catalogReports = [],
+  workers = [],
   onQuickSaveRoute,
   onSampleMetadataDetected,
 }: VisualCubeBoardProps) {
@@ -143,6 +161,10 @@ export default function VisualCubeBoard({
   const [activeSheetIdx, setActiveSheetIdx] = useState<number>(0);
   const [parseError, setParseError] = useState<string>('');
   const [isSampleDragOver, setIsSampleDragOver] = useState<boolean>(false);
+
+  // Live Server / Saved Scans Picker Modal State
+  const [livePickerOpen, setLivePickerOpen] = useState<boolean>(false);
+  const [livePickerInitialMode, setLivePickerInitialMode] = useState<'saved' | 'live'>('saved');
 
   // Cube Drag-and-drop state
   const [draggingHeader, setDraggingHeader] = useState<string | null>(null);
@@ -167,6 +189,11 @@ export default function VisualCubeBoard({
   const [extraProdId, setExtraProdId] = useState<string>('');
 
   const activeSheet = parsedSheets[activeSheetIdx] || null;
+
+  const onlineWorkerCount = useMemo(
+    () => workers.filter((w) => w.status === 'online' || w.status === 'busy').length,
+    [workers]
+  );
 
   // Separate standard column cubes vs Combined Manifest Product Links
   const headerCubes = useMemo(() => cubes.filter((c) => c.role !== 'PRODUCT_LINK'), [cubes]);
@@ -242,7 +269,6 @@ export default function VisualCubeBoard({
 
   const priorityProductIdSet = useMemo(() => new Set(priorityProductIds), [priorityProductIds]);
 
-  // Candidate products available to be mirrored in MIRROR_PRODUCT links
   const mirrorSourceProducts = useMemo(() => {
     const ids = new Set<string>();
     for (const c of headerCubes) {
@@ -266,6 +292,53 @@ export default function VisualCubeBoard({
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [headerCubes, strategy?.id, routes, combinedLinks, priorityProductIds, productById]);
 
+  const applyDetectedSheetIntoBoard = (
+    sheets: ParsedSheetResult[],
+    primaryIdx: number,
+    displayLabel: string,
+    fallbackReportTitle?: string
+  ) => {
+    setSampleFileName(displayLabel);
+    setParsedSheets(sheets);
+    setActiveSheetIdx(primaryIdx);
+
+    const chosen = sheets[primaryIdx];
+    const detectedHeaders = chosen.mainTable?.headers || [];
+
+    if (detectedHeaders.length > 0) {
+      const existingMap: Record<string, StrategyColumnCube> = {};
+      for (const c of headerCubes) existingMap[normalizeColumnKey(c.header)] = c;
+
+      const mergedHeaders: StrategyColumnCube[] = detectedHeaders.map((h) => {
+        const ex = existingMap[normalizeColumnKey(h)];
+        if (ex) return { ...ex, header: h };
+        return {
+          header: h,
+          role: inferColumnRole(h),
+          product_id: null,
+          qty_multiplier: 1,
+        };
+      });
+
+      for (const c of headerCubes) {
+        const k = normalizeColumnKey(c.header);
+        if (!mergedHeaders.some((mc) => normalizeColumnKey(mc.header) === k)) {
+          mergedHeaders.push(c);
+        }
+      }
+      onChangeCubes([...mergedHeaders, ...combinedLinks]);
+    }
+
+    if (onSampleMetadataDetected) {
+      onSampleMetadataDetected({
+        reportTitle: chosen.reportTitle || fallbackReportTitle || '',
+        manifestName: chosen.manifestName,
+        detectedHeaders,
+        detectedScope: chosen.detectedScope,
+      });
+    }
+  };
+
   const handleSampleFileUpload = async (file: File) => {
     setParseError('');
     try {
@@ -288,47 +361,23 @@ export default function VisualCubeBoard({
         0,
         sheets.findIndex((s) => s.isPrimaryCandidate)
       );
-      setSampleFileName(file.name);
-      setParsedSheets(sheets);
-      setActiveSheetIdx(primaryIdx);
-
-      const chosen = sheets[primaryIdx];
-      const detectedHeaders = chosen.mainTable?.headers || [];
-
-      if (detectedHeaders.length > 0) {
-        const existingMap: Record<string, StrategyColumnCube> = {};
-        for (const c of headerCubes) existingMap[normalizeColumnKey(c.header)] = c;
-
-        const mergedHeaders: StrategyColumnCube[] = detectedHeaders.map((h) => {
-          const ex = existingMap[normalizeColumnKey(h)];
-          if (ex) return { ...ex, header: h };
-          return {
-            header: h,
-            role: inferColumnRole(h),
-            product_id: null,
-            qty_multiplier: 1,
-          };
-        });
-
-        for (const c of headerCubes) {
-          const k = normalizeColumnKey(c.header);
-          if (!mergedHeaders.some((mc) => normalizeColumnKey(mc.header) === k)) {
-            mergedHeaders.push(c);
-          }
-        }
-        onChangeCubes([...mergedHeaders, ...combinedLinks]);
-      }
-
-      if (onSampleMetadataDetected) {
-        onSampleMetadataDetected({
-          reportTitle: chosen.reportTitle,
-          manifestName: chosen.manifestName,
-          detectedHeaders,
-          detectedScope: chosen.detectedScope,
-        });
-      }
+      applyDetectedSheetIntoBoard(sheets, primaryIdx, file.name);
     } catch (err: any) {
       setParseError(err?.message || 'Failed to parse uploaded Excel sample.');
+    }
+  };
+
+  const handleLiveGridSampleLoaded = (sample: LoadedLiveGridSample) => {
+    setParseError('');
+    try {
+      const sheet = parseRawGridToSheetResult(sample.grid, 'Live Server', sample.manifestName);
+      if (!sheet.mainTable || sheet.mainTable.headers.length === 0) {
+        setParseError('No table columns were detected in the selected server sample.');
+        return;
+      }
+      applyDetectedSheetIntoBoard([sheet], 0, sample.label, sample.reportName);
+    } catch (err: any) {
+      setParseError(err?.message || 'Failed to parse server sample grid.');
     }
   };
 
@@ -364,7 +413,6 @@ export default function VisualCubeBoard({
     setManualCubeHeader('');
   };
 
-  // Step 2B: Combined Manifest Product Link Actions
   const handleAutoLoadLinkedProducts = () => {
     if (linkedTypeDefaultEntries.length === 0) return;
 
@@ -377,7 +425,6 @@ export default function VisualCubeBoard({
       const prod = productById[entry.product_id];
       if (!prod) continue;
 
-      // Try matching to a specific GDT column header if available, else fall back to primary column or HH
       let matchedCol = '';
       if (entry.report_column_header) {
         const hit = productQtyColumnHeaders.find(
@@ -386,7 +433,6 @@ export default function VisualCubeBoard({
         if (hit) matchedCol = hit;
       }
       if (!matchedCol && productQtyColumnHeaders.length > 1) {
-        // Score each column header against this product name
         let bestCol = '';
         let bestScore = 0;
         for (const colHdr of productQtyColumnHeaders) {
@@ -455,7 +501,6 @@ export default function VisualCubeBoard({
     onChangeCubes([...headerCubes, ...nextLinks]);
   };
 
-  // Smart Suggestions for the currently clicked Product Cube
   const smartSuggestions = useMemo(() => {
     if (!routingCubeHeader) return [];
     return suggestProductsForColumn({
@@ -496,7 +541,6 @@ export default function VisualCubeBoard({
     if (existingProdId) {
       setRouteSelectedProductId(existingProdId);
     } else {
-      // Pre-select top confident suggestion if available
       const topSugg = suggestProductsForColumn({
         rawColumnHeader: cube.header,
         products,
@@ -614,7 +658,6 @@ export default function VisualCubeBoard({
       }
     }
 
-    // Check if consumed by Combined Manifest Links (e.g. Cook set -> 6 LPG products)
     const linkedFromThisCol = combinedLinks.filter(
       (lk) => (lk.source_type || 'COLUMN') === 'COLUMN' && normalizeColumnKey(lk.source_ref) === norm
     );
@@ -640,7 +683,7 @@ export default function VisualCubeBoard({
 
   return (
     <div className="space-y-4">
-      {/* STEP 1: TRUE DRAG-AND-DROP + FILE CHOOSER SAMPLE DROPZONE */}
+      {/* STEP 1: EXCEL DROPZONE + BROWSE SAVED SERVER SCANS + FETCH LIVE FROM GDT SERVER */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -674,24 +717,50 @@ export default function VisualCubeBoard({
             <h4 className="text-xs sm:text-sm font-black text-indigo-950 flex items-center gap-1.5">
               <FileSpreadsheet size={16} className="text-emerald-600" />
               <span>
-                Step 1: Drag &amp; Drop a Sample GDT Excel Report Here (or Click to Browse)
+                Step 1: Load Sample Report — From Live GDT Server, Saved Scans, or Excel File
               </span>
             </h4>
             <p className="text-[11px] text-slate-600 font-medium">
               {isSampleDragOver
                 ? 'Release your Excel file (.xlsx / .xls) to auto-detect column cubes & live preview!'
-                : 'Merge-aware parser automatically expands SSRS merged dates & headers — drop a file anywhere in this box or click the button.'}
+                : 'No Excel required! Browse already-scanned server tables instantly, fetch a live sample from GDT Server, or drag & drop an Excel file here.'}
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setLivePickerInitialMode('saved');
+                setLivePickerOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black shadow-sm cursor-pointer"
+              title="Browse saved GDT live scan tables instantly (works even when office PCs are offline)"
+            >
+              <Database size={14} className="text-cyan-300" />
+              <span>Browse Saved Scans</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLivePickerInitialMode('live');
+                setLivePickerOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-sm cursor-pointer"
+              title="Fetch a fresh live manifest report directly from GDT Server via an online office PC"
+            >
+              <Cloud size={14} />
+              <span>Fetch Live From GDT ({onlineWorkerCount})</span>
+            </button>
+
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm cursor-pointer"
             >
               <Upload size={14} />
-              <span>{sampleFileName ? 'Choose Another Sample' : 'Choose Sample (.xlsx)'}</span>
+              <span>{sampleFileName ? 'Upload Excel' : 'Upload Excel (.xlsx)'}</span>
             </button>
             <input
               ref={fileInputRef}
@@ -716,7 +785,7 @@ export default function VisualCubeBoard({
         {activeSheet && (
           <div className="p-3 rounded-xl bg-white border border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2 py-0.5 rounded-lg bg-slate-900 text-white font-mono text-[10.5px] font-bold">
+              <span className="px-2 py-0.5 rounded-lg bg-slate-900 text-white font-mono text-[10.5px] font-bold max-w-[360px] truncate">
                 {sampleFileName}
               </span>
               <span className="font-extrabold text-slate-900">
@@ -909,7 +978,7 @@ export default function VisualCubeBoard({
         </div>
       </div>
 
-      {/* STEP 2B: COMBINED MANIFEST PRODUCTS & EXTRA ITEMS CONNECTOR (1-to-Many / HH / Mirror) */}
+      {/* STEP 2B: COMBINED MANIFEST PRODUCTS & EXTRA ITEMS CONNECTOR */}
       <div className="bg-white rounded-2xl border-2 border-indigo-200 shadow-sm overflow-hidden">
         <div className="px-4 py-3 bg-gradient-to-r from-indigo-950 via-slate-900 to-teal-950 text-white flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-black uppercase tracking-wider">
@@ -1245,6 +1314,19 @@ export default function VisualCubeBoard({
         </div>
       )}
 
+      {/* LIVE SERVER & SAVED SCANS SAMPLE PICKER MODAL */}
+      <LiveSamplePickerModal
+        open={livePickerOpen}
+        initialMode={livePickerInitialMode}
+        todayGmt6={todayGmt6}
+        sites={sites}
+        catalogReports={catalogReports}
+        manifests={manifests as unknown as StudioManifestLite[]}
+        workers={workers}
+        onClose={() => setLivePickerOpen(false)}
+        onSampleLoaded={handleLiveGridSampleLoaded}
+      />
+
       {/* 2-OPTION PRODUCT RE-ROUTING MODAL WITH SMART SUGGESTED PRODUCTS */}
       {routingCubeHeader && (
         <div
@@ -1275,7 +1357,6 @@ export default function VisualCubeBoard({
             </div>
 
             <div className="p-5 space-y-4 text-xs overflow-y-auto custom-scrollbar">
-              {/* SMART SUGGESTED PRODUCTS (1-CLICK) */}
               {smartSuggestions.length > 0 && (
                 <div className="p-3 rounded-xl bg-gradient-to-br from-emerald-50/80 to-indigo-50/70 border border-emerald-200 space-y-2">
                   <div className="flex items-center gap-1.5 text-[10.5px] font-black uppercase text-emerald-900">
@@ -1320,7 +1401,6 @@ export default function VisualCubeBoard({
                 </div>
               )}
 
-              {/* Full Search + Categorized Dropdown */}
               <div className="space-y-1.5">
                 <label className="block font-black uppercase text-slate-600 text-[10.5px]">
                   Select Warehouse Product *
@@ -1414,7 +1494,7 @@ export default function VisualCubeBoard({
                       <p className="text-[11px] text-slate-600 mt-0.5">
                         {liveExecution?.manifestId
                           ? `Overrides "${routingCubeHeader}" ONLY for "${liveExecution.manifestName}" (ideal when product model changes for one manifest).`
-                          : 'Upload a sample matching an existing dp-manifest to enable per-manifest override.'}
+                          : 'Load a sample matching an existing dp-manifest to enable per-manifest override.'}
                       </p>
                     </div>
                   </div>

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGdtAdminSupabase } from '@/lib/gdtServer';
-import { resolveWarehouseAuth } from '@/lib/warehouseServer';
+import { getTodayGmt6, resolveWarehouseAuth } from '@/lib/warehouseServer';
 import { normalizeColumnKey } from '@/lib/gdtV2/engine';
 import { ManifestHhCalcMode } from '@/lib/gdtV2/types';
 
@@ -240,6 +240,7 @@ export async function GET(req: NextRequest) {
 
     const supabase = getGdtAdminSupabase();
     const scopeParam = (req.nextUrl.searchParams.get('scope') || '').trim().toUpperCase();
+    const todayGmt6 = getTodayGmt6();
 
     let stratQuery = supabase
       .from('gdt_v2_strategies')
@@ -261,6 +262,9 @@ export async function GET(req: NextRequest) {
       { data: typeDefaultProducts, error: tdpErr },
       { data: products, error: pErr },
       { data: dps, error: dpErr },
+      { data: sites, error: siteErr },
+      { data: catalogReports, error: catErr },
+      { data: workerRows, error: wErr },
     ] = await Promise.all([
       stratQuery,
       supabase
@@ -271,12 +275,12 @@ export async function GET(req: NextRequest) {
       supabase
         .from('manifests')
         .select(
-          'id, title, portal_site_id, portal_manifest_name, camp_id, distribution_point_id, manifest_type, hh_calc_mode, is_active, valid_from, valid_to'
+          'id, title, portal_site_id, portal_manifest_name, camp_id, distribution_point_id, manifest_type, hh_calc_mode, is_active, status, status_override, valid_from, valid_to, source_daily_report_name'
         )
         .is('deleted_at', null)
         .order('is_active', { ascending: false })
         .order('title', { ascending: true })
-        .limit(800),
+        .limit(1200),
       supabase
         .from('manifest_items')
         .select('manifest_id, product_id, report_column_header, qty_per_hh')
@@ -300,6 +304,18 @@ export async function GET(req: NextRequest) {
         .from('distribution_points')
         .select('id, name, code')
         .order('sort_order', { ascending: true }),
+      supabase
+        .from('gdt_sites')
+        .select('id, site_name, site_code, sort_order')
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('gdt_report_catalog')
+        .select('id, site_id, report_name, date_mode, read_mode')
+        .order('report_name', { ascending: true }),
+      supabase
+        .from('gdt_workers')
+        .select('worker_id, worker_name, status, last_heartbeat')
+        .order('worker_name', { ascending: true }),
     ]);
 
     if (sErr) throw sErr;
@@ -310,6 +326,9 @@ export async function GET(req: NextRequest) {
     if (tdpErr) throw tdpErr;
     if (pErr) throw pErr;
     if (dpErr) throw dpErr;
+    if (siteErr) throw siteErr;
+    if (catErr) throw catErr;
+    if (wErr) throw wErr;
 
     const typeHhModeMap = new Map<string, ManifestHhCalcMode>();
     for (const mt of manifestTypes || []) {
@@ -341,9 +360,22 @@ export async function GET(req: NextRequest) {
       };
     });
 
+    const nowMs = Date.now();
+    const workers = (workerRows || []).map((w: any) => {
+      const hb = w.last_heartbeat ? new Date(w.last_heartbeat).getTime() : 0;
+      const alive = hb > 0 && nowMs - hb < 90000;
+      return {
+        worker_id: w.worker_id,
+        worker_name: w.worker_name,
+        status: alive ? w.status : 'offline',
+        last_heartbeat: w.last_heartbeat || null,
+      };
+    });
+
     return NextResponse.json(
       {
         ok: true,
+        today_gmt6: todayGmt6,
         strategies: strategies || [],
         routes: routes || [],
         manifests,
@@ -351,6 +383,9 @@ export async function GET(req: NextRequest) {
         type_default_products: typeDefaultProducts || [],
         products: products || [],
         distribution_points: dps || [],
+        sites: sites || [],
+        catalog_reports: catalogReports || [],
+        workers,
       },
       { headers: { 'Cache-Control': 'no-store, max-age=0' } }
     );

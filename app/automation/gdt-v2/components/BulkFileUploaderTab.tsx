@@ -160,7 +160,6 @@ export default function BulkFileUploaderTab({
       const items: UploadPreviewItem[] = Array.isArray(data.items) ? data.items : [];
       setPreviewItems(items);
 
-      // Auto-expand details when uploading 1-2 files so user immediately sees full extracted data
       if (mode === 'preview' && items.length <= 2) {
         const autoExp: Record<string, boolean> = {};
         for (const it of items) {
@@ -334,7 +333,7 @@ export default function BulkFileUploaderTab({
   const missingDateCount = previewItems.filter((i) => i.ok && i.dateMissingInFile).length;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5 sm:space-y-4 min-w-0 max-w-full">
       {/* Top Dropzone + Optional Fallback Date + Scope Selector */}
       <div
         onDragOver={(e) => {
@@ -353,25 +352,24 @@ export default function BulkFileUploaderTab({
             handleAddFiles(e.dataTransfer.files);
           }
         }}
-        className={`relative z-20 rounded-2xl border-2 border-dashed p-5 sm:p-6 transition-all space-y-4 ${
+        className={`relative z-20 rounded-2xl border-2 border-dashed p-3.5 sm:p-6 transition-all space-y-3.5 sm:space-y-4 ${
           isDragOver
             ? 'border-indigo-600 bg-indigo-50/80 ring-4 ring-indigo-100'
             : 'border-indigo-300 bg-gradient-to-br from-white via-indigo-50/35 to-emerald-50/40'
         }`}
       >
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <span className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm shrink-0">
-              <Upload size={19} />
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 sm:gap-3 min-w-0">
+            <span className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm shrink-0">
+              <Upload size={18} />
             </span>
-            <div>
-              <h2 className="text-sm sm:text-base font-black text-slate-900">
+            <div className="min-w-0 flex-1">
+              <h2 className="text-sm sm:text-base font-black text-slate-900 leading-snug break-words">
                 Bulk Offline Report Uploader (Excel, Word &amp; Digital PDF)
               </h2>
-              <p className="text-xs text-slate-600 font-medium mt-0.5">
-                Drag &amp; drop 1 or 50+ GDT reports here or click Choose Files — works completely
-                offline without GDT portal access and previews both Raw Table &amp; Mapped Products
-                before saving.
+              <p className="text-[11.5px] sm:text-xs text-slate-600 font-medium mt-0.5 leading-relaxed">
+                Drag &amp; drop 1 or 50+ GDT reports here or tap Choose Files — works completely
+                offline and previews both Raw Table &amp; Mapped Products before saving.
               </p>
             </div>
           </div>
@@ -380,7 +378,7 @@ export default function BulkFileUploaderTab({
             type="button"
             disabled={isScanning || isSaving}
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm disabled:opacity-50 shrink-0 cursor-pointer"
+            className="w-full lg:w-auto inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm disabled:opacity-50 shrink-0 cursor-pointer"
           >
             {isScanning ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
             <span>{selectedFiles.length > 0 ? '+ Add More Files' : 'Choose Report Files'}</span>
@@ -399,15 +397,15 @@ export default function BulkFileUploaderTab({
         </div>
 
         {/* Upload Options Row */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-3 border-t border-indigo-200/70 items-end">
-          <div className="md:col-span-6 lg:col-span-5">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 sm:gap-3 pt-3 border-t border-indigo-200/70 items-end">
+          <div className="md:col-span-6 lg:col-span-5 min-w-0">
             <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
               Target Store Mode
             </label>
             <select
               value={forcedScope}
               onChange={(e) => handleScopeChange(e.target.value as 'AUTO' | 'DAILY' | 'SUMMARY')}
-              className="w-full px-3.5 py-2.5 rounded-2xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 cursor-pointer h-[46px]"
+              className="w-full min-w-0 max-w-full px-3 py-2.5 rounded-2xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 cursor-pointer h-[44px] sm:h-[46px]"
             >
               <option value="AUTO">Store: Auto-Detect (Daily / Summary)</option>
               <option value="DAILY">Force Save as DAILY Store</option>
@@ -415,77 +413,77 @@ export default function BulkFileUploaderTab({
             </select>
           </div>
 
-          <div className="md:col-span-6 lg:col-span-5">
+          <div className="md:col-span-6 lg:col-span-5 min-w-0">
             <SportyDatePicker
-              label="Optional Fallback Date (Used Only If Missing In Uploaded File)"
+              label="Optional Fallback Date (Only If Missing In File)"
               value={fallbackDate}
               onChange={handleFallbackDateChange}
-              placeholder="Auto-read from report (optional fallback)"
+              placeholder="Auto-read from report (optional)"
               allowClear
             />
           </div>
 
           <div className="md:col-span-12 lg:col-span-2 text-[11px] font-semibold text-slate-500 leading-snug">
             {fallbackDate ? (
-              <span className="inline-block px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
-                Fallback active: {fallbackDate}
+              <span className="inline-block px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold break-words">
+                Fallback: {fallbackDate}
               </span>
             ) : (
-              <span>Leave blank to use dates found inside each report.</span>
+              <span>Leave blank to use dates inside each report.</span>
             )}
           </div>
         </div>
       </div>
 
       {inlineError && (
-        <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between">
-          <span>⚠️ {inlineError}</span>
+        <div className="px-3.5 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-start justify-between gap-2">
+          <span className="break-words [overflow-wrap:anywhere]">⚠️ {inlineError}</span>
           <button
             type="button"
             onClick={() => setInlineError('')}
-            className="text-rose-700 font-black cursor-pointer"
+            className="text-rose-700 font-black cursor-pointer shrink-0"
           >
             ✕
           </button>
         </div>
       )}
 
-      {/* Preview Table + Save Bar */}
+      {/* Preview Cards + Save Bar */}
       {selectedFiles.length > 0 && (
-        <div className="relative z-10 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="p-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-black">
-              <Sparkles size={15} className="text-amber-300" />
-              <span>Recognized Files ({selectedFiles.length})</span>
-              <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">
+        <div className="relative z-10 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-w-0">
+          <div className="p-3 sm:p-4 bg-slate-900 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-black">
+              <Sparkles size={14} className="text-amber-300 shrink-0" />
+              <span>Files ({selectedFiles.length})</span>
+              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 text-[10.5px]">
                 {dailyDetectedCount} Daily
               </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/40">
+              <span className="px-2 py-0.5 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/40 text-[10.5px]">
                 {summaryDetectedCount} Summary
               </span>
               {missingDateCount > 0 && !fallbackDate && (
-                <span className="px-2.5 py-0.5 rounded-full bg-rose-500 text-white">
-                  {missingDateCount} Missing Date
+                <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10.5px]">
+                  {missingDateCount} No Date
                 </span>
               )}
               {unmappedTotalCount > 0 && (
-                <span className="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950">
-                  {unmappedTotalCount} Unmapped Col(s)
+                <span className="px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10.5px]">
+                  {unmappedTotalCount} Unmapped
                 </span>
               )}
               {errorPreviewCount > 0 && (
-                <span className="px-2.5 py-0.5 rounded-full bg-rose-500 text-white">
-                  {errorPreviewCount} Error(s)
+                <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10.5px]">
+                  {errorPreviewCount} Err
                 </span>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto shrink-0">
               <button
                 type="button"
                 disabled={isScanning || isSaving}
                 onClick={handleClearAllFiles}
-                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-bold cursor-pointer"
+                className="col-span-2 sm:col-span-1 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-bold cursor-pointer"
               >
                 Clear All
               </button>
@@ -493,25 +491,25 @@ export default function BulkFileUploaderTab({
                 type="button"
                 disabled={isScanning || isSaving || validPreviewCount === 0}
                 onClick={() => setConfirmSaveStatus('TEST')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black shadow-sm disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-3 py-2 sm:py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] sm:text-xs font-black shadow-sm disabled:opacity-40 cursor-pointer"
               >
-                <Save size={13} />
-                <span>Save as TEST ({validPreviewCount})</span>
+                <Save size={13} className="shrink-0" />
+                <span>TEST ({validPreviewCount})</span>
               </button>
               <button
                 type="button"
                 disabled={isScanning || isSaving || validPreviewCount === 0}
                 onClick={() => setConfirmSaveStatus('FINAL')}
-                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black shadow-sm disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-3.5 py-2 sm:py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] sm:text-xs font-black shadow-sm disabled:opacity-40 cursor-pointer"
               >
-                <ShieldCheck size={14} />
-                <span>Save as FINAL ({validPreviewCount})</span>
+                <ShieldCheck size={14} className="shrink-0" />
+                <span>FINAL ({validPreviewCount})</span>
               </button>
             </div>
           </div>
 
           {isScanning ? (
-            <div className="p-12 text-center text-slate-500 flex flex-col items-center gap-2">
+            <div className="p-10 sm:p-12 text-center text-slate-500 flex flex-col items-center gap-2">
               <Loader2 size={26} className="animate-spin text-indigo-600" />
               <span className="text-xs font-black uppercase tracking-wider">
                 Analyzing {selectedFiles.length} file(s) with merge-aware engine...
@@ -532,82 +530,87 @@ export default function BulkFileUploaderTab({
 
                 return (
                   <div key={item.fileName} className={!item.ok ? 'bg-rose-50/50' : 'bg-white'}>
-                    <div className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs hover:bg-slate-50/70">
+                    <div className="p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-start justify-between gap-3 text-xs hover:bg-slate-50/70">
                       <div className="space-y-1.5 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-start gap-1.5">
                           {item.fileType === 'excel' ? (
-                            <FileSpreadsheet size={15} className="text-emerald-600 shrink-0" />
+                            <FileSpreadsheet
+                              size={15}
+                              className="text-emerald-600 shrink-0 mt-0.5"
+                            />
                           ) : item.ok ? (
-                            <FileText size={15} className="text-indigo-600 shrink-0" />
+                            <FileText size={15} className="text-indigo-600 shrink-0 mt-0.5" />
                           ) : (
-                            <FileWarning size={15} className="text-rose-600 shrink-0" />
+                            <FileWarning size={15} className="text-rose-600 shrink-0 mt-0.5" />
                           )}
-                          <span className="font-mono font-bold text-slate-900 break-all">
+                          <span className="font-mono font-bold text-slate-900 break-words [overflow-wrap:anywhere] leading-snug">
                             {item.fileName}
                           </span>
-
-                          {item.ok && (
-                            <>
-                              <span
-                                className={`text-[10px] font-black px-2 py-0.5 rounded-full uppercase ${
-                                  item.detectedScope === 'SUMMARY'
-                                    ? 'bg-indigo-100 text-indigo-900'
-                                    : 'bg-emerald-100 text-emerald-900'
-                                }`}
-                              >
-                                {item.detectedScope}
-                              </span>
-
-                              {item.dateMissingInFile && (
-                                <span
-                                  className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${
-                                    item.usedFallbackDate
-                                      ? 'bg-cyan-50 text-cyan-800 border-cyan-300'
-                                      : 'bg-rose-100 text-rose-800 border-rose-300'
-                                  }`}
-                                >
-                                  {item.usedFallbackDate
-                                    ? `Using Fallback Date (${fallbackDate})`
-                                    : '⚠ Date Missing — Set Fallback Date'}
-                                </span>
-                              )}
-
-                              {item.manifestId ? (
-                                <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                  ✓ dp-manifest Matched
-                                </span>
-                              ) : (
-                                <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
-                                  Unlinked Manifest Name
-                                </span>
-                              )}
-
-                              {item.totalCheckStatus === 'matched' && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
-                                  <CheckCircle2 size={10} /> Total Verified
-                                </span>
-                              )}
-                              {item.totalCheckStatus === 'mismatch' && (
-                                <span
-                                  className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300"
-                                  title={item.totalCheckNotes}
-                                >
-                                  <AlertTriangle size={10} /> Total Mismatch
-                                </span>
-                              )}
-                            </>
-                          )}
                         </div>
 
+                        {item.ok && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`text-[10px] font-black px-2 py-0.5 rounded-full uppercase ${
+                                item.detectedScope === 'SUMMARY'
+                                  ? 'bg-indigo-100 text-indigo-900'
+                                  : 'bg-emerald-100 text-emerald-900'
+                              }`}
+                            >
+                              {item.detectedScope}
+                            </span>
+
+                            {item.dateMissingInFile && (
+                              <span
+                                className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${
+                                  item.usedFallbackDate
+                                    ? 'bg-cyan-50 text-cyan-800 border-cyan-300'
+                                    : 'bg-rose-100 text-rose-800 border-rose-300'
+                                }`}
+                              >
+                                {item.usedFallbackDate
+                                  ? `Fallback Date (${fallbackDate})`
+                                  : '⚠ Date Missing'}
+                              </span>
+                            )}
+
+                            {item.manifestId ? (
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                ✓ dp-manifest Matched
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                                Unlinked Manifest
+                              </span>
+                            )}
+
+                            {item.totalCheckStatus === 'matched' && (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
+                                <CheckCircle2 size={10} /> Total Verified
+                              </span>
+                            )}
+                            {item.totalCheckStatus === 'mismatch' && (
+                              <span
+                                className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300"
+                                title={item.totalCheckNotes}
+                              >
+                                <AlertTriangle size={10} /> Total Mismatch
+                              </span>
+                            )}
+                          </div>
+                        )}
+
                         {!item.ok ? (
-                          <p className="text-xs font-bold text-rose-700">{item.error}</p>
+                          <p className="text-xs font-bold text-rose-700 break-words [overflow-wrap:anywhere]">
+                            {item.error}
+                          </p>
                         ) : (
                           <>
-                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600">
-                              <span>
-                                Manifest:{' '}
-                                <strong className="text-slate-900">{item.manifestName}</strong>
-                              </span>
+                            <div className="font-black text-slate-900 text-xs sm:text-[13px] leading-snug break-words [overflow-wrap:anywhere]">
+                              {item.manifestName}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
                               {item.manifestCreatedDate && (
                                 <span>
                                   Created:{' '}
@@ -642,7 +645,7 @@ export default function BulkFileUploaderTab({
                             </div>
 
                             {item.unmappedColumns && item.unmappedColumns.length > 0 && (
-                              <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1 inline-block">
+                              <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1 break-words [overflow-wrap:anywhere]">
                                 Unmapped Columns: {item.unmappedColumns.join(', ')} (can connect
                                 anytime in Studio or Daily Store)
                               </p>
@@ -651,38 +654,18 @@ export default function BulkFileUploaderTab({
                         )}
                       </div>
 
-                      {/* Controls: View Details + Sheet Picker + Strategy Override + Remove */}
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {item.ok && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedPreviewFiles((prev) => ({
-                                ...prev,
-                                [item.fileName]: !prev[item.fileName],
-                              }))
-                            }
-                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-black transition cursor-pointer ${
-                              isExpanded
-                                ? 'bg-indigo-600 text-white border-indigo-600'
-                                : 'bg-indigo-50 text-indigo-900 border-indigo-200 hover:bg-indigo-100'
-                            }`}
-                          >
-                            <Eye size={12} />
-                            <span>{isExpanded ? 'Hide Details' : 'View Details'}</span>
-                          </button>
-                        )}
-
+                      {/* Responsive Controls: Full-Width Selects on Mobile -> Compact Row on Desktop */}
+                      <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full lg:w-auto shrink-0">
                         {item.ok && (item.availableSheets?.length || 0) > 1 && (
                           <select
                             value={item.selectedSheet || ''}
                             onChange={(e) => handleSheetChange(item.fileName, e.target.value)}
-                            className="px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50/40 text-[11px] font-bold text-slate-800 cursor-pointer"
+                            className="w-full sm:w-auto sm:max-w-[200px] min-w-0 px-2.5 py-2 sm:py-1.5 rounded-xl sm:rounded-lg border border-indigo-300 bg-indigo-50/40 text-[11px] font-bold text-slate-800 cursor-pointer"
                             title="Choose worksheet to extract"
                           >
                             {item.availableSheets!.map((s) => (
                               <option key={s.sheetName} value={s.sheetName}>
-                                Sheet: {s.sheetName.slice(0, 18)}
+                                Sheet: {s.sheetName}
                                 {s.isPrimaryCandidate ? ' ★' : ''} ({s.rowCount}r)
                               </option>
                             ))}
@@ -695,7 +678,7 @@ export default function BulkFileUploaderTab({
                             onChange={(e) =>
                               handleStrategyOverrideChange(item.fileName, e.target.value)
                             }
-                            className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-bold text-slate-800 max-w-[230px] cursor-pointer"
+                            className="w-full sm:w-auto sm:max-w-[220px] min-w-0 px-2.5 py-2 sm:py-1.5 rounded-xl sm:rounded-lg border border-slate-300 bg-white text-[11px] font-bold text-slate-800 cursor-pointer"
                             title="Strategy used for extraction"
                           >
                             <option value="">Auto ({item.strategyName})</option>
@@ -707,29 +690,51 @@ export default function BulkFileUploaderTab({
                           </select>
                         )}
 
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveFile(item.fileName)}
-                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 cursor-pointer"
-                          title="Remove file"
-                        >
-                          <Trash2 size={15} />
-                        </button>
+                        <div className="flex items-center gap-2">
+                          {item.ok && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedPreviewFiles((prev) => ({
+                                  ...prev,
+                                  [item.fileName]: !prev[item.fileName],
+                                }))
+                              }
+                              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 px-3 py-2 sm:py-1.5 rounded-xl sm:rounded-lg border text-[11px] font-black transition cursor-pointer ${
+                                isExpanded
+                                  ? 'bg-indigo-600 text-white border-indigo-600'
+                                  : 'bg-indigo-50 text-indigo-900 border-indigo-200 hover:bg-indigo-100'
+                              }`}
+                            >
+                              <Eye size={12} />
+                              <span>{isExpanded ? 'Hide Details' : 'View Details'}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFile(item.fileName)}
+                            className="p-2 sm:p-1.5 rounded-xl sm:rounded-lg bg-rose-50 sm:bg-transparent text-rose-600 hover:bg-rose-100 cursor-pointer shrink-0"
+                            title="Remove file"
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
                       </div>
                     </div>
 
                     {/* EXPANDABLE PRE-SAVE RAW TABLE + MAPPED PREVIEW */}
                     {item.ok && isExpanded && (
-                      <div className="px-4 pb-4 pt-3 bg-slate-100/75 border-t border-slate-200 grid grid-cols-1 xl:grid-cols-12 gap-3 text-xs">
+                      <div className="px-3 sm:px-4 pb-3.5 sm:pb-4 pt-3 bg-slate-100/75 border-t border-slate-200 grid grid-cols-1 xl:grid-cols-12 gap-3 text-xs">
                         {/* Raw Table Extracted from File */}
-                        <div className="xl:col-span-6 bg-white rounded-xl border border-slate-200 overflow-hidden">
-                          <div className="px-3 py-2 bg-slate-900 text-white text-[11px] font-black flex items-center justify-between">
+                        <div className="xl:col-span-6 min-w-0 bg-white rounded-xl border border-slate-200 overflow-hidden">
+                          <div className="px-3 py-2 bg-slate-900 text-white text-[11px] font-black flex flex-wrap items-center justify-between gap-1.5">
                             <span className="inline-flex items-center gap-1.5">
-                              <Table2 size={12} className="text-cyan-300" />
-                              <span>Extracted Raw Table From File</span>
+                              <Table2 size={12} className="text-cyan-300 shrink-0" />
+                              <span>Extracted Raw Table</span>
                             </span>
                             <span className="text-[10px] font-mono text-slate-300">
-                              {item.rawTable?.dataRows?.length || 0} Data Row(s)
+                              {item.rawTable?.dataRows?.length || 0} Row(s)
                             </span>
                           </div>
                           {!item.rawTable || item.rawTable.headers.length === 0 ? (
@@ -794,11 +799,11 @@ export default function BulkFileUploaderTab({
                         </div>
 
                         {/* Mapped Warehouse Products Preview */}
-                        <div className="xl:col-span-6 bg-white rounded-xl border border-emerald-200 overflow-hidden">
-                          <div className="px-3 py-2 bg-emerald-950 text-white text-[11px] font-black flex items-center justify-between">
+                        <div className="xl:col-span-6 min-w-0 bg-white rounded-xl border border-emerald-200 overflow-hidden">
+                          <div className="px-3 py-2 bg-emerald-950 text-white text-[11px] font-black flex flex-wrap items-center justify-between gap-1.5">
                             <span className="inline-flex items-center gap-1.5">
-                              <CheckCircle2 size={12} className="text-emerald-300" />
-                              <span>Mapped Warehouse Products Preview</span>
+                              <CheckCircle2 size={12} className="text-emerald-300 shrink-0" />
+                              <span>Mapped Products Preview</span>
                             </span>
                             <span className="text-[10px] font-mono text-emerald-200">
                               HH: {item.totalHh} • Units: {(item.totalQty || 0).toLocaleString()}
@@ -810,32 +815,32 @@ export default function BulkFileUploaderTab({
                               record).
                             </div>
                           ) : (
-                            <div className="p-3 space-y-2 max-h-56 overflow-y-auto custom-scrollbar">
+                            <div className="p-2.5 sm:p-3 space-y-2 max-h-56 overflow-y-auto custom-scrollbar">
                               {mappedRecs.map((rec, rIdx) => (
                                 <div
                                   key={rIdx}
                                   className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5"
                                 >
-                                  <div className="flex items-center justify-between text-[11px] font-bold">
-                                    <span className="text-slate-900">
+                                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-bold">
+                                    <span className="text-slate-900 break-words [overflow-wrap:anywhere]">
                                       {rec.report_date || item.periodFrom || 'Undated'} •{' '}
                                       {rec.manifest_name}
                                     </span>
-                                    <span className="text-violet-800 font-black">
-                                      {rec.total_hh} HH • {rec.total_qty.toLocaleString()} units
+                                    <span className="text-violet-800 font-black shrink-0">
+                                      {rec.total_hh} HH • {rec.total_qty.toLocaleString()} qty
                                     </span>
                                   </div>
                                   <div className="flex flex-wrap gap-1.5">
                                     {rec.items.map((it, i2) => (
                                       <span
                                         key={i2}
-                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold ${
+                                        className={`inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold break-words ${
                                           it.routing_source === 'UNMAPPED'
                                             ? 'bg-amber-50 border-amber-300 text-amber-950'
                                             : 'bg-emerald-50 border-emerald-200 text-emerald-950'
                                         }`}
                                       >
-                                        <span>{it.product_name}</span>
+                                        <span className="break-words">{it.product_name}</span>
                                         <span className="px-1 rounded bg-slate-900 text-white font-mono text-[10px]">
                                           {it.qty}
                                         </span>
@@ -861,7 +866,7 @@ export default function BulkFileUploaderTab({
       {/* Explicit Save Confirmation Popup */}
       {confirmSaveStatus && (
         <div
-          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-3 sm:p-4"
           onClick={() => !isSaving && setConfirmSaveStatus(null)}
         >
           <div
@@ -869,14 +874,14 @@ export default function BulkFileUploaderTab({
             onClick={(e) => e.stopPropagation()}
           >
             <div
-              className={`px-5 py-4 text-white flex items-center justify-between ${
+              className={`px-4 sm:px-5 py-3.5 sm:py-4 text-white flex items-center justify-between ${
                 confirmSaveStatus === 'FINAL'
                   ? 'bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950'
                   : 'bg-gradient-to-r from-slate-950 via-amber-950 to-orange-950'
               }`}
             >
               <div className="flex items-center gap-2 font-black text-sm">
-                <Layers size={16} className="text-amber-300" />
+                <Layers size={16} className="text-amber-300 shrink-0" />
                 <span>Confirm Bulk Save as {confirmSaveStatus}</span>
               </div>
               <button
@@ -889,7 +894,7 @@ export default function BulkFileUploaderTab({
               </button>
             </div>
 
-            <div className="p-5 space-y-3 text-xs text-slate-700">
+            <div className="p-4 sm:p-5 space-y-3 text-xs text-slate-700">
               <p className="leading-relaxed">
                 Ready to save <strong>{validPreviewCount}</strong> valid report file(s) into the GDT
                 V2 database as{' '}
@@ -935,12 +940,12 @@ export default function BulkFileUploaderTab({
               )}
             </div>
 
-            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+            <div className="px-4 sm:px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
               <button
                 type="button"
                 disabled={isSaving}
                 onClick={() => setConfirmSaveStatus(null)}
-                className="px-4 py-2 rounded-xl border border-slate-300 bg-white font-bold text-xs cursor-pointer"
+                className="w-full sm:w-auto px-4 py-2 rounded-xl border border-slate-300 bg-white font-bold text-xs cursor-pointer"
               >
                 Cancel
               </button>
@@ -948,7 +953,7 @@ export default function BulkFileUploaderTab({
                 type="button"
                 disabled={isSaving}
                 onClick={() => runServerProcess(selectedFiles, 'save', confirmSaveStatus)}
-                className={`px-5 py-2 rounded-xl text-white font-black text-xs shadow-sm inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer ${
+                className={`w-full sm:w-auto px-5 py-2 rounded-xl text-white font-black text-xs shadow-sm inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer ${
                   confirmSaveStatus === 'FINAL'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
                     : 'bg-amber-600 hover:bg-amber-700'

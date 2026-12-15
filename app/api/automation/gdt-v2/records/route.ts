@@ -20,6 +20,36 @@ function getYesterdayGmt6(todayStr: string): string {
   ).padStart(2, '0')}`;
 }
 
+function getMonthMeta(ym: string): { label: string; start: string; end: string } {
+  const [y, m] = String(ym || '').split('-').map(Number);
+  if (!y || !m || m < 1 || m > 12) {
+    return { label: ym || 'Unknown', start: '', end: '' };
+  }
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const mm = String(m).padStart(2, '0');
+  const label = new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-GB', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+  return {
+    label,
+    start: `${y}-${mm}-01`,
+    end: `${y}-${mm}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
+function formatDayShortLabel(iso: string): string {
+  const [y, m, d] = String(iso || '').split('-').map(Number);
+  if (!y || !m || !d) return iso;
+  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: '2-digit',
+    month: 'short',
+    timeZone: 'UTC',
+  });
+}
+
 async function archiveRowsBeforeDelete(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   store: 'daily' | 'summary',
@@ -135,6 +165,211 @@ export async function GET(req: NextRequest) {
             summary_total: summaryTotalCount || 0,
             archive_total: archiveCountRes?.error ? 0 : archiveCountRes?.count || 0,
           },
+        },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
+
+    // 1B. AVAILABLE DATES INDEX GROUPED BY MONTH-YEAR (FOR ALL 3 TABS: DAILY / SUMMARY / RECONCILE)
+    if (mode === 'available_dates') {
+      const store = (req.nextUrl.searchParams.get('store') || 'daily').toLowerCase();
+
+      interface BucketItem {
+        key: string;
+        date: string;
+        from_date: string;
+        to_date: string;
+        month_key: string;
+        label: string;
+        count: number;
+        final_count: number;
+        test_count: number;
+        total_qty: number;
+        is_period: boolean;
+      }
+
+      const buckets = new Map<string, BucketItem>();
+      let earliestDate: string | null = null;
+      let latestDate: string | null = null;
+
+      const trackBounds = (d1?: string | null, d2?: string | null) => {
+        for (const raw of [d1, d2]) {
+          const clean = String(raw || '').split('T')[0].trim();
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) continue;
+          if (!earliestDate || clean < earliestDate) earliestDate = clean;
+          if (!latestDate || clean > latestDate) latestDate = clean;
+        }
+      };
+
+      if (store === 'summary') {
+        const { data: sumRows, error: sErr } = await supabase
+          .from('gdt_v2_summary_store')
+          .select('period_from, period_to, record_status, total_qty')
+          .order('period_to', { ascending: false })
+          .limit(3000);
+        if (sErr) throw sErr;
+
+        for (const r of sumRows || []) {
+          const pf = String(r.period_from || '').split('T')[0].trim();
+          const pt = String(r.period_to || pf).split('T')[0].trim();
+          if (!pf && !pt) continue;
+          const fromD = pf || pt;
+          const toD = pt || pf;
+          trackBounds(fromD, toD);
+
+          const key = `${fromD}__${toD}`;
+          const monthKey = toD.slice(0, 7);
+          const cur = buckets.get(key) || {
+            key,
+            date: toD,
+            from_date: fromD,
+            to_date: toD,
+            month_key: monthKey,
+            label:
+              fromD === toD
+                ? formatDayShortLabel(fromD)
+                : `${formatDayShortLabel(fromD)} → ${formatDayShortLabel(toD)}`,
+            count: 0,
+            final_count: 0,
+            test_count: 0,
+            total_qty: 0,
+            is_period: fromD !== toD,
+          };
+          cur.count += 1;
+          if (r.record_status === 'FINAL') cur.final_count += 1;
+          else cur.test_count += 1;
+          cur.total_qty += Number(r.total_qty) || 0;
+          buckets.set(key, cur);
+        }
+      } else {
+        // Daily Store OR 3-Way Reconciliation
+        const { data: dailyRows, error: dErr } = await supabase
+          .from('gdt_v2_daily_store')
+          .select('report_date, record_status, total_qty')
+          .order('report_date', { ascending: false })
+          .limit(5000);
+        if (dErr) throw dErr;
+
+        for (const r of dailyRows || []) {
+          const d = String(r.report_date || '').split('T')[0].trim();
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
+          trackBounds(d);
+
+          const cur = buckets.get(d) || {
+            key: d,
+            date: d,
+            from_date: d,
+            to_date: d,
+            month_key: d.slice(0, 7),
+            label: formatDayShortLabel(d),
+            count: 0,
+            final_count: 0,
+            test_count: 0,
+            total_qty: 0,
+            is_period: false,
+          };
+          cur.count += 1;
+          if (r.record_status === 'FINAL') cur.final_count += 1;
+          else cur.test_count += 1;
+          cur.total_qty += Number(r.total_qty) || 0;
+          buckets.set(d, cur);
+        }
+
+        // For 3-Way Reconciliation, also include submitted DP report dates if available
+        if (store === 'reconcile') {
+          const [{ data: sumRows }, distRes] = await Promise.all([
+            supabase
+              .from('gdt_v2_summary_store')
+              .select('period_from, period_to')
+              .limit(1000),
+            supabase
+              .from('distribution_reports')
+              .select('report_date')
+              .order('report_date', { ascending: false })
+              .limit(5000),
+          ]);
+
+          for (const sr of sumRows || []) {
+            trackBounds(sr.period_from, sr.period_to);
+          }
+
+          if (!distRes.error && Array.isArray(distRes.data)) {
+            for (const dr of distRes.data) {
+              const d = String((dr as any).report_date || '').split('T')[0].trim();
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
+              trackBounds(d);
+
+              const cur = buckets.get(d) || {
+                key: d,
+                date: d,
+                from_date: d,
+                to_date: d,
+                month_key: d.slice(0, 7),
+                label: formatDayShortLabel(d),
+                count: 0,
+                final_count: 0,
+                test_count: 0,
+                total_qty: 0,
+                is_period: false,
+              };
+              cur.count += 1;
+              buckets.set(d, cur);
+            }
+          }
+        }
+      }
+
+      const monthsMap = new Map<
+        string,
+        {
+          month_key: string;
+          month_label: string;
+          month_start: string;
+          month_end: string;
+          days_count: number;
+          total_records: number;
+          items: BucketItem[];
+        }
+      >();
+
+      const allItems = Array.from(buckets.values()).sort((a, b) =>
+        b.date.localeCompare(a.date)
+      );
+
+      for (const item of allItems) {
+        const mk = item.month_key || 'Unknown';
+        let grp = monthsMap.get(mk);
+        if (!grp) {
+          const meta = getMonthMeta(mk);
+          grp = {
+            month_key: mk,
+            month_label: meta.label,
+            month_start: meta.start,
+            month_end: meta.end,
+            days_count: 0,
+            total_records: 0,
+            items: [],
+          };
+          monthsMap.set(mk, grp);
+        }
+        grp.items.push(item);
+        grp.days_count += 1;
+        grp.total_records += item.count;
+      }
+
+      const months = Array.from(monthsMap.values()).sort((a, b) =>
+        b.month_key.localeCompare(a.month_key)
+      );
+
+      return NextResponse.json(
+        {
+          ok: true,
+          store,
+          total_days: allItems.length,
+          total_records: allItems.reduce((s, x) => s + x.count, 0),
+          earliest_date: earliestDate,
+          latest_date: latestDate,
+          months,
         },
         { headers: { 'Cache-Control': 'no-store, max-age=0' } }
       );
@@ -275,29 +510,35 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // 4. LAZY LOAD CATALOG ITEMS FOR LIVE EXTRACT TAB
+    // 4. LAZY LOAD CATALOG ITEMS FOR LIVE EXTRACT TAB (Supports ALL Portals Combined OR Single Portal)
     if (mode === 'live_catalog') {
-      const siteId = (req.nextUrl.searchParams.get('siteId') || '').trim();
-      if (!siteId) {
-        return NextResponse.json({ ok: true, reports: [], manifests: [] });
+      const siteId = (req.nextUrl.searchParams.get('siteId') || 'ALL').trim();
+      const isAllSites = !siteId || siteId.toUpperCase() === 'ALL';
+
+      let reportsQuery = supabase
+        .from('gdt_report_catalog')
+        .select('id, site_id, report_name, date_mode, read_mode, report_type')
+        .order('report_name', { ascending: true });
+
+      let manifestsQuery = supabase
+        .from('manifests')
+        .select(
+          'id, title, portal_site_id, portal_manifest_name, camp_id, distribution_point_id, manifest_type, is_active, status, status_override, valid_from, valid_to, source_daily_report_name, sort_order'
+        )
+        .is('deleted_at', null)
+        .not('portal_site_id', 'is', null)
+        .order('sort_order', { ascending: true })
+        .order('title', { ascending: true })
+        .limit(1500);
+
+      if (!isAllSites) {
+        reportsQuery = reportsQuery.eq('site_id', siteId);
+        manifestsQuery = manifestsQuery.eq('portal_site_id', siteId);
       }
 
       const [{ data: reports, error: rErr }, { data: masterMans, error: mErr }] = await Promise.all([
-        supabase
-          .from('gdt_report_catalog')
-          .select('id, site_id, report_name, date_mode, read_mode, report_type')
-          .eq('site_id', siteId)
-          .order('report_name', { ascending: true }),
-        supabase
-          .from('manifests')
-          .select(
-            'id, title, portal_manifest_name, camp_id, distribution_point_id, manifest_type, is_active, valid_from, valid_to, source_daily_report_name'
-          )
-          .eq('portal_site_id', siteId)
-          .is('deleted_at', null)
-          .order('is_active', { ascending: false })
-          .order('title', { ascending: true })
-          .limit(500),
+        reportsQuery,
+        manifestsQuery,
       ]);
 
       if (rErr) throw rErr;
@@ -306,6 +547,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         {
           ok: true,
+          site_scope: isAllSites ? 'ALL' : siteId,
           reports: reports || [],
           manifests: masterMans || [],
         },

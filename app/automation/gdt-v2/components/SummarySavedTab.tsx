@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from 'react';
 import SportyDatePicker from '@/app/components/SportyDatePicker';
+import AvailableDatesDropdown from './AvailableDatesDropdown';
 import { GdtOperationCompletePayload } from './GdtOperationCompleteModal';
 import {
   AlertTriangle,
@@ -81,6 +82,8 @@ interface SummaryRecordRow {
 }
 
 interface SummarySavedTabProps {
+  todayGmt6: string;
+  yesterdayGmt6: string;
   dps: DpLite[];
   onOperationComplete: (payload: GdtOperationCompletePayload) => void;
   onCountsChanged: () => Promise<void>;
@@ -101,6 +104,30 @@ function buildAuthHeaders(): Record<string, string> {
   return headers;
 }
 
+function getMonthBounds(dateStr: string): { start: string; end: string } {
+  const [y, m] = String(dateStr || '').split('-').map(Number);
+  if (!y || !m) return { start: dateStr, end: dateStr };
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const mm = String(m).padStart(2, '0');
+  return {
+    start: `${y}-${mm}-01`,
+    end: `${y}-${mm}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
+function getPrevMonthBounds(dateStr: string): { start: string; end: string } {
+  const [y, m] = String(dateStr || '').split('-').map(Number);
+  if (!y || !m) return { start: dateStr, end: dateStr };
+  const py = m === 1 ? y - 1 : y;
+  const pm = m === 1 ? 12 : m - 1;
+  const lastDay = new Date(Date.UTC(py, pm, 0)).getUTCDate();
+  const mm = String(pm).padStart(2, '0');
+  return {
+    start: `${py}-${mm}-01`,
+    end: `${py}-${mm}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
 function formatDateDMY(iso?: string | null): string {
   if (!iso) return '-';
   const clean = String(iso).split('T')[0];
@@ -109,13 +136,20 @@ function formatDateDMY(iso?: string | null): string {
 }
 
 export default function SummarySavedTab({
+  todayGmt6,
+  yesterdayGmt6,
   dps,
   onOperationComplete,
   onCountsChanged,
   onNavigateDaily,
 }: SummarySavedTabProps) {
-  const [fromDate, setFromDate] = useState<string>('');
-  const [toDate, setToDate] = useState<string>('');
+  const thisMonthBounds = useMemo(() => getMonthBounds(todayGmt6), [todayGmt6]);
+  const lastMonthBounds = useMemo(() => getPrevMonthBounds(todayGmt6), [todayGmt6]);
+
+  // Default: 1st day of current month -> Today (2 calendars always visible)
+  const [fromDate, setFromDate] = useState<string>(() => getMonthBounds(todayGmt6).start);
+  const [toDate, setToDate] = useState<string>(() => todayGmt6);
+  const [allDatesActive, setAllDatesActive] = useState<boolean>(false);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'TEST' | 'FINAL'>('ALL');
   const [dpFilter, setDpFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -142,18 +176,30 @@ export default function SummarySavedTab({
   const dpNameById = (id: string | null) =>
     id ? dps.find((d) => d.id === id)?.name || 'Unassigned DP' : 'Unassigned DP';
 
-  const loadSummaryRecords = async () => {
+  const loadSummaryRecords = async (overrides?: {
+    from?: string;
+    to?: string;
+    status?: 'ALL' | 'TEST' | 'FINAL';
+    dp?: string;
+    search?: string;
+  }) => {
     setIsLoading(true);
     setInlineError('');
     try {
+      const f = overrides?.from !== undefined ? overrides.from : fromDate;
+      const t = overrides?.to !== undefined ? overrides.to : toDate;
+      const st = overrides?.status !== undefined ? overrides.status : statusFilter;
+      const dp = overrides?.dp !== undefined ? overrides.dp : dpFilter;
+      const sq = overrides?.search !== undefined ? overrides.search : searchQuery;
+
       const params = new URLSearchParams({
         mode: 'summary',
-        status: statusFilter,
-        dpId: dpFilter,
+        status: st,
+        dpId: dp,
       });
-      if (fromDate) params.set('fromDate', fromDate);
-      if (toDate) params.set('toDate', toDate);
-      if (searchQuery.trim()) params.set('search', searchQuery.trim());
+      if (f) params.set('fromDate', f);
+      if (t) params.set('toDate', t);
+      if (sq.trim()) params.set('search', sq.trim());
 
       const res = await fetch(`/api/automation/gdt-v2/records?${params.toString()}`, {
         headers: buildAuthHeaders(),
@@ -174,6 +220,13 @@ export default function SummarySavedTab({
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const applyRangeAndLoad = (start: string, end: string, isAllTime = false) => {
+    setFromDate(start);
+    setToDate(end);
+    setAllDatesActive(isAllTime);
+    loadSummaryRecords({ from: start, to: end });
   };
 
   const checkedIds = useMemo(
@@ -303,10 +356,10 @@ export default function SummarySavedTab({
       await Promise.all([loadSummaryRecords(), onCountsChanged()]);
       onOperationComplete({
         status: 'success',
-        title: 'Summary Records Deleted!',
-        subtitle: data.message || 'Deleted records from Summary Store.',
+        title: 'Summary Records Moved to Archive!',
+        subtitle: data.message || 'Moved records safely to Deleted Archive.',
         workerOrSource: 'Summary Saved Store',
-        stats: [{ label: 'Deleted', value: data.deleted_count || 0, tone: 'rose' }],
+        stats: [{ label: 'Archived', value: data.deleted_count || 0, tone: 'rose' }],
       });
     } catch (err: any) {
       setInlineError(err?.message || 'Delete failed.');
@@ -316,64 +369,146 @@ export default function SummarySavedTab({
     }
   };
 
+  const isTodayActive = !allDatesActive && fromDate === todayGmt6 && toDate === todayGmt6;
+  const isYesterdayActive =
+    !allDatesActive && fromDate === yesterdayGmt6 && toDate === yesterdayGmt6;
+  const isThisMonthActive =
+    !allDatesActive && fromDate === thisMonthBounds.start && toDate === todayGmt6;
+  const isLastMonthActive =
+    !allDatesActive && fromDate === lastMonthBounds.start && toDate === lastMonthBounds.end;
+
   return (
-    <div className="space-y-4">
-      {/* Filter & Lazy-Load Bar (2 SPACIOUS ROWS — FULL DATES VISIBLE) */}
-      <div className="relative z-20 bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3">
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-          <div className="md:col-span-5">
+    <div className="space-y-3.5 sm:space-y-4 min-w-0 max-w-full">
+      {/* Filter & Lazy-Load Bar */}
+      <div className="relative z-20 bg-white rounded-2xl border border-slate-200 p-3 sm:p-4 shadow-sm space-y-3">
+        {/* Unified 5 Quick Presets: Today, Yesterday, This Month, Last Month, All Dates (Month-Year Dropdown) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => applyRangeAndLoad(todayGmt6, todayGmt6, false)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isTodayActive
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+              }`}
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              onClick={() => applyRangeAndLoad(yesterdayGmt6, yesterdayGmt6, false)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isYesterdayActive
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+              }`}
+            >
+              Yesterday
+            </button>
+            <button
+              type="button"
+              onClick={() => applyRangeAndLoad(thisMonthBounds.start, todayGmt6, false)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isThisMonthActive
+                  ? 'bg-cyan-700 text-white border-cyan-700'
+                  : 'bg-cyan-50 text-cyan-900 border-cyan-200 hover:bg-cyan-100'
+              }`}
+            >
+              This Month
+            </button>
+            <button
+              type="button"
+              onClick={() => applyRangeAndLoad(lastMonthBounds.start, lastMonthBounds.end, false)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold border transition cursor-pointer ${
+                isLastMonthActive
+                  ? 'bg-violet-700 text-white border-violet-700'
+                  : 'bg-violet-50 text-violet-900 border-violet-200 hover:bg-violet-100'
+              }`}
+            >
+              Last Month
+            </button>
+
+            <AvailableDatesDropdown
+              store="summary"
+              isActive={allDatesActive}
+              onSelectSingleDate={(d) => applyRangeAndLoad(d, d, false)}
+              onSelectDateRange={(f, t) => applyRangeAndLoad(f, t, false)}
+              onSelectAllTime={() => applyRangeAndLoad('', '', true)}
+            />
+          </div>
+
+          {allDatesActive && (
+            <span className="text-[10.5px] font-black px-2.5 py-1 rounded-full bg-slate-900 text-cyan-300">
+              Showing All Saved Summary Periods
+            </span>
+          )}
+        </div>
+
+        {/* Row 1: Both Calendars Always Visible (Default: 1st of Current Month -> Today) + Load Button */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 sm:gap-3 items-end">
+          <div className="md:col-span-4 min-w-0">
             <SportyDatePicker
               label="Period From (GMT+6)"
               value={fromDate}
-              onChange={setFromDate}
+              onChange={(d) => {
+                setFromDate(d);
+                setAllDatesActive(false);
+                if (toDate && d && d > toDate) setToDate(d);
+              }}
               allowClear
             />
           </div>
-          <div className="md:col-span-5">
+          <div className="md:col-span-4 min-w-0">
             <SportyDatePicker
               label="Period To (GMT+6)"
               value={toDate}
-              onChange={setToDate}
+              onChange={(d) => {
+                setToDate(d);
+                setAllDatesActive(false);
+                if (fromDate && d && d < fromDate) setFromDate(d);
+              }}
               allowClear
               align="right"
             />
           </div>
-          <div className="md:col-span-2">
+          <div className="md:col-span-4 min-w-0">
             <button
               type="button"
-              onClick={loadSummaryRecords}
+              onClick={() => loadSummaryRecords()}
               disabled={isLoading}
-              className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black text-xs shadow-sm flex items-center justify-center gap-1.5 h-[46px] disabled:opacity-50 cursor-pointer"
+              className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-black text-xs shadow-sm flex items-center justify-center gap-1.5 h-[44px] sm:h-[46px] disabled:opacity-50 cursor-pointer"
             >
               {isLoading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-              <span>{hasLoadedOnce ? 'Reload' : 'Load Summaries'}</span>
+              <span>{hasLoadedOnce ? 'Reload Summaries' : 'Load Summaries'}</span>
             </button>
           </div>
         </div>
 
+        {/* Row 2: Status + DP + Search */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
-          <div className="md:col-span-4">
+          <div className="md:col-span-4 min-w-0">
             <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
               Status
             </label>
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value as 'ALL' | 'TEST' | 'FINAL')}
-              className="w-full px-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white text-xs font-bold cursor-pointer"
+              className="w-full min-w-0 max-w-full px-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white text-xs font-bold cursor-pointer"
             >
               <option value="ALL">All (TEST + FINAL)</option>
               <option value="TEST">TEST Only</option>
               <option value="FINAL">FINAL Only</option>
             </select>
           </div>
-          <div className="md:col-span-4">
+          <div className="md:col-span-4 min-w-0">
             <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
               Distribution Point
             </label>
             <select
               value={dpFilter}
               onChange={(e) => setDpFilter(e.target.value)}
-              className="w-full px-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white text-xs font-bold cursor-pointer"
+              className="w-full min-w-0 max-w-full px-3 py-2.5 rounded-2xl border-2 border-slate-200 bg-white text-xs font-bold cursor-pointer"
             >
               <option value="ALL">All DPs</option>
               {dps.map((d) => (
@@ -383,11 +518,11 @@ export default function SummarySavedTab({
               ))}
             </select>
           </div>
-          <div className="md:col-span-4">
+          <div className="md:col-span-4 min-w-0">
             <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
               Search
             </label>
-            <div className="relative">
+            <div className="relative w-full min-w-0">
               <Search
                 size={13}
                 className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -400,7 +535,7 @@ export default function SummarySavedTab({
                   if (e.key === 'Enter') loadSummaryRecords();
                 }}
                 placeholder="Manifest / report / file..."
-                className="w-full pl-8 pr-2.5 py-2.5 rounded-2xl border-2 border-slate-200 bg-white text-xs font-bold outline-none focus:border-indigo-500"
+                className="w-full min-w-0 pl-8 pr-2.5 py-2.5 rounded-2xl border-2 border-slate-200 bg-white text-xs font-bold outline-none focus:border-indigo-500"
               />
             </div>
           </div>
@@ -408,12 +543,12 @@ export default function SummarySavedTab({
       </div>
 
       {inlineError && (
-        <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between">
-          <span>⚠️ {inlineError}</span>
+        <div className="px-3.5 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-start justify-between gap-2">
+          <span className="break-words [overflow-wrap:anywhere]">⚠️ {inlineError}</span>
           <button
             type="button"
             onClick={() => setInlineError('')}
-            className="font-black cursor-pointer"
+            className="font-black cursor-pointer shrink-0"
           >
             ✕
           </button>
@@ -421,76 +556,85 @@ export default function SummarySavedTab({
       )}
 
       {!hasLoadedOnce ? (
-        <div className="bg-white rounded-2xl border-2 border-dashed border-indigo-200 p-10 text-center space-y-3 shadow-sm">
+        <div className="bg-white rounded-2xl border-2 border-dashed border-indigo-200 p-6 sm:p-10 text-center space-y-3 shadow-sm">
           <p className="text-3xl">📊</p>
           <h3 className="text-sm font-black text-slate-900">
             Separate Monthly / Period Summary Store (Lazy Load)
           </h3>
-          <p className="text-xs text-slate-500 max-w-lg mx-auto">
-            Monthly and Date-Range GDT summaries live here independently from Daily Store for
-            3-way reconciliation. You can also sync/replace any monthly summary&apos;s day-by-day
-            rows directly into Daily Store with 1 click.
+          <p className="text-xs text-slate-500 max-w-lg mx-auto leading-relaxed">
+            Default period is set to <strong>{formatDateDMY(fromDate)} → {formatDateDMY(toDate)}</strong>.
+            Press <strong>Load Summaries</strong>, or click <strong>All Dates ▾</strong> above to
+            browse every saved month &amp; period.
           </p>
-          <button
-            type="button"
-            onClick={loadSummaryRecords}
-            className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm cursor-pointer"
-          >
-            Load Saved Summary Reports
-          </button>
+          <div className="flex flex-col sm:flex-row flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => loadSummaryRecords()}
+              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm cursor-pointer"
+            >
+              Load Current Month Summaries
+            </button>
+            <button
+              type="button"
+              onClick={() => applyRangeAndLoad('', '', true)}
+              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black shadow-sm cursor-pointer"
+            >
+              Load All Saved Summaries
+            </button>
+          </div>
         </div>
       ) : (
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-w-0">
           {/* Bulk Action Bar */}
-          <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="p-3 sm:px-4 sm:py-3 bg-slate-900 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
             <label className="inline-flex items-center gap-2 font-black cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={allChecked}
                 onChange={toggleSelectAll}
-                className="w-4 h-4 accent-indigo-400 cursor-pointer"
+                className="w-4 h-4 accent-indigo-400 cursor-pointer shrink-0"
               />
               <span>Select All ({records.length})</span>
             </label>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full lg:w-auto">
               <button
                 type="button"
                 disabled={checkedIds.length === 0 || isMutating}
                 onClick={handleMarkSelectedFinal}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] sm:text-xs disabled:opacity-40 cursor-pointer"
               >
-                <ShieldCheck size={13} />
-                <span>Mark Final ({checkedIds.length})</span>
+                <ShieldCheck size={13} className="shrink-0" />
+                <span>Final ({checkedIds.length})</span>
               </button>
               <button
                 type="button"
                 disabled={checkedIds.length === 0 || isMutating}
                 onClick={() => setDeleteConfirm({ mode: 'selected', count: checkedIds.length })}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-black disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-black text-[11px] sm:text-xs disabled:opacity-40 cursor-pointer"
               >
-                <Trash2 size={13} />
-                <span>Delete Selected ({checkedIds.length})</span>
+                <Trash2 size={13} className="shrink-0" />
+                <span>Delete ({checkedIds.length})</span>
               </button>
               <button
                 type="button"
                 disabled={records.length === 0 || isMutating}
                 onClick={() => setDeleteConfirm({ mode: 'all_filtered', count: records.length })}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-950 hover:bg-rose-900 border border-rose-500/60 text-rose-200 font-black disabled:opacity-40 cursor-pointer"
+                className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-rose-950 hover:bg-rose-900 border border-rose-500/60 text-rose-200 font-black text-[11px] sm:text-xs disabled:opacity-40 cursor-pointer"
               >
-                <Trash2 size={13} />
-                <span>Delete All ({records.length})</span>
+                <Trash2 size={13} className="shrink-0" />
+                <span>Delete All Filtered ({records.length})</span>
               </button>
             </div>
           </div>
 
           {isLoading ? (
-            <div className="p-12 text-center text-slate-500 flex flex-col items-center gap-2">
+            <div className="p-10 sm:p-12 text-center text-slate-500 flex flex-col items-center gap-2">
               <Loader2 size={24} className="animate-spin text-indigo-600" />
               <span className="text-xs font-bold">Loading Summary Store...</span>
             </div>
           ) : records.length === 0 ? (
-            <div className="p-10 text-center text-xs font-bold text-slate-500">
+            <div className="p-8 sm:p-10 text-center text-xs font-bold text-slate-500">
               No saved summary records found matching your filters.
             </div>
           ) : (
@@ -508,8 +652,8 @@ export default function SummarySavedTab({
                     key={rec.id}
                     className={`transition ${isChecked ? 'bg-indigo-50/45' : 'bg-white'}`}
                   >
-                    <div className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <div className="p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5 sm:gap-3 min-w-0 flex-1">
                         <input
                           type="checkbox"
                           checked={isChecked}
@@ -533,17 +677,17 @@ export default function SummarySavedTab({
                             <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-indigo-950 text-cyan-300">
                               {formatDateDMY(rec.period_from)} → {formatDateDMY(rec.period_to)}
                             </span>
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 break-words">
                               {dpNameById(rec.distribution_point_id)}
                             </span>
                             {rec.sheet_name && (
-                              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200">
-                                Sheet: {rec.sheet_name.slice(0, 14)}
+                              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200 break-words">
+                                Sheet: {rec.sheet_name}
                               </span>
                             )}
                             {rec.total_check_status === 'matched' && (
                               <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
-                                <CheckCircle2 size={10} /> Total Verified
+                                <CheckCircle2 size={10} /> Verified
                               </span>
                             )}
                             {rec.synced_to_daily_at && (
@@ -553,10 +697,10 @@ export default function SummarySavedTab({
                             )}
                           </div>
 
-                          <h4 className="text-sm font-black text-slate-900 [overflow-wrap:anywhere]">
+                          <h4 className="text-xs sm:text-sm font-black text-slate-900 leading-snug break-words [overflow-wrap:anywhere]">
                             {rec.manifest_name}
                           </h4>
-                          <p className="text-[11px] text-slate-500 font-semibold">
+                          <p className="text-[11px] text-slate-500 font-semibold break-words [overflow-wrap:anywhere]">
                             {rec.report_name}
                             {rec.source_file_name ? ` • File: ${rec.source_file_name}` : ''}
                             {hasDailyRows
@@ -566,9 +710,10 @@ export default function SummarySavedTab({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <div className="px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-center">
-                          <span className="block text-[9px] font-black uppercase text-indigo-700">
+                      {/* Responsive Score + Action Buttons */}
+                      <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto shrink-0">
+                        <div className="col-span-2 sm:col-span-1 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 flex sm:block items-center justify-between sm:text-center">
+                          <span className="text-[10px] sm:text-[9px] font-black uppercase text-indigo-700 sm:block">
                             Total Units
                           </span>
                           <span className="text-sm font-black text-indigo-950 tabular-nums">
@@ -584,9 +729,9 @@ export default function SummarySavedTab({
                               setSyncTargetStatus('FINAL');
                               setSyncReplaceExisting(true);
                             }}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs cursor-pointer"
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-xs font-black shadow-xs cursor-pointer"
                           >
-                            <ArrowRightLeft size={13} />
+                            <ArrowRightLeft size={13} className="shrink-0" />
                             <span>Sync → Daily</span>
                           </button>
                         )}
@@ -596,16 +741,18 @@ export default function SummarySavedTab({
                           onClick={() =>
                             setExpandedIds((prev) => ({ ...prev, [rec.id]: !prev[rec.id] }))
                           }
-                          className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+                          className={`${
+                            hasDailyRows ? '' : 'col-span-2 sm:col-span-1'
+                          } inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] sm:text-xs font-bold cursor-pointer`}
                         >
                           {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                          <span>{isExpanded ? 'Hide Details' : 'View Breakdown'}</span>
+                          <span>{isExpanded ? 'Hide Details' : 'Breakdown'}</span>
                         </button>
                       </div>
                     </div>
 
                     {isExpanded && (
-                      <div className="px-4 pb-4 pt-2 bg-slate-50/80 border-t border-slate-200 space-y-3 text-xs">
+                      <div className="px-3 sm:px-4 pb-3.5 sm:pb-4 pt-2 bg-slate-50/80 border-t border-slate-200 space-y-3 text-xs">
                         {(rec.planned_summary || []).length > 0 && (
                           <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-1.5">
                             <span className="text-[10px] font-black uppercase text-indigo-900 block">
@@ -615,7 +762,7 @@ export default function SummarySavedTab({
                               {rec.planned_summary.map((ps, idx) => (
                                 <span
                                   key={idx}
-                                  className="px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-[11px] font-bold text-slate-800"
+                                  className="px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-[11px] font-bold text-slate-800 break-words"
                                 >
                                   {ps.raw_item}: Plan {ps.planned_qty} •{' '}
                                   <span className="text-emerald-700">Served {ps.served_qty}</span> •{' '}
@@ -626,11 +773,53 @@ export default function SummarySavedTab({
                           </div>
                         )}
 
-                        <div className="overflow-x-auto bg-white rounded-xl border border-slate-200 custom-scrollbar">
+                        {/* MOBILE BREAKDOWN CARDS (< md) */}
+                        <div className="md:hidden space-y-2">
+                          {breakdownList.map((row, idx) => (
+                            <div
+                              key={idx}
+                              className="p-3 rounded-xl bg-white border border-slate-200 space-y-2"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-black text-slate-900 break-words [overflow-wrap:anywhere] leading-snug">
+                                  {hasDailyRows
+                                    ? formatDateDMY(row.report_date)
+                                    : row.manifest_name}
+                                </span>
+                                <div className="text-right shrink-0">
+                                  <span className="block font-black text-emerald-700 tabular-nums">
+                                    {Number(row.total_qty || 0).toLocaleString()} qty
+                                  </span>
+                                  <span className="block text-[10px] font-black text-violet-800">
+                                    {row.total_hh} HH
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap gap-1.5">
+                                {(row.items || []).map((it, i2) => (
+                                  <span
+                                    key={i2}
+                                    className={`px-2 py-0.5 rounded-md border text-[10.5px] font-bold break-words ${
+                                      it.routing_source === 'UNMAPPED'
+                                        ? 'bg-amber-50 border-amber-300 text-amber-950'
+                                        : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                                    }`}
+                                  >
+                                    {it.product_name}: <strong>{it.qty}</strong> ({it.item_hh} HH)
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* DESKTOP BREAKDOWN TABLE (md+) */}
+                        <div className="hidden md:block overflow-x-auto bg-white rounded-xl border border-slate-200 custom-scrollbar">
                           <table className="w-full text-left border-collapse text-xs min-w-[640px]">
                             <thead className="bg-slate-100 border-b border-slate-200 text-[10px] font-black text-slate-600 uppercase">
                               <tr>
-                                <th className="py-2 px-3 w-36">
+                                <th className="py-2 px-3 w-40">
                                   {hasDailyRows ? 'Date' : 'Manifest'}
                                 </th>
                                 <th className="py-2 px-3 text-center w-20">HH</th>
@@ -641,7 +830,7 @@ export default function SummarySavedTab({
                             <tbody className="divide-y divide-slate-100">
                               {breakdownList.map((row, idx) => (
                                 <tr key={idx} className="hover:bg-slate-50">
-                                  <td className="py-2 px-3 font-bold text-slate-900">
+                                  <td className="py-2 px-3 font-bold text-slate-900 break-words [overflow-wrap:anywhere]">
                                     {hasDailyRows
                                       ? formatDateDMY(row.report_date)
                                       : row.manifest_name}
@@ -654,7 +843,7 @@ export default function SummarySavedTab({
                                       {(row.items || []).map((it, i2) => (
                                         <span
                                           key={i2}
-                                          className={`px-2 py-0.5 rounded-md border text-[10.5px] font-bold ${
+                                          className={`px-2 py-0.5 rounded-md border text-[10.5px] font-bold break-words ${
                                             it.routing_source === 'UNMAPPED'
                                               ? 'bg-amber-50 border-amber-300 text-amber-950'
                                               : 'bg-emerald-50 border-emerald-200 text-emerald-950'
@@ -687,16 +876,16 @@ export default function SummarySavedTab({
       {/* SYNC SUMMARY -> DAILY STORE CONFIRMATION MODAL */}
       {syncTarget && (
         <div
-          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-3 sm:p-4"
           onClick={() => !isMutating && setSyncTarget(null)}
         >
           <div
             className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-emerald-200 overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950 text-white flex items-center justify-between">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 bg-gradient-to-r from-slate-950 via-emerald-950 to-teal-950 text-white flex items-center justify-between">
               <div className="flex items-center gap-2 font-black text-sm">
-                <ArrowRightLeft size={16} className="text-emerald-300" />
+                <ArrowRightLeft size={16} className="text-emerald-300 shrink-0" />
                 <span>Sync Summary → Daily Store</span>
               </div>
               <button
@@ -709,10 +898,12 @@ export default function SummarySavedTab({
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs text-slate-700">
+            <div className="p-4 sm:p-5 space-y-4 text-xs text-slate-700">
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                <p className="font-black text-slate-900">{syncTarget.manifest_name}</p>
-                <p className="text-slate-600">
+                <p className="font-black text-slate-900 break-words [overflow-wrap:anywhere]">
+                  {syncTarget.manifest_name}
+                </p>
+                <p className="text-slate-600 leading-relaxed">
                   Will push <strong>{syncTarget.daily_breakdown.length}</strong> day record(s) (
                   {formatDateDMY(syncTarget.period_from)} → {formatDateDMY(syncTarget.period_to)})
                   into <strong>Daily Store</strong>.
@@ -754,7 +945,7 @@ export default function SummarySavedTab({
                   type="checkbox"
                   checked={syncReplaceExisting}
                   onChange={(e) => setSyncReplaceExisting(e.target.checked)}
-                  className="mt-0.5 accent-amber-600"
+                  className="mt-0.5 accent-amber-600 shrink-0"
                 />
                 <span>
                   Replace existing Daily Store records on matching dates (uncheck to only fill
@@ -762,12 +953,12 @@ export default function SummarySavedTab({
                 </span>
               </label>
 
-              <div className="flex justify-end gap-2 pt-1">
+              <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-1">
                 <button
                   type="button"
                   disabled={isMutating}
                   onClick={() => setSyncTarget(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white font-bold cursor-pointer"
+                  className="w-full sm:w-auto px-4 py-2 rounded-xl border border-slate-300 bg-white font-bold cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -775,7 +966,7 @@ export default function SummarySavedTab({
                   type="button"
                   disabled={isMutating}
                   onClick={handleExecuteSyncToDaily}
-                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  className="w-full sm:w-auto px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   {isMutating && <Loader2 size={14} className="animate-spin" />}
                   <span>{isMutating ? 'Syncing...' : 'Confirm & Sync Now'}</span>
@@ -789,16 +980,16 @@ export default function SummarySavedTab({
       {/* DELETE CONFIRMATION MODAL */}
       {deleteConfirm && (
         <div
-          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-3 sm:p-4"
           onClick={() => !isMutating && setDeleteConfirm(null)}
         >
           <div
             className="bg-white w-full max-w-sm rounded-2xl shadow-2xl border border-rose-200 overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 flex items-center justify-between">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 bg-rose-50 border-b border-rose-200 flex items-center justify-between">
               <span className="font-black text-rose-900 text-sm inline-flex items-center gap-1.5">
-                <AlertTriangle size={16} />
+                <AlertTriangle size={16} className="shrink-0" />
                 Confirm Delete
               </span>
               <button
@@ -810,22 +1001,23 @@ export default function SummarySavedTab({
                 <X size={15} />
               </button>
             </div>
-            <div className="p-5 space-y-4 text-xs text-slate-700">
-              <p>
-                Permanently delete{' '}
+            <div className="p-4 sm:p-5 space-y-4 text-xs text-slate-700">
+              <p className="leading-relaxed">
+                Move{' '}
                 <strong>
                   {deleteConfirm.mode === 'all_filtered'
                     ? `ALL ${deleteConfirm.count} filtered`
                     : `${deleteConfirm.count} selected`}
                 </strong>{' '}
-                Summary Store record(s)? (Already synced Daily Store records will not be affected.)
+                Summary Store record(s) to Deleted Archive? (Already synced Daily Store records will
+                not be affected.)
               </p>
-              <div className="flex justify-end gap-2">
+              <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
                 <button
                   type="button"
                   disabled={isMutating}
                   onClick={() => setDeleteConfirm(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white font-bold cursor-pointer"
+                  className="w-full sm:w-auto px-4 py-2 rounded-xl border border-slate-300 bg-white font-bold cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -833,9 +1025,9 @@ export default function SummarySavedTab({
                   type="button"
                   disabled={isMutating}
                   onClick={handleExecuteDelete}
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black disabled:opacity-50 cursor-pointer"
+                  className="w-full sm:w-auto px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black disabled:opacity-50 cursor-pointer"
                 >
-                  {isMutating ? 'Deleting...' : 'Yes, Delete'}
+                  {isMutating ? 'Deleting...' : 'Yes, Move to Archive'}
                 </button>
               </div>
             </div>

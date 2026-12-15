@@ -94,7 +94,6 @@ function parseProgressCounts(
   return null;
 }
 
-/** Sync latest GDT Distribution Progress back into master `manifests` table for all dashboards & reports */
 async function syncProgressToMasterManifest(
   supabase: ReturnType<typeof getGdtAdminSupabase>,
   manifestId: string | null | undefined,
@@ -119,7 +118,7 @@ async function syncProgressToMasterManifest(
       })
       .eq('id', manifestId);
   } catch {
-    // Non-blocking: never fail GDT V2 ingest if master manifest sync hits a transient error
+    // Non-blocking
   }
 }
 
@@ -144,7 +143,7 @@ async function loadEngineContext(supabase: ReturnType<typeof getGdtAdminSupabase
         'id, title, portal_site_id, portal_manifest_name, camp_id, distribution_point_id, manifest_type, hh_calc_mode, source_daily_report_name'
       )
       .is('deleted_at', null)
-      .limit(1200),
+      .limit(1500),
     supabase
       .from('manifest_items')
       .select('manifest_id, product_id, report_column_header, qty_per_hh')
@@ -200,6 +199,35 @@ async function loadEngineContext(supabase: ReturnType<typeof getGdtAdminSupabase
   };
 }
 
+function buildGridFromLiveResultRow(lr: any): string[][] {
+  const rawReportName = String(lr.report_name || 'GDT Live Report').trim();
+  const rawManifestName = String(lr.manifest_name || 'Summary Report (Direct)').trim();
+  const headersArr: string[] = Array.isArray(lr.headers)
+    ? lr.headers.map((h: any) => String(h ?? '').trim())
+    : [];
+  const rowsArr: string[][] = Array.isArray(lr.rows)
+    ? lr.rows.map((r: any) =>
+        Array.isArray(r) ? r.map((c: any) => String(c ?? '').trim()) : []
+      )
+    : [];
+
+  const grid: string[][] = [[rawReportName]];
+  if (rawManifestName && rawManifestName !== 'Summary Report (Direct)') {
+    grid.push(['Manifest Name', rawManifestName]);
+  }
+  if (lr.end_date && lr.end_date !== lr.begin_date) {
+    grid.push(['Begin Date', String(lr.begin_date || '')]);
+    grid.push(['End Date', String(lr.end_date || '')]);
+  } else if (lr.begin_date) {
+    grid.push(['Date', String(lr.begin_date || '')]);
+  }
+  if (headersArr.length > 0) {
+    grid.push(headersArr);
+    for (const r of rowsArr) grid.push(r);
+  }
+  return grid;
+}
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await resolveWarehouseAuth(req);
@@ -211,6 +239,206 @@ export async function GET(req: NextRequest) {
     }
 
     const supabase = getGdtAdminSupabase();
+
+    // A. Visual Cube Studio: Browse already-saved Live Scans / V2 Store Grids (works offline!)
+    const mode = (req.nextUrl.searchParams.get('mode') || '').trim().toLowerCase();
+    if (mode === 'studio_samples') {
+      const siteIdFilter = (req.nextUrl.searchParams.get('siteId') || 'ALL').trim();
+      const search = (req.nextUrl.searchParams.get('search') || '').trim().toLowerCase();
+
+      const [{ data: sites }, { data: liveRows }, { data: dailyRows }, { data: summaryRows }] =
+        await Promise.all([
+          supabase.from('gdt_sites').select('id, site_name'),
+          supabase
+            .from('gdt_live_results')
+            .select(
+              'id, site_id, report_name, manifest_name, begin_date, end_date, headers, rows, total_rows, updated_at, created_at'
+            )
+            .order('updated_at', { ascending: false })
+            .limit(120),
+          supabase
+            .from('gdt_v2_daily_store')
+            .select(
+              'id, portal_site_id, report_name, manifest_name, report_date, raw_grid, updated_at'
+            )
+            .not('raw_grid', 'is', null)
+            .order('updated_at', { ascending: false })
+            .limit(120),
+          supabase
+            .from('gdt_v2_summary_store')
+            .select(
+              'id, portal_site_id, report_name, manifest_name, period_from, period_to, raw_tables, updated_at'
+            )
+            .not('raw_tables', 'is', null)
+            .order('updated_at', { ascending: false })
+            .limit(80),
+        ]);
+
+      const siteNameMap = new Map<string, string>();
+      for (const s of sites || []) siteNameMap.set(String(s.id), s.site_name);
+
+      const samples: any[] = [];
+
+      for (const lr of liveRows || []) {
+        const hdrs = Array.isArray(lr.headers) ? lr.headers : [];
+        if (hdrs.length === 0) continue;
+        if (siteIdFilter !== 'ALL' && String(lr.site_id || '') !== siteIdFilter) continue;
+        samples.push({
+          id: `live::${lr.id}`,
+          source: 'LIVE_SCAN',
+          site_id: lr.site_id || null,
+          site_name: lr.site_id ? siteNameMap.get(String(lr.site_id)) || 'GDT Portal' : 'GDT Portal',
+          report_name: lr.report_name || 'GDT Live Report',
+          manifest_name: lr.manifest_name || 'Summary Report (Direct)',
+          date_label:
+            lr.end_date && lr.end_date !== lr.begin_date
+              ? `${lr.begin_date} → ${lr.end_date}`
+              : lr.begin_date || '-',
+          headers_preview: hdrs.slice(0, 8),
+          row_count: Array.isArray(lr.rows) ? lr.rows.length : 0,
+          updated_at: lr.updated_at || lr.created_at,
+          grid: buildGridFromLiveResultRow(lr),
+        });
+      }
+
+      for (const dr of dailyRows || []) {
+        const rg = dr.raw_grid;
+        if (!rg || !Array.isArray(rg.headers) || rg.headers.length === 0) continue;
+        if (siteIdFilter !== 'ALL' && String(dr.portal_site_id || '') !== siteIdFilter) continue;
+
+        const grid: string[][] = [
+          [String(dr.report_name || 'Daily Report')],
+          ['Manifest Name', String(dr.manifest_name || '')],
+          ['Date', String(dr.report_date || '')],
+          rg.headers.map((h: any) => String(h ?? '')),
+          ...(Array.isArray(rg.rows)
+            ? rg.rows.map((r: any) => (Array.isArray(r) ? r.map((c: any) => String(c ?? '')) : []))
+            : []),
+        ];
+        if (Array.isArray(rg.totalRow) && rg.totalRow.length > 0) {
+          grid.push(rg.totalRow.map((c: any) => String(c ?? '')));
+        }
+
+        samples.push({
+          id: `daily::${dr.id}`,
+          source: 'DAILY_STORE',
+          site_id: dr.portal_site_id || null,
+          site_name: dr.portal_site_id
+            ? siteNameMap.get(String(dr.portal_site_id)) || 'GDT V2'
+            : 'GDT V2',
+          report_name: dr.report_name || 'Daily Report',
+          manifest_name: dr.manifest_name || '',
+          date_label: dr.report_date || '-',
+          headers_preview: rg.headers.slice(0, 8),
+          row_count: Array.isArray(rg.rows) ? rg.rows.length : 0,
+          updated_at: dr.updated_at,
+          grid,
+        });
+      }
+
+      for (const sr of summaryRows || []) {
+        const tables = Array.isArray(sr.raw_tables) ? sr.raw_tables : [];
+        const mainT = tables.find((t: any) => Array.isArray(t?.headers) && t.headers.length > 0);
+        if (!mainT) continue;
+        if (siteIdFilter !== 'ALL' && String(sr.portal_site_id || '') !== siteIdFilter) continue;
+
+        const grid: string[][] = [
+          [String(sr.report_name || 'Summary Report')],
+          ['Manifest Name', String(sr.manifest_name || '')],
+          ['Begin Date', String(sr.period_from || '')],
+          ['End Date', String(sr.period_to || '')],
+          mainT.headers.map((h: any) => String(h ?? '')),
+          ...(Array.isArray(mainT.rows)
+            ? mainT.rows.map((r: any) =>
+                Array.isArray(r) ? r.map((c: any) => String(c ?? '')) : []
+              )
+            : []),
+        ];
+        if (Array.isArray(mainT.totalRow) && mainT.totalRow.length > 0) {
+          grid.push(mainT.totalRow.map((c: any) => String(c ?? '')));
+        }
+
+        samples.push({
+          id: `summary::${sr.id}`,
+          source: 'SUMMARY_STORE',
+          site_id: sr.portal_site_id || null,
+          site_name: sr.portal_site_id
+            ? siteNameMap.get(String(sr.portal_site_id)) || 'GDT V2'
+            : 'GDT V2',
+          report_name: sr.report_name || 'Summary Report',
+          manifest_name: sr.manifest_name || '',
+          date_label: `${sr.period_from || '-'} → ${sr.period_to || '-'}`,
+          headers_preview: mainT.headers.slice(0, 8),
+          row_count: Array.isArray(mainT.rows) ? mainT.rows.length : 0,
+          updated_at: sr.updated_at,
+          grid,
+        });
+      }
+
+      let filtered = samples;
+      if (search) {
+        filtered = samples.filter(
+          (s) =>
+            String(s.manifest_name || '').toLowerCase().includes(search) ||
+            String(s.report_name || '').toLowerCase().includes(search) ||
+            String(s.site_name || '').toLowerCase().includes(search) ||
+            String(s.date_label || '').toLowerCase().includes(search)
+        );
+      }
+
+      filtered.sort((a, b) =>
+        String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
+      );
+
+      return NextResponse.json(
+        { ok: true, samples: filtered.slice(0, 120) },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
+
+    // B. Visual Cube Studio: Poll a live Quick-View Sample Job and return its parsed grid
+    const sampleJobId = (req.nextUrl.searchParams.get('sampleJobId') || '').trim();
+    if (sampleJobId) {
+      const { data: job, error: jErr } = await supabase
+        .from('gdt_jobs')
+        .select('id, site_id, job_type, status, claimed_by_worker, logs, error_message, updated_at')
+        .eq('id', sampleJobId)
+        .maybeSingle();
+
+      if (jErr || !job) {
+        return NextResponse.json({ error: 'Sample worker job not found.' }, { status: 404 });
+      }
+
+      let sampleResult: any = null;
+      if (job.status === 'done') {
+        const { data: liveRows } = await supabase
+          .from('gdt_live_results')
+          .select('*')
+          .eq('job_id', sampleJobId)
+          .order('created_at', { ascending: false })
+          .limit(5);
+
+        const chosen = (liveRows || []).find(
+          (r: any) => Array.isArray(r.headers) && r.headers.length > 0
+        );
+        if (chosen) {
+          sampleResult = {
+            report_name: chosen.report_name,
+            manifest_name: chosen.manifest_name,
+            begin_date: chosen.begin_date,
+            end_date: chosen.end_date,
+            grid: buildGridFromLiveResultRow(chosen),
+          };
+        }
+      }
+
+      return NextResponse.json(
+        { ok: true, job, sample_result: sampleResult },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
+
+    // C. Poll Multiple Active Jobs (Multi-Portal LPG -> NFI or Bulk Refresh)
     const jobIdsParam = (req.nextUrl.searchParams.get('jobIds') || '').trim();
     if (jobIdsParam) {
       const ids = jobIdsParam
@@ -231,6 +459,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    // D. Poll Single Job
     const jobId = (req.nextUrl.searchParams.get('jobId') || '').trim();
     if (!jobId) {
       return NextResponse.json({ error: 'Job ID is required.' }, { status: 400 });
@@ -274,9 +503,8 @@ export async function POST(req: NextRequest) {
     const nowIso = new Date().toISOString();
     const actorLabel = auth.userEmail || auth.userName || 'System';
 
-    // 1. QUEUE A LIVE WORKER EXTRACTION JOB (TEST OR FINAL)
+    // 1. QUEUE LIVE WORKER EXTRACTION JOB(S) — SUPPORTS SINGLE PORTAL OR SEQUENTIAL MULTI-PORTAL (LPG -> NFI)
     if (action === 'trigger_extract') {
-      const siteId = String(payload?.site_id || '').trim();
       const beginDate = String(payload?.begin_date || '').trim() || getTodayGmt6();
       const endDate = payload?.end_date ? String(payload.end_date).trim() : null;
       const targetWorkerId =
@@ -286,10 +514,137 @@ export async function POST(req: NextRequest) {
       const recordStatus: RecordStatusV2 =
         String(payload?.record_status || 'TEST').toUpperCase() === 'FINAL' ? 'FINAL' : 'TEST';
 
-      const items: any[] = Array.isArray(payload?.items) ? payload.items : [];
-      if (!siteId || items.length === 0) {
+      let rawBatches: { site_id: string; items: any[] }[] = [];
+
+      if (Array.isArray(payload?.site_batches) && payload.site_batches.length > 0) {
+        rawBatches = payload.site_batches
+          .map((b: any) => ({
+            site_id: String(b?.site_id || '').trim(),
+            items: Array.isArray(b?.items) ? b.items : [],
+          }))
+          .filter((b: any) => b.site_id && b.items.length > 0);
+      } else {
+        const siteId = String(payload?.site_id || '').trim();
+        const items: any[] = Array.isArray(payload?.items) ? payload.items : [];
+        if (siteId && items.length > 0) {
+          rawBatches = [{ site_id: siteId, items }];
+        }
+      }
+
+      if (rawBatches.length === 0) {
         return NextResponse.json(
           { error: 'Please select a portal and at least one report/manifest item to extract.' },
+          { status: 400 }
+        );
+      }
+
+      // Sort batches by gdt_sites.sort_order so LPG always runs first, then NFI automatically!
+      const { data: sitesRows } = await supabase
+        .from('gdt_sites')
+        .select('id, site_name, sort_order')
+        .order('sort_order', { ascending: true });
+
+      const siteMetaById = new Map<string, { site_name: string; sort_order: number }>();
+      (sitesRows || []).forEach((s: any, idx: number) => {
+        siteMetaById.set(String(s.id), {
+          site_name: s.site_name || 'GDT Portal',
+          sort_order: Number(s.sort_order) || idx + 1,
+        });
+      });
+
+      rawBatches.sort(
+        (a, b) =>
+          (siteMetaById.get(a.site_id)?.sort_order ?? 999) -
+          (siteMetaById.get(b.site_id)?.sort_order ?? 999)
+      );
+
+      const createdJobs: any[] = [];
+      const baseMs = Date.now();
+
+      for (let i = 0; i < rawBatches.length; i++) {
+        const batch = rawBatches[i];
+        const siteName = siteMetaById.get(batch.site_id)?.site_name || 'GDT Portal';
+        const seqIso = new Date(baseMs + i * 20).toISOString();
+        const stepTag =
+          rawBatches.length > 1 ? ` (Portal ${i + 1}/${rawBatches.length}: ${siteName})` : '';
+
+        const { data: createdJob, error: insErr } = await supabase
+          .from('gdt_jobs')
+          .insert({
+            site_id: batch.site_id,
+            job_type: 'fetch_reports',
+            status: 'pending',
+            target_worker_id: targetWorkerId,
+            payload: {
+              items: batch.items,
+              begin_date: beginDate,
+              end_date: endDate,
+              download_pdf: Boolean(payload?.download_pdf),
+              download_word: Boolean(payload?.download_word),
+              download_excel: Boolean(payload?.download_excel),
+              include_status_hint: payload?.include_status_hint !== false,
+              show_browser: Boolean(payload?.show_browser),
+              quick_view: false,
+              gdt_v2_record_status: recordStatus,
+            },
+            logs: [
+              {
+                time: new Date().toLocaleTimeString('en-GB', {
+                  timeZone: 'Asia/Dhaka',
+                  hour12: false,
+                }),
+                message: `[GDT V2 - ${recordStatus}]${stepTag} Queued ${batch.items.length} report item(s) for extraction...`,
+              },
+            ],
+            created_at: seqIso,
+            updated_at: seqIso,
+          })
+          .select('id, site_id, status, logs')
+          .single();
+
+        if (insErr || !createdJob) {
+          throw insErr || new Error(`Failed to queue worker job for ${siteName}.`);
+        }
+
+        createdJobs.push({
+          ...createdJob,
+          site_name: siteName,
+          item_count: batch.items.length,
+        });
+      }
+
+      const totalItems = rawBatches.reduce((sum, b) => sum + b.items.length, 0);
+
+      return NextResponse.json({
+        ok: true,
+        job: createdJobs[0],
+        jobs: createdJobs,
+        record_status: recordStatus,
+        message:
+          createdJobs.length > 1
+            ? `Queued ${totalItems} report(s) sequentially across ${createdJobs.length} portals (${createdJobs
+                .map((j) => j.site_name)
+                .join(' → ')}) in ${recordStatus} mode.`
+            : `Queued ${totalItems} report(s) in ${recordStatus} mode.`,
+      });
+    }
+
+    // 1A. VISUAL CUBE STUDIO: TRIGGER 1-OFF QUICK-VIEW LIVE SAMPLE FETCH (NO DISK/V2 SAVE)
+    if (action === 'trigger_studio_sample') {
+      const siteId = String(payload?.site_id || '').trim();
+      const reportName = String(payload?.report_name || '').trim();
+      const manifestName = String(payload?.manifest_name || 'Summary Report (Direct)').trim();
+      const beginDate = String(payload?.begin_date || '').trim() || getTodayGmt6();
+      const endDate = payload?.end_date ? String(payload.end_date).trim() : null;
+      const isSummary = Boolean(payload?.is_summary) || manifestName === 'Summary Report (Direct)';
+      const targetWorkerId =
+        payload?.target_worker_id && payload.target_worker_id !== 'AUTO'
+          ? String(payload.target_worker_id).trim()
+          : null;
+
+      if (!siteId || !reportName) {
+        return NextResponse.json(
+          { error: 'Portal and GDT Report Template are required to fetch a live sample.' },
           { status: 400 }
         );
       }
@@ -302,16 +657,23 @@ export async function POST(req: NextRequest) {
           status: 'pending',
           target_worker_id: targetWorkerId,
           payload: {
-            items,
+            items: [
+              {
+                report_name: reportName,
+                manifest_name: manifestName,
+                date_mode: endDate && endDate !== beginDate ? 'range' : 'single',
+                read_mode: 'html',
+                is_summary: isSummary,
+              },
+            ],
             begin_date: beginDate,
             end_date: endDate,
-            download_pdf: Boolean(payload?.download_pdf),
-            download_word: Boolean(payload?.download_word),
-            download_excel: Boolean(payload?.download_excel),
-            include_status_hint: payload?.include_status_hint !== false,
+            download_pdf: false,
+            download_word: false,
+            download_excel: false,
+            include_status_hint: false,
             show_browser: Boolean(payload?.show_browser),
-            quick_view: false,
-            gdt_v2_record_status: recordStatus,
+            quick_view: true,
           },
           logs: [
             {
@@ -319,7 +681,7 @@ export async function POST(req: NextRequest) {
                 timeZone: 'Asia/Dhaka',
                 hour12: false,
               }),
-              message: `[GDT V2 - ${recordStatus}] Queued ${items.length} report item(s) for extraction...`,
+              message: `[Visual Cube Studio] Queued live sample fetch: ${reportName} → ${manifestName}...`,
             },
           ],
           created_at: nowIso,
@@ -329,14 +691,13 @@ export async function POST(req: NextRequest) {
         .single();
 
       if (insErr || !createdJob) {
-        throw insErr || new Error('Failed to queue worker job.');
+        throw insErr || new Error('Failed to queue Studio live sample fetch.');
       }
 
       return NextResponse.json({
         ok: true,
         job: createdJob,
-        record_status: recordStatus,
-        message: `Queued ${items.length} report(s) in ${recordStatus} mode.`,
+        message: 'Queued live sample fetch on office PC.',
       });
     }
 
@@ -372,19 +733,26 @@ export async function POST(req: NextRequest) {
             'id, title, portal_site_id, portal_manifest_name, camp_id, manifest_type, source_daily_report_name'
           )
           .is('deleted_at', null)
-          .limit(1200),
+          .limit(1500),
         supabase
           .from('gdt_report_catalog')
           .select('id, site_id, report_name, date_mode, read_mode'),
         supabase.from('manifest_types').select('name, default_source_daily_report'),
-        supabase.from('gdt_sites').select('id, site_name'),
+        supabase
+          .from('gdt_sites')
+          .select('id, site_name, sort_order')
+          .order('sort_order', { ascending: true }),
       ]);
 
       if (dErr) throw dErr;
 
       const manifestRefs = (allManifests || []) as any[];
       const siteNameById: Record<string, string> = {};
-      for (const s of sites || []) siteNameById[String(s.id)] = s.site_name;
+      const siteSortById: Record<string, number> = {};
+      (sites || []).forEach((s: any, idx: number) => {
+        siteNameById[String(s.id)] = s.site_name;
+        siteSortById[String(s.id)] = Number(s.sort_order) || idx + 1;
+      });
 
       const typeDefaultRepByLower: Record<string, string> = {};
       for (const mt of manifestTypes || []) {
@@ -495,7 +863,9 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      const batches = Object.values(batchMap);
+      const batches = Object.values(batchMap).sort(
+        (a, b) => (siteSortById[a.site_id] ?? 999) - (siteSortById[b.site_id] ?? 999)
+      );
       if (batches.length === 0) {
         return NextResponse.json(
           {
@@ -508,7 +878,9 @@ export async function POST(req: NextRequest) {
       }
 
       const createdJobs: any[] = [];
-      for (const b of batches) {
+      for (let idx = 0; idx < batches.length; idx++) {
+        const b = batches[idx];
+        const seqIso = new Date(Date.now() + idx * 20).toISOString();
         const { data: job, error: jErr } = await supabase
           .from('gdt_jobs')
           .insert({
@@ -537,8 +909,8 @@ export async function POST(req: NextRequest) {
                 message: `[GDT V2 Refresh - ${b.record_status}] Queued ${b.items.length} manifest(s) for ${b.report_date}...`,
               },
             ],
-            created_at: nowIso,
-            updated_at: nowIso,
+            created_at: seqIso,
+            updated_at: seqIso,
           })
           .select('id, site_id, status, logs')
           .single();
@@ -656,7 +1028,6 @@ export async function POST(req: NextRequest) {
             await supabase.from('gdt_v2_daily_store').insert(benPayload);
           }
 
-          // Auto-sync progress back to master `manifests` table
           await syncProgressToMasterManifest(
             supabase,
             matchedMan?.id,
@@ -674,30 +1045,7 @@ export async function POST(req: NextRequest) {
           continue;
         }
 
-        const headersArr: string[] = Array.isArray(lr.headers)
-          ? lr.headers.map((h: any) => String(h ?? '').trim())
-          : [];
-        const rowsArr: string[][] = Array.isArray(lr.rows)
-          ? lr.rows.map((r: any) =>
-              Array.isArray(r) ? r.map((c: any) => String(c ?? '').trim()) : []
-            )
-          : [];
-
-        const grid: string[][] = [[rawReportName]];
-        if (rawManifestName && rawManifestName !== 'Summary Report (Direct)') {
-          grid.push(['Manifest Name', rawManifestName]);
-        }
-        if (lr.end_date && lr.end_date !== lr.begin_date) {
-          grid.push(['Begin Date', String(lr.begin_date || '')]);
-          grid.push(['End Date', String(lr.end_date || '')]);
-        } else if (lr.begin_date) {
-          grid.push(['Date', String(lr.begin_date || '')]);
-        }
-        if (headersArr.length > 0) {
-          grid.push(headersArr);
-          for (const r of rowsArr) grid.push(r);
-        }
-
+        const grid = buildGridFromLiveResultRow(lr);
         const sheet = parseRawGridToSheetResult(grid, 'Live Scan', rawManifestName);
         const matchedTopManifest = matchMasterManifest(sheet.manifestName, ctx.manifests);
         const strategy = detectBestStrategy(sheet, ctx.strategies, forcedScope, matchedTopManifest);
@@ -709,7 +1057,6 @@ export async function POST(req: NextRequest) {
           products: ctx.products,
         });
 
-        // Auto-sync GDT Distribution Progress back to master `manifests` whenever captured
         await syncProgressToMasterManifest(
           supabase,
           execOut.manifestId || matchedTopManifest?.id,

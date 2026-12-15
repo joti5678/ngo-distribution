@@ -20,8 +20,10 @@ import {
   FileSpreadsheet,
   GitCompare,
   Loader2,
+  Menu,
   RefreshCw,
   Upload,
+  X,
 } from 'lucide-react';
 
 type V2TabKey = 'live' | 'upload' | 'daily' | 'summary' | 'reconcile';
@@ -98,6 +100,7 @@ export default function GdtV2WorkspacePage() {
   const [metaError, setMetaError] = useState<string>('');
   const [opComplete, setOpComplete] = useState<GdtOperationCompletePayload | null>(null);
   const [archiveOpen, setArchiveOpen] = useState<boolean>(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
 
   const fetchMeta = useCallback(async () => {
     setLoadingMeta(true);
@@ -150,166 +153,265 @@ export default function GdtV2WorkspacePage() {
   ).length;
 
   return (
-    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-12">
-      {/* Sporty Dark Header */}
-      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-4 md:px-6 py-3.5 sticky top-0 z-30 shadow-md">
-        <div className="max-w-[1660px] mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => window.history.back()}
-              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0 cursor-pointer"
-              title="Go Back"
-            >
-              <ArrowLeft size={18} />
-            </button>
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/25 border border-emerald-400/50 flex items-center justify-center text-emerald-300 shrink-0">
-              <Database size={20} />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-base sm:text-xl font-black tracking-tight truncate">
-                  GDT Live &amp; Report Engine V2
-                </h1>
-                <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shrink-0">
-                  Dynamic Beta
-                </span>
+    <div className="min-h-screen bg-slate-100/80 text-slate-800 pb-12 overflow-x-clip">
+      {/* Clean Responsive Header */}
+      <header className="bg-gradient-to-r from-slate-950 via-indigo-950 to-emerald-950 text-white border-b border-indigo-900/50 px-3 sm:px-5 py-3 md:sticky md:top-0 z-30 shadow-md">
+        <div className="max-w-[1660px] mx-auto space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 sm:min-w-[320px]">
+              <button
+                type="button"
+                onClick={() => window.history.back()}
+                className="p-1.5 sm:p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0 cursor-pointer"
+                title="Go Back"
+              >
+                <ArrowLeft size={16} />
+              </button>
+              <div className="hidden sm:flex w-9 h-9 rounded-xl bg-emerald-500/25 border border-emerald-400/50 items-center justify-center text-emerald-300 shrink-0">
+                <Database size={18} />
               </div>
-              <p className="text-[11px] text-indigo-200/85 font-semibold hidden md:block truncate">
-                Separate TEST/FINAL extraction, Bulk Uploader, 3-Way Reconciliation &amp; Deleted
-                Archive (GMT+6)
-              </p>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <h1 className="text-sm sm:text-lg font-black tracking-tight leading-snug">
+                    GDT Live &amp; Report Engine V2
+                  </h1>
+                  <span className="text-[9px] sm:text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shrink-0">
+                    Dynamic Beta
+                  </span>
+                </div>
+                <p className="text-[11px] text-indigo-200/80 font-semibold hidden md:block leading-snug mt-0.5">
+                  Separate TEST/FINAL extraction, Bulk Uploader, 3-Way Reconciliation &amp; Deleted
+                  Archive (GMT+6)
+                </p>
+              </div>
+            </div>
+
+            {/* Mobile Compact Controls (< lg) */}
+            <div className="flex lg:hidden items-center gap-1.5 shrink-0">
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-black px-2 py-1 rounded-full border ${
+                  onlineWorkerCount > 0
+                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                    : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                }`}
+                title={`Workers: ${onlineWorkerCount} Online`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    onlineWorkerCount > 0 ? 'bg-emerald-400' : 'bg-rose-400'
+                  }`}
+                />
+                <span>{onlineWorkerCount} PC</span>
+              </span>
+
+              <button
+                type="button"
+                onClick={fetchMeta}
+                disabled={loadingMeta}
+                className="p-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white disabled:opacity-50 cursor-pointer"
+                title="Refresh"
+              >
+                <RefreshCw size={14} className={loadingMeta ? 'animate-spin' : ''} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-[11px] font-black transition cursor-pointer ${
+                  mobileMenuOpen
+                    ? 'bg-amber-400 text-slate-950 border-amber-300'
+                    : 'bg-white/15 text-white border-white/20 hover:bg-white/25'
+                }`}
+                aria-expanded={mobileMenuOpen}
+                aria-label="Toggle Menu"
+              >
+                {mobileMenuOpen ? <X size={14} /> : <Menu size={14} />}
+                <span>Menu</span>
+              </button>
+            </div>
+
+            {/* Desktop Action Bar (lg+) */}
+            <div className="hidden lg:flex flex-wrap items-center gap-1.5 xl:gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 text-[11.5px] font-extrabold px-2.5 py-1.5 rounded-xl border whitespace-nowrap ${
+                  onlineWorkerCount > 0
+                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                    : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    onlineWorkerCount > 0 ? 'bg-emerald-400' : 'bg-rose-400'
+                  }`}
+                />
+                <span>Workers: {onlineWorkerCount} Online</span>
+              </span>
+
+              <button
+                type="button"
+                onClick={() => setArchiveOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-100 text-[11.5px] font-extrabold whitespace-nowrap cursor-pointer"
+                title="View or restore deleted Daily & Summary records"
+              >
+                <Archive size={13} />
+                <span>Archive ({meta?.counts.archive_total ?? 0})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={fetchMeta}
+                disabled={loadingMeta}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-[11.5px] font-extrabold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw size={13} className={loadingMeta ? 'animate-spin' : ''} />
+                <span>Refresh</span>
+              </button>
+
+              <Link
+                href="/automation/gdt-studio"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11.5px] font-black shadow-xs whitespace-nowrap"
+              >
+                <Boxes size={13} />
+                <span>Visual Cube Studio ({meta?.strategies.length || 0})</span>
+              </Link>
+
+              <Link
+                href="/automation/dp-manifests"
+                className="px-2.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-white text-[11.5px] font-bold whitespace-nowrap"
+              >
+                DP Manifests
+              </Link>
+
+              <Link
+                href="/automation/gdt-live"
+                className="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-[11.5px] font-bold whitespace-nowrap"
+              >
+                Legacy GDT Live
+              </Link>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`text-xs font-extrabold px-3 py-1.5 rounded-full border ${
-                onlineWorkerCount > 0
-                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
-                  : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
-              }`}
-            >
-              Workers: {onlineWorkerCount} Online
-            </span>
-            <button
-              type="button"
-              onClick={() => setArchiveOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-100 text-xs font-extrabold cursor-pointer"
-              title="View or restore deleted Daily & Summary records"
-            >
-              <Archive size={13} />
-              <span>Archive ({meta?.counts.archive_total ?? 0})</span>
-            </button>
-            <button
-              type="button"
-              onClick={fetchMeta}
-              disabled={loadingMeta}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-extrabold disabled:opacity-50 cursor-pointer"
-            >
-              <RefreshCw size={13} className={loadingMeta ? 'animate-spin' : ''} />
-              <span>Refresh</span>
-            </button>
-            <Link
-              href="/automation/gdt-studio"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black shadow-xs"
-            >
-              <Boxes size={14} />
-              <span>Visual Cube Studio ({meta?.strategies.length || 0})</span>
-            </Link>
-            <Link
-              href="/automation/dp-manifests"
-              className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-white text-xs font-bold"
-            >
-              DP Manifests
-            </Link>
-            <Link
-              href="/automation/gdt-live"
-              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold"
-            >
-              Legacy GDT Live
-            </Link>
-          </div>
+          {/* Mobile Collapsible Quick Links Drawer */}
+          {mobileMenuOpen && (
+            <div className="lg:hidden pt-2.5 border-t border-white/15 grid grid-cols-2 gap-2 text-xs">
+              <Link
+                href="/automation/gdt-studio"
+                onClick={() => setMobileMenuOpen(false)}
+                className="col-span-2 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black shadow-xs"
+              >
+                <Boxes size={14} />
+                <span>Visual Cube Studio ({meta?.strategies.length || 0})</span>
+              </Link>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setArchiveOpen(true);
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl bg-rose-500/25 border border-rose-400/40 text-rose-100 font-extrabold cursor-pointer"
+              >
+                <Archive size={13} />
+                <span>Archive ({meta?.counts.archive_total ?? 0})</span>
+              </button>
+
+              <Link
+                href="/automation/dp-manifests"
+                onClick={() => setMobileMenuOpen(false)}
+                className="inline-flex items-center justify-center px-2.5 py-2 rounded-xl bg-white/15 border border-white/20 text-white font-bold text-center"
+              >
+                DP Manifests
+              </Link>
+
+              <Link
+                href="/automation/gdt-live"
+                onClick={() => setMobileMenuOpen(false)}
+                className="col-span-2 inline-flex items-center justify-center px-2.5 py-2 rounded-xl bg-indigo-600 text-white font-bold text-center"
+              >
+                Legacy GDT Live
+              </Link>
+            </div>
+          )}
         </div>
       </header>
 
-      <div className="max-w-[1660px] mx-auto p-3.5 sm:p-5 space-y-4">
+      <div className="max-w-[1660px] mx-auto px-2.5 py-3 sm:p-5 space-y-3.5 sm:space-y-4">
         {metaError && (
-          <div className="px-4 py-3 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between">
-            <span>⚠️ {metaError}</span>
+          <div className="px-3.5 py-3 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+            <span className="break-words">⚠️ {metaError}</span>
             <button
               type="button"
               onClick={fetchMeta}
-              className="px-3 py-1 rounded-lg bg-rose-600 text-white font-black cursor-pointer"
+              className="px-3 py-1 rounded-lg bg-rose-600 text-white font-black cursor-pointer shrink-0"
             >
               Retry
             </button>
           </div>
         )}
 
-        {/* 5 Clean Workspace Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-slate-300 pb-2.5">
+        {/* 5 Clean Responsive Workspace Tabs */}
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 sm:gap-2 border-b border-slate-300 pb-2.5">
           <button
             type="button"
             onClick={() => handleOpenTab('live')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-black transition inline-flex items-center gap-2 cursor-pointer ${
+            className={`px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-sm font-black transition flex items-center justify-center sm:justify-start gap-1.5 text-center leading-tight cursor-pointer ${
               activeTab === 'live'
                 ? 'bg-slate-900 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <CloudDownload size={15} />
+            <CloudDownload size={14} className="shrink-0" />
             <span>1. Live Extract</span>
           </button>
 
           <button
             type="button"
             onClick={() => handleOpenTab('upload')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-black transition inline-flex items-center gap-2 cursor-pointer ${
+            className={`px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-sm font-black transition flex items-center justify-center sm:justify-start gap-1.5 text-center leading-tight cursor-pointer ${
               activeTab === 'upload'
                 ? 'bg-indigo-600 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <Upload size={15} />
-            <span>2. Bulk File Uploader</span>
+            <Upload size={14} className="shrink-0" />
+            <span>2. Bulk Uploader</span>
           </button>
 
           <button
             type="button"
             onClick={() => handleOpenTab('daily')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-black transition inline-flex items-center gap-2 cursor-pointer ${
+            className={`px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-sm font-black transition flex flex-wrap items-center justify-center sm:justify-start gap-1.5 text-center leading-tight cursor-pointer ${
               activeTab === 'daily'
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <Database size={15} />
-            <span>3. Daily Saved Store</span>
+            <Database size={14} className="shrink-0" />
+            <span>3. Daily Store</span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[11px] ${
+              className={`px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] ${
                 activeTab === 'daily'
                   ? 'bg-white/20 text-white'
                   : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
               }`}
             >
-              Today: {meta?.counts.daily_today ?? 0} • All: {meta?.counts.daily_total ?? 0}
+              {meta?.counts.daily_today ?? 0}/{meta?.counts.daily_total ?? 0}
             </span>
           </button>
 
           <button
             type="button"
             onClick={() => handleOpenTab('summary')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-black transition inline-flex items-center gap-2 cursor-pointer ${
+            className={`px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-sm font-black transition flex flex-wrap items-center justify-center sm:justify-start gap-1.5 text-center leading-tight cursor-pointer ${
               activeTab === 'summary'
                 ? 'bg-violet-600 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <FileSpreadsheet size={15} />
+            <FileSpreadsheet size={14} className="shrink-0" />
             <span>4. Summary Store</span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[11px] ${
+              className={`px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] ${
                 activeTab === 'summary'
                   ? 'bg-white/20 text-white'
                   : 'bg-violet-50 text-violet-800 border border-violet-200'
@@ -322,20 +424,20 @@ export default function GdtV2WorkspacePage() {
           <button
             type="button"
             onClick={() => handleOpenTab('reconcile')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-black transition inline-flex items-center gap-2 cursor-pointer ${
+            className={`col-span-2 sm:col-span-1 px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-sm font-black transition flex items-center justify-center sm:justify-start gap-1.5 text-center leading-tight cursor-pointer ${
               activeTab === 'reconcile'
                 ? 'bg-cyan-700 text-white shadow-sm'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <GitCompare size={15} />
+            <GitCompare size={14} className="shrink-0" />
             <span>5. 3-Way Reconciliation</span>
           </button>
         </div>
 
         {/* Workspace Content */}
         {loadingMeta && !meta ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-14 text-center flex flex-col items-center gap-2 text-slate-500">
+          <div className="bg-white rounded-2xl border border-slate-200 p-10 sm:p-14 text-center flex flex-col items-center gap-2 text-slate-500">
             <Loader2 size={26} className="animate-spin text-indigo-600" />
             <span className="text-xs font-black uppercase tracking-wider">
               Initializing lightweight GDT V2 workspace...
@@ -386,6 +488,8 @@ export default function GdtV2WorkspacePage() {
             {mountedTabs.summary && (
               <div className={activeTab === 'summary' ? 'block' : 'hidden'}>
                 <SummarySavedTab
+                  todayGmt6={meta.today_gmt6}
+                  yesterdayGmt6={meta.yesterday_gmt6}
                   dps={meta.distribution_points}
                   onOperationComplete={setOpComplete}
                   onCountsChanged={fetchMeta}
@@ -398,6 +502,7 @@ export default function GdtV2WorkspacePage() {
               <div className={activeTab === 'reconcile' ? 'block' : 'hidden'}>
                 <ReconciliationTab
                   todayGmt6={meta.today_gmt6}
+                  yesterdayGmt6={meta.yesterday_gmt6}
                   dps={meta.distribution_points}
                 />
               </div>
