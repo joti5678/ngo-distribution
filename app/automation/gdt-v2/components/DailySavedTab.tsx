@@ -13,6 +13,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Download,
   Eye,
   FolderTree,
   Layers,
@@ -22,6 +24,7 @@ import {
   Pencil,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Table2,
@@ -75,6 +78,7 @@ interface BeneficiaryStatusObj {
   pending_delivery?: number;
   pending?: number;
   verified?: number;
+  verified_not_delivered?: number;
   pending_verification?: number;
   not_delivered?: number;
   absent?: number;
@@ -134,6 +138,7 @@ interface DailySavedTabProps {
 }
 
 type GroupViewMode = 'by_dp' | 'by_type' | 'flat';
+type ZeroFilterMode = 'ALL' | 'NON_ZERO' | 'ZERO_ONLY';
 
 const CATEGORY_TABS = [
   { key: 'ALL', label: 'All Types' },
@@ -214,6 +219,47 @@ function formatDateDMY(iso?: string | null): string {
   return y && m && d ? `${d}/${m}/${y}` : clean;
 }
 
+function formatSyncedGmt6(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    return (
+      dt.toLocaleString('en-GB', {
+        timeZone: 'Asia/Dhaka',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }) + ' (GMT+6)'
+    );
+  } catch {
+    return iso;
+  }
+}
+
+function formatRelativeAge(
+  iso?: string | null,
+  nowMs?: number
+): { label: string; tone: 'fresh' | 'today' | 'older' } | null {
+  if (!iso) return null;
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return null;
+  const diffSec = Math.max(0, Math.floor(((nowMs || Date.now()) - ts) / 1000));
+
+  if (diffSec < 60) return { label: 'Just now', tone: 'fresh' };
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return { label: `${diffMin}m ago`, tone: 'fresh' };
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return { label: `${diffHr}h ago`, tone: 'today' };
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return { label: `${diffDay}d ago`, tone: 'older' };
+  const diffMo = Math.floor(diffDay / 30);
+  return { label: `${diffMo}mo ago`, tone: 'older' };
+}
+
 function parseProgressSummary(bs?: BeneficiaryStatusObj | null): {
   delivered: number;
   pending: number;
@@ -229,20 +275,31 @@ function parseProgressSummary(bs?: BeneficiaryStatusObj | null): {
     return Number.isFinite(n) && n >= 0 ? n : 0;
   };
 
-  const delivered = toNum(bs.delivered ?? bs.Delivered);
-  const pending = toNum(
+  let delivered = toNum(bs.delivered ?? bs.Delivered);
+  let pending = toNum(
     bs.pending_delivery ?? bs['Pending Delivery'] ?? bs.pending ?? bs.Pending
   );
-  const verified = toNum(bs.verified ?? bs.Verified);
-  const explicitTotal = toNum(bs.total ?? bs.total_beneficiaries ?? bs.Total);
+  let verified = toNum(
+    bs.verified ??
+      bs.Verified ??
+      bs.verified_not_delivered ??
+      bs['Verified (Not Delivered)'] ??
+      bs['Verified Not Delivered'] ??
+      bs.verified_count
+  );
+  let explicitTotal = toNum(bs.total ?? bs.total_beneficiaries ?? bs.Total);
 
   const knownKeys = new Set([
     'delivered',
     'pending_delivery',
     'pending',
     'verified',
+    'verified_not_delivered',
+    'verified_(not_delivered)',
+    'verified_count',
     'total',
     'total_beneficiaries',
+    'grand_total',
     'updated_at',
     'synced_at',
     'source',
@@ -250,8 +307,19 @@ function parseProgressSummary(bs?: BeneficiaryStatusObj | null): {
 
   const extras: { label: string; count: number }[] = [];
   for (const [k, v] of Object.entries(bs)) {
-    const lower = k.toLowerCase().replace(/\s+/g, '_');
+    const lower = k.trim().toLowerCase().replace(/\s+/g, '_');
     if (knownKeys.has(lower)) continue;
+
+    if (
+      verified === 0 &&
+      lower.startsWith('verified') &&
+      !lower.includes('unverified') &&
+      !lower.includes('not_verified')
+    ) {
+      verified = toNum(v);
+      continue;
+    }
+
     if (typeof v === 'number' && v > 0) {
       extras.push({
         label: k.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
@@ -263,10 +331,23 @@ function parseProgressSummary(bs?: BeneficiaryStatusObj | null): {
   const extraSum = extras.reduce((s, e) => s + e.count, 0);
   const computedTotal =
     explicitTotal > 0 ? explicitTotal : delivered + pending + verified + extraSum;
-  if (computedTotal <= 0) return null;
+  if (computedTotal <= 0 && verified <= 0) return null;
 
-  const pct = Math.min(100, Math.round((delivered / computedTotal) * 100));
+  const denom = Math.max(1, computedTotal);
+  const pct = Math.min(100, Math.round((delivered / denom) * 100));
   return { delivered, pending, verified, total: computedTotal, pct, extras };
+}
+
+function isZeroOrBlankRecord(rec: DailyRecordRow): boolean {
+  const qty = Number(rec.total_qty) || 0;
+  const hh = Number(rec.total_hh) || 0;
+  if (qty > 0 || hh > 0) return false;
+  const items = Array.isArray(rec.item_lines) ? rec.item_lines : [];
+  return items.every((it) => (Number(it.qty) || 0) === 0 && (Number(it.item_hh) || 0) === 0);
+}
+
+function getRecordVerifiedCount(rec: DailyRecordRow): number {
+  return parseProgressSummary(rec.beneficiary_status)?.verified || 0;
 }
 
 export default function DailySavedTab({
@@ -278,7 +359,6 @@ export default function DailySavedTab({
   onOperationComplete,
   onCountsChanged,
 }: DailySavedTabProps) {
-  // Default: Single Day selection (fromDate auto-syncs to toDate), with Date Range toggle
   const [dateMode, setDateMode] = useState<'single' | 'range'>('single');
   const [fromDate, setFromDate] = useState<string>(todayGmt6);
   const [toDate, setToDate] = useState<string>(todayGmt6);
@@ -288,6 +368,10 @@ export default function DailySavedTab({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [dpFilter, setDpFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
+
+  // Smart Sub-Filters
+  const [zeroFilter, setZeroFilter] = useState<ZeroFilterMode>('ALL');
+  const [onlyVerifiedAlert, setOnlyVerifiedAlert] = useState<boolean>(false);
 
   const [groupViewMode, setGroupViewMode] = useState<GroupViewMode>('by_dp');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -300,8 +384,20 @@ export default function DailySavedTab({
   const [isMutating, setIsMutating] = useState<boolean>(false);
   const [inlineError, setInlineError] = useState<string>('');
 
-  // Live Refresh State
+  // Live relative-time ticker (refreshes "5m ago" badges every 60 seconds)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 60000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Live Refresh State + File Re-Download Options (Excel / PDF / Word — overwrites old PC & Cloud copy)
   const [refreshTargetWorker, setRefreshTargetWorker] = useState<string>('AUTO');
+  const [refreshDownloadExcel, setRefreshDownloadExcel] = useState<boolean>(false);
+  const [refreshDownloadPdf, setRefreshDownloadPdf] = useState<boolean>(false);
+  const [refreshDownloadWord, setRefreshDownloadWord] = useState<boolean>(false);
+  const [refreshShowBrowser, setRefreshShowBrowser] = useState<boolean>(false);
+
   const [refreshJobs, setRefreshJobs] = useState<RefreshBatchJob[]>([]);
   const [refreshSkippedWarnings, setRefreshSkippedWarnings] = useState<string[]>([]);
   const [isTriggeringRefresh, setIsTriggeringRefresh] = useState<boolean>(false);
@@ -319,7 +415,8 @@ export default function DailySavedTab({
     highlights: string[];
     warnings: string[];
     errors: string[];
-  }>({ savedDaily: 0, highlights: [], warnings: [], errors: [] });
+    savedFormats: string[];
+  }>({ savedDaily: 0, highlights: [], warnings: [], errors: [], savedFormats: [] });
 
   const [deleteConfirm, setDeleteConfirm] = useState<{
     mode: 'selected' | 'all_filtered';
@@ -396,6 +493,7 @@ export default function DailySavedTab({
       setRecords(data.records || []);
       setSelectedIds({});
       setHasLoadedOnce(true);
+      setNowMs(Date.now());
     } catch (err: any) {
       setInlineError(err?.message || 'Error loading daily records.');
     } finally {
@@ -440,6 +538,35 @@ export default function DailySavedTab({
     }
   };
 
+  const loadedStats = useMemo(() => {
+    let zeroCount = 0;
+    let nonZeroCount = 0;
+    let verifiedManifestCount = 0;
+    let verifiedTotalHh = 0;
+
+    for (const r of records) {
+      if (isZeroOrBlankRecord(r)) zeroCount++;
+      else nonZeroCount++;
+
+      const v = getRecordVerifiedCount(r);
+      if (v > 0) {
+        verifiedManifestCount++;
+        verifiedTotalHh += v;
+      }
+    }
+
+    return { zeroCount, nonZeroCount, verifiedManifestCount, verifiedTotalHh };
+  }, [records]);
+
+  const visibleRecords = useMemo(() => {
+    return records.filter((r) => {
+      if (zeroFilter === 'ZERO_ONLY' && !isZeroOrBlankRecord(r)) return false;
+      if (zeroFilter === 'NON_ZERO' && isZeroOrBlankRecord(r)) return false;
+      if (onlyVerifiedAlert && getRecordVerifiedCount(r) <= 0) return false;
+      return true;
+    });
+  }, [records, zeroFilter, onlyVerifiedAlert]);
+
   const recordGroups = useMemo(() => {
     if (groupViewMode === 'flat') return [];
     const byKey = new Map<string, { key: string; label: string; items: DailyRecordRow[] }>();
@@ -448,7 +575,7 @@ export default function DailySavedTab({
       const dpOrder = new Map<string, number>();
       dps.forEach((d, idx) => dpOrder.set(d.id, idx));
 
-      for (const r of records) {
+      for (const r of visibleRecords) {
         const key = r.distribution_point_id || '__UNASSIGNED_DP__';
         const label = r.distribution_point_id
           ? dpNameById(r.distribution_point_id)
@@ -465,7 +592,7 @@ export default function DailySavedTab({
       });
     }
 
-    for (const r of records) {
+    for (const r of visibleRecords) {
       const cleanType = (r.manifest_type || '').trim();
       const key = cleanType ? `TYPE::${cleanType.toLowerCase()}` : '__UNASSIGNED_TYPE__';
       const label = cleanType || 'Uncategorized Type';
@@ -479,23 +606,70 @@ export default function DailySavedTab({
       if (b.key === '__UNASSIGNED_TYPE__') return -1;
       return a.label.localeCompare(b.label);
     });
-  }, [records, groupViewMode, dps]);
+  }, [visibleRecords, groupViewMode, dps]);
 
   const checkedIds = useMemo(
-    () => records.filter((r) => selectedIds[r.id]).map((r) => r.id),
-    [records, selectedIds]
+    () => visibleRecords.filter((r) => selectedIds[r.id]).map((r) => r.id),
+    [visibleRecords, selectedIds]
   );
 
-  const allChecked = records.length > 0 && checkedIds.length === records.length;
+  const allChecked = visibleRecords.length > 0 && checkedIds.length === visibleRecords.length;
+
+  const visibleZeroRecords = useMemo(
+    () => visibleRecords.filter((r) => isZeroOrBlankRecord(r)),
+    [visibleRecords]
+  );
+  const visibleNonZeroRecords = useMemo(
+    () => visibleRecords.filter((r) => !isZeroOrBlankRecord(r)),
+    [visibleRecords]
+  );
+  const visibleVerifiedRecords = useMemo(
+    () => visibleRecords.filter((r) => getRecordVerifiedCount(r) > 0),
+    [visibleRecords]
+  );
+
+  const allVisibleZeroSelected =
+    visibleZeroRecords.length > 0 && visibleZeroRecords.every((r) => selectedIds[r.id]);
+  const anyVisibleZeroSelected = visibleZeroRecords.some((r) => selectedIds[r.id]);
 
   const toggleSelectAll = () => {
     if (allChecked) {
       setSelectedIds({});
     } else {
       const next: Record<string, boolean> = {};
-      for (const r of records) next[r.id] = true;
+      for (const r of visibleRecords) next[r.id] = true;
       setSelectedIds(next);
     }
+  };
+
+  const handleToggleZeroSelection = () => {
+    if (visibleZeroRecords.length === 0) return;
+    if (anyVisibleZeroSelected) {
+      setSelectedIds((prev) => {
+        const next = { ...prev };
+        for (const r of visibleZeroRecords) delete next[r.id];
+        return next;
+      });
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const r of visibleZeroRecords) next[r.id] = true;
+      setSelectedIds(next);
+    }
+  };
+
+  const handleSelectNonZeroOnly = () => {
+    if (visibleNonZeroRecords.length === 0) return;
+    const next: Record<string, boolean> = {};
+    for (const r of visibleNonZeroRecords) next[r.id] = true;
+    setSelectedIds(next);
+  };
+
+  const handleSelectVerifiedAlerts = () => {
+    const targets = records.filter((r) => getRecordVerifiedCount(r) > 0);
+    if (targets.length === 0) return;
+    const next: Record<string, boolean> = {};
+    for (const r of targets) next[r.id] = true;
+    setSelectedIds(next);
   };
 
   const toggleGroupCheckboxes = (items: DailyRecordRow[]) => {
@@ -630,6 +804,10 @@ export default function DailySavedTab({
           const workerNames = Array.from(
             new Set(mergedJobs.map((j) => j.claimed_by_worker).filter(Boolean))
           ).join(', ');
+          const fmtNote =
+            acc.savedFormats.length > 0
+              ? ` Re-downloaded & replaced ${acc.savedFormats.join(', ')} files on PC & Cloud.`
+              : '';
 
           onOperationComplete({
             status:
@@ -639,7 +817,7 @@ export default function DailySavedTab({
                 ? 'warning'
                 : 'success',
             title: 'Daily Store Live Refresh Completed!',
-            subtitle: `Re-scanned GDT portals across ${mergedJobs.length} job batch(es) and refreshed saved Daily Store records.`,
+            subtitle: `Re-scanned GDT portals across ${mergedJobs.length} job batch(es) and refreshed saved Daily Store records.${fmtNote}`,
             workerOrSource: workerNames ? `PC: ${workerNames}` : 'Daily Store Live Refresh',
             stats: [
               { label: 'Batches', value: mergedJobs.length, tone: 'slate' },
@@ -684,7 +862,11 @@ export default function DailySavedTab({
           payload: {
             daily_ids: refreshConfirm.ids,
             target_worker_id: refreshTargetWorker,
-            show_browser: false,
+            download_excel: refreshDownloadExcel,
+            download_pdf: refreshDownloadPdf,
+            download_word: refreshDownloadWord,
+            include_status_hint: true,
+            show_browser: refreshShowBrowser,
           },
         }),
       });
@@ -695,6 +877,11 @@ export default function DailySavedTab({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not queue live refresh.');
 
+      const chosenFormats: string[] = [];
+      if (refreshDownloadExcel) chosenFormats.push('Excel');
+      if (refreshDownloadPdf) chosenFormats.push('PDF');
+      if (refreshDownloadWord) chosenFormats.push('Word');
+
       ingestedRefreshJobsRef.current = new Set();
       refreshBatchCompletedRef.current = false;
       refreshSummaryAccRef.current = {
@@ -702,6 +889,7 @@ export default function DailySavedTab({
         highlights: [],
         warnings: [],
         errors: [],
+        savedFormats: chosenFormats,
       };
       setRefreshSkippedWarnings(Array.isArray(data.skipped_warnings) ? data.skipped_warnings : []);
       setRefreshJobs(Array.isArray(data.jobs) ? data.jobs : []);
@@ -752,15 +940,24 @@ export default function DailySavedTab({
     setIsMutating(true);
     try {
       const isAll = deleteConfirm.mode === 'all_filtered';
+      const hasClientSubFilter = zeroFilter !== 'ALL' || onlyVerifiedAlert;
       const effectiveTo = dateMode === 'single' ? fromDate : toDate;
+
+      const useExactIds = !isAll || hasClientSubFilter;
+      const targetIds = !isAll ? checkedIds : visibleRecords.map((r) => r.id);
+
       const res = await fetch('/api/automation/gdt-v2/records', {
         method: 'POST',
         headers: { ...buildAuthHeaders(), 'Content-Type': 'application/json' },
         cache: 'no-store',
         body: JSON.stringify({
-          action: isAll ? 'delete_all_filtered' : 'delete_selected',
-          payload: isAll
+          action: useExactIds ? 'delete_selected' : 'delete_all_filtered',
+          payload: useExactIds
             ? {
+                store: 'daily',
+                ids: targetIds,
+              }
+            : {
                 store: 'daily',
                 confirmed: true,
                 fromDate,
@@ -768,10 +965,6 @@ export default function DailySavedTab({
                 status: statusFilter,
                 category: categoryFilter,
                 dpId: dpFilter,
-              }
-            : {
-                store: 'daily',
-                ids: checkedIds,
               },
         }),
       });
@@ -864,8 +1057,16 @@ export default function DailySavedTab({
     [filteredProductsForReroute, inlinePrioritySet]
   );
 
-  const totalUnitsInView = records.reduce((s, r) => s + (Number(r.total_qty) || 0), 0);
-  const totalHhInView = records.reduce((s, r) => s + (Number(r.total_hh) || 0), 0);
+  const totalUnitsInView = visibleRecords.reduce((s, r) => s + (Number(r.total_qty) || 0), 0);
+  const totalHhInView = visibleRecords.reduce((s, r) => s + (Number(r.total_hh) || 0), 0);
+
+  const selectedDownloadFormatsLabel = useMemo(() => {
+    const arr: string[] = [];
+    if (refreshDownloadExcel) arr.push('Excel');
+    if (refreshDownloadPdf) arr.push('PDF');
+    if (refreshDownloadWord) arr.push('Word');
+    return arr;
+  }, [refreshDownloadExcel, refreshDownloadPdf, refreshDownloadWord]);
 
   const renderRecordCard = (rec: DailyRecordRow) => {
     const isChecked = Boolean(selectedIds[rec.id]);
@@ -873,14 +1074,28 @@ export default function DailySavedTab({
     const isAuditOpen = Boolean(expandedAuditIds[rec.id]);
     const rawGrid = rec.raw_grid && Array.isArray(rec.raw_grid.headers) ? rec.raw_grid : null;
     const progress = parseProgressSummary(rec.beneficiary_status);
+    const verifiedCount = progress?.verified || 0;
+    const isZero = isZeroOrBlankRecord(rec);
     const items = Array.isArray(rec.item_lines) ? rec.item_lines : [];
     const mappedItems = items.filter((it) => it.routing_source !== 'UNMAPPED');
     const unmappedItems = items.filter((it) => it.routing_source === 'UNMAPPED');
+    const syncedLabel = formatSyncedGmt6(rec.updated_at);
+    const syncedAge = formatRelativeAge(rec.updated_at, nowMs);
 
     return (
       <div
         key={rec.id}
-        className={`transition ${isChecked ? 'bg-indigo-50/45' : 'bg-white hover:bg-slate-50/60'}`}
+        className={`transition ${
+          verifiedCount > 0 ? 'border-l-4 border-l-amber-500' : ''
+        } ${
+          isChecked
+            ? 'bg-indigo-50/45'
+            : verifiedCount > 0
+            ? 'bg-amber-50/25 hover:bg-amber-50/45'
+            : isZero
+            ? 'bg-slate-50/60 hover:bg-slate-100/60'
+            : 'bg-white hover:bg-slate-50/60'
+        }`}
       >
         <div className="p-3.5 sm:p-4">
           <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
@@ -915,9 +1130,23 @@ export default function DailySavedTab({
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
                     {rec.source_type}
                   </span>
+                  {isZero && (
+                    <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 border border-slate-300">
+                      0 / Blank
+                    </span>
+                  )}
+                  {verifiedCount > 0 && (
+                    <span
+                      title={`${verifiedCount} HH verified on GDT but NOT marked Delivered yet`}
+                      className="inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-0.5 rounded-full bg-amber-500 text-slate-950 border border-amber-600 shadow-2xs"
+                    >
+                      <ShieldAlert size={11} className="shrink-0" />
+                      <span>Verified Alert: {verifiedCount.toLocaleString()} Not Delivered</span>
+                    </span>
+                  )}
                   {rec.total_check_status === 'matched' && (
                     <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
-                      <CheckCircle2 size={10} /> Verified
+                      <CheckCircle2 size={10} /> Total Verified
                     </span>
                   )}
                   {rec.total_check_status === 'mismatch' && (
@@ -939,14 +1168,39 @@ export default function DailySavedTab({
                   <h4 className="text-xs sm:text-sm font-black text-slate-900 leading-snug break-words [overflow-wrap:anywhere]">
                     {rec.manifest_name}
                   </h4>
-                  <p className="text-[11px] text-slate-500 font-semibold break-words [overflow-wrap:anywhere] mt-0.5">
-                    {rec.report_name}
-                    {rec.manifest_created_date
-                      ? ` • Manifest Date: ${rec.manifest_created_date}`
-                      : ''}
-                    {rec.source_file_name ? ` • File: ${rec.source_file_name}` : ''}
-                    {rawGrid ? ` • Raw Rows: ${rawGrid.dataRows?.length || 0}` : ''}
-                  </p>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 font-semibold">
+                    <span className="break-words [overflow-wrap:anywhere]">
+                      {rec.report_name}
+                      {rec.manifest_created_date
+                        ? ` • Manifest Date: ${rec.manifest_created_date}`
+                        : ''}
+                      {rec.source_file_name ? ` • File: ${rec.source_file_name}` : ''}
+                      {rawGrid ? ` • Raw Rows: ${rawGrid.dataRows?.length || 0}` : ''}
+                    </span>
+
+                    {syncedLabel && (
+                      <span className="inline-flex flex-wrap items-center gap-1.5 text-[10.5px] text-slate-600">
+                        <span className="hidden sm:inline text-slate-300">•</span>
+                        <span className="inline-flex items-center gap-1 font-bold text-slate-700">
+                          <Clock size={11} className="text-cyan-600 shrink-0" />
+                          <span>Synced: {syncedLabel}</span>
+                        </span>
+                        {syncedAge && (
+                          <span
+                            className={`text-[9.5px] font-black px-1.5 py-0.5 rounded-full border ${
+                              syncedAge.tone === 'fresh'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : syncedAge.tone === 'today'
+                                ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            {syncedAge.label}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {items.length > 0 && (
@@ -990,7 +1244,13 @@ export default function DailySavedTab({
                 )}
 
                 {progress && (
-                  <div className="mt-1.5 p-2.5 rounded-xl bg-slate-50 border border-slate-200/90 space-y-1.5 max-w-2xl">
+                  <div
+                    className={`mt-1.5 p-2.5 rounded-xl border space-y-1.5 max-w-2xl ${
+                      verifiedCount > 0
+                        ? 'bg-amber-50/80 border-amber-300'
+                        : 'bg-slate-50 border-slate-200/90'
+                    }`}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-bold">
                       <span className="inline-flex items-center gap-1 text-slate-700 uppercase font-black">
                         <BarChart3 size={12} className="text-indigo-600 shrink-0" />
@@ -1003,9 +1263,10 @@ export default function DailySavedTab({
                         <span className="text-amber-700">
                           Pend: <strong>{progress.pending.toLocaleString()}</strong>
                         </span>
-                        {progress.verified > 0 && (
-                          <span className="text-sky-700">
-                            Ver: <strong>{progress.verified.toLocaleString()}</strong>
+                        {verifiedCount > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500 text-amber-950 font-black">
+                            <AlertTriangle size={11} className="text-amber-700 shrink-0" />
+                            <span>Verified (Not Delivered): {verifiedCount.toLocaleString()}</span>
                           </span>
                         )}
                         {progress.extras.map((ex, i) => (
@@ -1074,7 +1335,7 @@ export default function DailySavedTab({
                     label: `${rec.manifest_name} (${formatDateDMY(rec.report_date)})`,
                   })
                 }
-                title="Re-scan this manifest from GDT portal right now"
+                title="Re-scan this manifest from GDT portal (and optionally re-download Excel/PDF/Word)"
                 className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-900 border border-cyan-300 text-[11px] font-black disabled:opacity-40 cursor-pointer"
               >
                 <RefreshCw size={12} className="shrink-0" />
@@ -1104,15 +1365,7 @@ export default function DailySavedTab({
                 {rec.total_check_notes || 'No GDT Total row available for cross-check.'}
               </span>
               <span className="text-[10px] font-mono text-slate-500">
-                ID: {rec.id.slice(0, 8)} •{' '}
-                {new Date(rec.updated_at).toLocaleString('en-GB', {
-                  timeZone: 'Asia/Dhaka',
-                  day: '2-digit',
-                  month: 'short',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  hour12: true,
-                })}
+                ID: {rec.id.slice(0, 8)} • {syncedLabel || rec.updated_at}
               </span>
             </div>
 
@@ -1574,6 +1827,53 @@ export default function DailySavedTab({
             </div>
           </div>
         </div>
+
+        {/* Row 3: Refresh File Export Options (Save Excel / Save PDF / Save Word — overwrites old PC & Cloud copy) */}
+        <div className="pt-2.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-1.5 text-[11px] font-black text-slate-600">
+            <Download size={13} className="text-cyan-600 shrink-0" />
+            <span>On Refresh, Also Re-Download &amp; Replace File:</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] sm:text-xs font-bold text-slate-700">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={refreshDownloadExcel}
+                onChange={(e) => setRefreshDownloadExcel(e.target.checked)}
+                className="accent-emerald-600"
+              />
+              <span>Save Excel</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={refreshDownloadPdf}
+                onChange={(e) => setRefreshDownloadPdf(e.target.checked)}
+                className="accent-rose-600"
+              />
+              <span>Save PDF</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={refreshDownloadWord}
+                onChange={(e) => setRefreshDownloadWord(e.target.checked)}
+                className="accent-sky-600"
+              />
+              <span>Save Word</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={refreshShowBrowser}
+                onChange={(e) => setRefreshShowBrowser(e.target.checked)}
+                className="accent-slate-900"
+              />
+              <span>Show Browser</span>
+            </label>
+          </div>
+        </div>
       </div>
 
       {inlineError && (
@@ -1586,6 +1886,50 @@ export default function DailySavedTab({
           >
             ✕
           </button>
+        </div>
+      )}
+
+      {/* TOP VERIFIED ALERT SUMMARY BANNER */}
+      {hasLoadedOnce && loadedStats.verifiedManifestCount > 0 && (
+        <div className="px-3.5 sm:px-4 py-3 rounded-2xl bg-gradient-to-r from-amber-50 via-orange-50 to-amber-50 border-2 border-amber-400 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <span className="w-8 h-8 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shrink-0">
+              <ShieldAlert size={17} />
+            </span>
+            <div className="min-w-0">
+              <p className="font-black text-amber-950 leading-snug">
+                Verified Alert: {loadedStats.verifiedTotalHh.toLocaleString()} HH Verified (Not
+                Delivered) across {loadedStats.verifiedManifestCount} manifest(s)!
+              </p>
+              <p className="text-[11px] font-semibold text-amber-800 leading-snug">
+                These beneficiaries were verified on GDT but not yet marked Delivered — filter or
+                select them to follow up or refresh.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setOnlyVerifiedAlert((v) => !v)}
+              className={`px-3 py-1.5 rounded-xl font-black text-[11px] border transition cursor-pointer ${
+                onlyVerifiedAlert
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-white text-amber-950 border-amber-400 hover:bg-amber-100'
+              }`}
+            >
+              {onlyVerifiedAlert
+                ? '✓ Showing Verified Only'
+                : `Filter Verified (${loadedStats.verifiedManifestCount})`}
+            </button>
+            <button
+              type="button"
+              onClick={handleSelectVerifiedAlerts}
+              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 font-black text-[11px] cursor-pointer"
+            >
+              Select Verified ({loadedStats.verifiedManifestCount})
+            </button>
+          </div>
         </div>
       )}
 
@@ -1672,7 +2016,10 @@ export default function DailySavedTab({
                   onChange={toggleSelectAll}
                   className="w-4 h-4 accent-emerald-400 cursor-pointer shrink-0"
                 />
-                <span>Select All ({records.length})</span>
+                <span>
+                  Select All ({visibleRecords.length}
+                  {visibleRecords.length !== records.length ? ` / ${records.length}` : ''})
+                </span>
               </label>
 
               <span className="px-2 py-0.5 rounded-full bg-violet-500/25 text-violet-200 border border-violet-400/40 font-bold text-[10.5px]">
@@ -1708,7 +2055,7 @@ export default function DailySavedTab({
               <button
                 type="button"
                 disabled={
-                  records.length === 0 ||
+                  visibleRecords.length === 0 ||
                   hasRunningRefreshJobs ||
                   isIngestingRefresh ||
                   isTriggeringRefresh
@@ -1716,14 +2063,14 @@ export default function DailySavedTab({
                 onClick={() =>
                   setRefreshConfirm({
                     mode: 'all',
-                    ids: records.map((r) => r.id),
-                    label: `ALL ${records.length} loaded daily record(s)`,
+                    ids: visibleRecords.map((r) => r.id),
+                    label: `ALL ${visibleRecords.length} visible daily record(s)`,
                   })
                 }
                 className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-black text-[11px] disabled:opacity-40 cursor-pointer"
               >
                 <RefreshCw size={12} className="shrink-0" />
-                <span>Refresh All</span>
+                <span>Refresh All ({visibleRecords.length})</span>
               </button>
 
               <button
@@ -1748,101 +2095,211 @@ export default function DailySavedTab({
 
               <button
                 type="button"
-                disabled={records.length === 0 || isMutating}
-                onClick={() => setDeleteConfirm({ mode: 'all_filtered', count: records.length })}
+                disabled={visibleRecords.length === 0 || isMutating}
+                onClick={() =>
+                  setDeleteConfirm({ mode: 'all_filtered', count: visibleRecords.length })
+                }
                 className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-950 hover:bg-rose-900 border border-rose-500/60 text-rose-200 font-black text-[11px] disabled:opacity-40 cursor-pointer"
               >
                 <Trash2 size={12} className="shrink-0" />
-                <span>Delete All Filtered ({records.length})</span>
+                <span>Delete All Filtered ({visibleRecords.length})</span>
               </button>
             </div>
           </div>
 
+          {/* SMART DATA FILTER (0/Blank & Verified Alert) + 1-CLICK QUICK SELECT BAR */}
           {records.length > 0 && (
-            <div className="p-3 sm:px-4 sm:py-2.5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <div className="grid grid-cols-3 sm:inline-flex w-full sm:w-auto rounded-xl bg-white p-1 border border-slate-200 shadow-2xs gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGroupViewMode('by_dp');
-                    setCollapsedGroups({});
-                  }}
-                  className={`inline-flex items-center justify-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg font-extrabold text-[11px] transition cursor-pointer ${
-                    groupViewMode === 'by_dp'
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  <FolderTree size={12} className="shrink-0" />
-                  <span>
-                    By DP<span className="hidden md:inline"> (Collapsible)</span>
+            <div className="p-3 sm:px-4 bg-slate-50 border-b border-slate-200 space-y-2.5 text-xs">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 pb-2 border-b border-slate-200/80">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-black uppercase text-slate-500 mr-0.5">
+                    Filter:
                   </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGroupViewMode('by_type');
-                    setCollapsedGroups({});
-                  }}
-                  className={`inline-flex items-center justify-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg font-extrabold text-[11px] transition cursor-pointer ${
-                    groupViewMode === 'by_type'
-                      ? 'bg-emerald-600 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  <Layers size={12} className="shrink-0" />
-                  <span>
-                    By Type<span className="hidden md:inline"> (Collapsible)</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGroupViewMode('flat')}
-                  className={`inline-flex items-center justify-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg font-extrabold text-[11px] transition cursor-pointer ${
-                    groupViewMode === 'flat'
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  <List size={12} className="shrink-0" />
-                  <span>
-                    Flat<span className="hidden sm:inline"> List</span>
-                  </span>
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const anyOpen = records.some((r) => expandedAuditIds[r.id]);
-                    if (anyOpen) {
-                      setExpandedAuditIds({});
-                    } else {
-                      const next: Record<string, boolean> = {};
-                      for (const r of records) next[r.id] = true;
-                      setExpandedAuditIds(next);
-                    }
-                  }}
-                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-lg bg-white border border-indigo-200 font-bold text-[11px] text-indigo-800 hover:bg-indigo-50 cursor-pointer"
-                >
-                  <Eye size={12} className="shrink-0" />
-                  <span>
-                    {records.some((r) => expandedAuditIds[r.id])
-                      ? 'Hide Audits'
-                      : 'Expand All Audits'}
-                  </span>
-                </button>
-
-                {groupViewMode !== 'flat' && recordGroups.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleToggleCollapseAll}
-                    className="flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 rounded-lg bg-white border border-slate-300 font-bold text-[11px] text-slate-700 hover:bg-slate-100 cursor-pointer text-center"
+                    onClick={() => setZeroFilter('ALL')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition cursor-pointer ${
+                      zeroFilter === 'ALL'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                    }`}
                   >
-                    {allGroupsCollapsed ? 'Expand Groups' : 'Collapse Groups'}
+                    All ({records.length})
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => setZeroFilter('NON_ZERO')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition cursor-pointer ${
+                      zeroFilter === 'NON_ZERO'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                    }`}
+                  >
+                    With Data ({loadedStats.nonZeroCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setZeroFilter('ZERO_ONLY')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition cursor-pointer ${
+                      zeroFilter === 'ZERO_ONLY'
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-rose-50 hover:text-rose-800'
+                    }`}
+                  >
+                    0 / Blank Only ({loadedStats.zeroCount})
+                  </button>
+
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition cursor-pointer select-none ${
+                      onlyVerifiedAlert
+                        ? 'bg-amber-500 text-slate-950 border-amber-600 shadow-2xs'
+                        : loadedStats.verifiedManifestCount > 0
+                        ? 'bg-amber-50 text-amber-950 border-amber-400 hover:bg-amber-100'
+                        : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={onlyVerifiedAlert}
+                      onChange={(e) => setOnlyVerifiedAlert(e.target.checked)}
+                      className="accent-amber-700 shrink-0"
+                    />
+                    <ShieldAlert size={12} className="shrink-0" />
+                    <span>Verified Alert ({loadedStats.verifiedManifestCount})</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-black uppercase text-slate-500 mr-0.5">
+                    Quick Select:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={visibleZeroRecords.length === 0}
+                    onClick={handleToggleZeroSelection}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition disabled:opacity-40 cursor-pointer ${
+                      anyVisibleZeroSelected
+                        ? 'bg-rose-100 text-rose-900 border-rose-300 hover:bg-rose-200'
+                        : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+                    }`}
+                    title="Select all 0/blank items to delete them, or unselect 0/blank items before refreshing"
+                  >
+                    {allVisibleZeroSelected || anyVisibleZeroSelected
+                      ? `Unselect 0/Blank (${visibleZeroRecords.length})`
+                      : `Select 0/Blank (${visibleZeroRecords.length})`}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={visibleNonZeroRecords.length === 0}
+                    onClick={handleSelectNonZeroOnly}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 transition disabled:opacity-40 cursor-pointer"
+                    title="Select only manifests with Qty/HH > 0 (omits all 0/blank records)"
+                  >
+                    Select Non-Zero ({visibleNonZeroRecords.length})
+                  </button>
+
+                  {visibleVerifiedRecords.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next: Record<string, boolean> = {};
+                        for (const r of visibleVerifiedRecords) next[r.id] = true;
+                        setSelectedIds(next);
+                      }}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold border border-amber-400 bg-amber-100 hover:bg-amber-200 text-amber-950 transition cursor-pointer"
+                    >
+                      Select Verified ({visibleVerifiedRecords.length})
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="grid grid-cols-3 sm:inline-flex w-full sm:w-auto rounded-xl bg-white p-1 border border-slate-200 shadow-2xs gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGroupViewMode('by_dp');
+                      setCollapsedGroups({});
+                    }}
+                    className={`inline-flex items-center justify-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg font-extrabold text-[11px] transition cursor-pointer ${
+                      groupViewMode === 'by_dp'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <FolderTree size={12} className="shrink-0" />
+                    <span>
+                      By DP<span className="hidden md:inline"> (Collapsible)</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGroupViewMode('by_type');
+                      setCollapsedGroups({});
+                    }}
+                    className={`inline-flex items-center justify-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg font-extrabold text-[11px] transition cursor-pointer ${
+                      groupViewMode === 'by_type'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Layers size={12} className="shrink-0" />
+                    <span>
+                      By Type<span className="hidden md:inline"> (Collapsible)</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGroupViewMode('flat')}
+                    className={`inline-flex items-center justify-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg font-extrabold text-[11px] transition cursor-pointer ${
+                      groupViewMode === 'flat'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <List size={12} className="shrink-0" />
+                    <span>
+                      Flat<span className="hidden sm:inline"> List</span>
+                    </span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const anyOpen = visibleRecords.some((r) => expandedAuditIds[r.id]);
+                      if (anyOpen) {
+                        setExpandedAuditIds({});
+                      } else {
+                        const next: Record<string, boolean> = {};
+                        for (const r of visibleRecords) next[r.id] = true;
+                        setExpandedAuditIds(next);
+                      }
+                    }}
+                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-lg bg-white border border-indigo-200 font-bold text-[11px] text-indigo-800 hover:bg-indigo-50 cursor-pointer"
+                  >
+                    <Eye size={12} className="shrink-0" />
+                    <span>
+                      {visibleRecords.some((r) => expandedAuditIds[r.id])
+                        ? 'Hide Audits'
+                        : 'Expand All Audits'}
+                    </span>
+                  </button>
+
+                  {groupViewMode !== 'flat' && recordGroups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleToggleCollapseAll}
+                      className="flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 rounded-lg bg-white border border-slate-300 font-bold text-[11px] text-slate-700 hover:bg-slate-100 cursor-pointer text-center"
+                    >
+                      {allGroupsCollapsed ? 'Expand Groups' : 'Collapse Groups'}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1852,13 +2309,30 @@ export default function DailySavedTab({
               <Loader2 size={24} className="animate-spin text-emerald-600" />
               <span className="text-xs font-bold">Loading Daily Saved Store...</span>
             </div>
-          ) : records.length === 0 ? (
-            <div className="p-8 sm:p-10 text-center text-xs font-bold text-slate-500">
-              No saved daily records found matching your current filter. Click{' '}
-              <strong>All Dates ▾</strong> above to jump to any date with saved entries.
+          ) : visibleRecords.length === 0 ? (
+            <div className="p-8 sm:p-10 text-center text-xs font-bold text-slate-500 space-y-2">
+              <p>
+                {records.length > 0
+                  ? 'No records match your current 0/Blank or Verified Alert filter.'
+                  : 'No saved daily records found matching your current date/filter. Click All Dates ▾ above to jump to any date with saved entries.'}
+              </p>
+              {records.length > 0 && (zeroFilter !== 'ALL' || onlyVerifiedAlert) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZeroFilter('ALL');
+                    setOnlyVerifiedAlert(false);
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl bg-slate-900 text-white font-black cursor-pointer"
+                >
+                  Reset Sub-Filters (Show All {records.length})
+                </button>
+              )}
             </div>
           ) : groupViewMode === 'flat' ? (
-            <div className="divide-y divide-slate-200">{records.map(renderRecordCard)}</div>
+            <div className="divide-y divide-slate-200">
+              {visibleRecords.map(renderRecordCard)}
+            </div>
           ) : (
             <div className="p-2.5 sm:p-3.5 space-y-2.5 sm:space-y-3 bg-slate-50/50">
               {recordGroups.map((grp) => {
@@ -1867,6 +2341,10 @@ export default function DailySavedTab({
                 const allInGrpChecked =
                   grp.items.length > 0 && checkedInGrp === grp.items.length;
                 const grpUnits = grp.items.reduce((s, r) => s + (Number(r.total_qty) || 0), 0);
+                const grpVerified = grp.items.reduce(
+                  (s, r) => s + getRecordVerifiedCount(r),
+                  0
+                );
 
                 return (
                   <div
@@ -1902,6 +2380,11 @@ export default function DailySavedTab({
                           <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">
                             {grpUnits.toLocaleString()} qty
                           </span>
+                          {grpVerified > 0 && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 shrink-0">
+                              <ShieldAlert size={10} /> {grpVerified} Verified
+                            </span>
+                          )}
                         </div>
                       </button>
 
@@ -1927,7 +2410,7 @@ export default function DailySavedTab({
         </div>
       )}
 
-      {/* LIVE REFRESH CONFIRMATION POPUP */}
+      {/* LIVE REFRESH CONFIRMATION POPUP (INCLUDES SAVE EXCEL / PDF / WORD OPTIONS) */}
       {refreshConfirm && (
         <div
           className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-3 sm:p-4"
@@ -1956,6 +2439,57 @@ export default function DailySavedTab({
                 Re-scan <strong>{refreshConfirm.label}</strong> directly from GDT portal using your
                 online worker PC and re-apply all latest Visual Cube &amp; Combined Strategy rules?
               </p>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <span className="block text-[10px] font-black uppercase text-slate-600">
+                  Re-Download &amp; Overwrite Report Files (PC + Cloud):
+                </span>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 font-bold text-slate-800">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={refreshDownloadExcel}
+                      onChange={(e) => setRefreshDownloadExcel(e.target.checked)}
+                      className="accent-emerald-600"
+                    />
+                    <span>Save Excel</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={refreshDownloadPdf}
+                      onChange={(e) => setRefreshDownloadPdf(e.target.checked)}
+                      className="accent-rose-600"
+                    />
+                    <span>Save PDF</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={refreshDownloadWord}
+                      onChange={(e) => setRefreshDownloadWord(e.target.checked)}
+                      className="accent-sky-600"
+                    />
+                    <span>Save Word</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={refreshShowBrowser}
+                      onChange={(e) => setRefreshShowBrowser(e.target.checked)}
+                      className="accent-slate-900"
+                    />
+                    <span>Show Browser</span>
+                  </label>
+                </div>
+                {selectedDownloadFormatsLabel.length > 0 && (
+                  <p className="text-[10.5px] font-semibold text-emerald-800">
+                    ✓ Will re-download <strong>{selectedDownloadFormatsLabel.join(', ')}</strong>{' '}
+                    and replace existing file(s) in the date folder.
+                  </p>
+                )}
+              </div>
+
               <p className="p-3 rounded-xl bg-cyan-50 border border-cyan-200 text-cyan-950 font-semibold">
                 Each refreshed record keeps its current status (TEST stays TEST, FINAL stays FINAL)
                 and alerts you with a summary popup once complete.
@@ -2168,8 +2702,8 @@ export default function DailySavedTab({
               <p className="leading-relaxed">
                 {deleteConfirm.mode === 'all_filtered' ? (
                   <>
-                    Move <strong>ALL {deleteConfirm.count}</strong> Daily Store record(s) matching
-                    your current filter to Deleted Archive?
+                    Move <strong>ALL {deleteConfirm.count}</strong> currently visible Daily Store
+                    record(s) to Deleted Archive?
                   </>
                 ) : (
                   <>

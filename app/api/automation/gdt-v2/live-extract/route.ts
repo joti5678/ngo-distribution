@@ -34,12 +34,18 @@ function parseProgressCounts(
   verified: number;
   total: number;
 } | null {
+  let delivered = 0;
+  let pending_delivery = 0;
+  let litigation = 0;
+  let verified = 0;
+  let explicitTotal = 0;
+
   if (beneficiaryStatus && typeof beneficiaryStatus === 'object') {
-    const delivered = Math.max(
+    delivered = Math.max(
       0,
       Number(beneficiaryStatus.delivered ?? beneficiaryStatus.Delivered) || 0
     );
-    const pending_delivery = Math.max(
+    pending_delivery = Math.max(
       0,
       Number(
         beneficiaryStatus.pending_delivery ??
@@ -48,15 +54,21 @@ function parseProgressCounts(
           beneficiaryStatus.Pending
       ) || 0
     );
-    const litigation = Math.max(
+    litigation = Math.max(
       0,
       Number(beneficiaryStatus.litigation ?? beneficiaryStatus.Litigation) || 0
     );
-    const verified = Math.max(
+    verified = Math.max(
       0,
-      Number(beneficiaryStatus.verified ?? beneficiaryStatus.Verified) || 0
+      Number(
+        beneficiaryStatus.verified ??
+          beneficiaryStatus.Verified ??
+          beneficiaryStatus.verified_not_delivered ??
+          beneficiaryStatus['Verified (Not Delivered)'] ??
+          beneficiaryStatus['Verified Not Delivered']
+      ) || 0
     );
-    const explicitTotal = Math.max(
+    explicitTotal = Math.max(
       0,
       Number(
         beneficiaryStatus.total ??
@@ -64,34 +76,48 @@ function parseProgressCounts(
           beneficiaryStatus.Total
       ) || 0
     );
-    const total = explicitTotal || delivered + pending_delivery + litigation + verified;
-    if (total > 0) {
-      return { delivered, pending_delivery, litigation, verified, total };
-    }
   }
 
   if (statusSummary && typeof statusSummary === 'object') {
-    let delivered = 0;
-    let pending_delivery = 0;
-    let litigation = 0;
-    let verified = 0;
-    let total = 0;
     for (const [k, v] of Object.entries(statusSummary)) {
       const lk = String(k).trim().toLowerCase();
       const num = Math.max(0, Number(v) || 0);
-      if (lk === 'delivered') delivered = num;
-      else if (lk === 'litigation') litigation = num;
-      else if (lk.includes('pending')) pending_delivery = num;
-      else if (lk.includes('verified')) verified = num;
-      else if (lk === 'total' || lk === 'grand total') total = num;
-    }
-    if (total === 0) total = delivered + pending_delivery + litigation + verified;
-    if (total > 0) {
-      return { delivered, pending_delivery, litigation, verified, total };
+      if (lk === 'delivered' && delivered === 0) delivered = num;
+      else if (lk === 'litigation' && litigation === 0) litigation = num;
+      else if (lk.includes('pending') && !lk.includes('verif') && pending_delivery === 0) {
+        pending_delivery = num;
+      } else if (
+        (lk === 'verified' ||
+          (lk.startsWith('verified') && !lk.includes('unverified') && !lk.includes('not_verified'))) &&
+        verified === 0
+      ) {
+        verified = num;
+      } else if ((lk === 'total' || lk === 'grand total') && explicitTotal === 0) {
+        explicitTotal = num;
+      }
     }
   }
 
+  const total = explicitTotal || delivered + pending_delivery + litigation + verified;
+  if (total > 0 || verified > 0) {
+    return { delivered, pending_delivery, litigation, verified, total };
+  }
   return null;
+}
+
+function buildNormalizedBeneficiaryStatus(beneficiaryStatus: any, statusSummary: any) {
+  const counts = parseProgressCounts(beneficiaryStatus, statusSummary);
+  if (!counts) {
+    return beneficiaryStatus && typeof beneficiaryStatus === 'object' ? beneficiaryStatus : null;
+  }
+  return {
+    ...(beneficiaryStatus && typeof beneficiaryStatus === 'object' ? beneficiaryStatus : {}),
+    delivered: counts.delivered,
+    pending_delivery: counts.pending_delivery,
+    litigation: counts.litigation,
+    verified: counts.verified,
+    total: counts.total,
+  };
 }
 
 async function syncProgressToMasterManifest(
@@ -438,7 +464,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // C. Poll Multiple Active Jobs (Multi-Portal LPG -> NFI or Bulk Refresh)
+    // C. Poll Multiple Active Jobs
     const jobIdsParam = (req.nextUrl.searchParams.get('jobIds') || '').trim();
     if (jobIdsParam) {
       const ids = jobIdsParam
@@ -503,7 +529,7 @@ export async function POST(req: NextRequest) {
     const nowIso = new Date().toISOString();
     const actorLabel = auth.userEmail || auth.userName || 'System';
 
-    // 1. QUEUE LIVE WORKER EXTRACTION JOB(S) — SUPPORTS SINGLE PORTAL OR SEQUENTIAL MULTI-PORTAL (LPG -> NFI)
+    // 1. QUEUE LIVE WORKER EXTRACTION JOB(S)
     if (action === 'trigger_extract') {
       const beginDate = String(payload?.begin_date || '').trim() || getTodayGmt6();
       const endDate = payload?.end_date ? String(payload.end_date).trim() : null;
@@ -538,7 +564,6 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Sort batches by gdt_sites.sort_order so LPG always runs first, then NFI automatically!
       const { data: sitesRows } = await supabase
         .from('gdt_sites')
         .select('id, site_name, sort_order')
@@ -629,7 +654,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1A. VISUAL CUBE STUDIO: TRIGGER 1-OFF QUICK-VIEW LIVE SAMPLE FETCH (NO DISK/V2 SAVE)
+    // 1A. VISUAL CUBE STUDIO: TRIGGER 1-OFF QUICK-VIEW LIVE SAMPLE FETCH
     if (action === 'trigger_studio_sample') {
       const siteId = String(payload?.site_id || '').trim();
       const reportName = String(payload?.report_name || '').trim();
@@ -701,7 +726,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1B. LIVE REFRESH FOR INDIVIDUAL / SELECTED / ALL SAVED DAILY RECORDS
+    // 1B. LIVE REFRESH FOR INDIVIDUAL / SELECTED / ALL SAVED DAILY RECORDS (WITH PDF / EXCEL / WORD RE-DOWNLOAD)
     if (action === 'refresh_daily_records') {
       const dailyIds: string[] = Array.isArray(payload?.daily_ids)
         ? payload.daily_ids.map((x: any) => String(x || '').trim()).filter(Boolean)
@@ -711,6 +736,10 @@ export async function POST(req: NextRequest) {
           ? String(payload.target_worker_id).trim()
           : null;
       const showBrowser = Boolean(payload?.show_browser);
+      const downloadPdf = Boolean(payload?.download_pdf);
+      const downloadWord = Boolean(payload?.download_word);
+      const downloadExcel = Boolean(payload?.download_excel);
+      const includeStatusHint = payload?.include_status_hint !== false;
 
       if (dailyIds.length === 0) {
         return NextResponse.json(
@@ -877,6 +906,13 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const saveFormats: string[] = [];
+      if (downloadExcel) saveFormats.push('Excel');
+      if (downloadPdf) saveFormats.push('PDF');
+      if (downloadWord) saveFormats.push('Word');
+      const saveTag =
+        saveFormats.length > 0 ? ` + Save ${saveFormats.join('/')} (Overwrite)` : '';
+
       const createdJobs: any[] = [];
       for (let idx = 0; idx < batches.length; idx++) {
         const b = batches[idx];
@@ -892,10 +928,10 @@ export async function POST(req: NextRequest) {
               items: b.items,
               begin_date: b.report_date,
               end_date: null,
-              download_pdf: false,
-              download_word: false,
-              download_excel: false,
-              include_status_hint: true,
+              download_pdf: downloadPdf,
+              download_word: downloadWord,
+              download_excel: downloadExcel,
+              include_status_hint: includeStatusHint,
               show_browser: showBrowser,
               quick_view: false,
               gdt_v2_record_status: b.record_status,
@@ -906,7 +942,7 @@ export async function POST(req: NextRequest) {
                   timeZone: 'Asia/Dhaka',
                   hour12: false,
                 }),
-                message: `[GDT V2 Refresh - ${b.record_status}] Queued ${b.items.length} manifest(s) for ${b.report_date}...`,
+                message: `[GDT V2 Refresh - ${b.record_status}${saveTag}] Queued ${b.items.length} manifest(s) for ${b.report_date}...`,
               },
             ],
             created_at: seqIso,
@@ -933,7 +969,7 @@ export async function POST(req: NextRequest) {
         ok: true,
         jobs: createdJobs,
         skipped_warnings: skippedWarnings,
-        message: `Queued live refresh across ${createdJobs.length} batch job(s).`,
+        message: `Queued live refresh across ${createdJobs.length} batch job(s)${saveTag}.`,
       });
     }
 
@@ -975,6 +1011,11 @@ export async function POST(req: NextRequest) {
       for (const lr of rows) {
         const rawReportName = String(lr.report_name || 'GDT Live Report').trim();
         const rawManifestName = String(lr.manifest_name || 'Summary Report (Direct)').trim();
+        const normalizedBStat = buildNormalizedBeneficiaryStatus(
+          lr.beneficiary_status,
+          lr.status_summary
+        );
+
         const isBeneficiaryOnly =
           rawReportName.toLowerCase().includes('beneficiary') &&
           (!Array.isArray(lr.headers) || lr.headers.length === 0);
@@ -982,8 +1023,8 @@ export async function POST(req: NextRequest) {
         if (isBeneficiaryOnly) {
           const matchedMan = matchMasterManifest(rawManifestName, ctx.manifests);
           const repDate = String(lr.begin_date || getTodayGmt6()).split('T')[0];
-          const bStat = lr.beneficiary_status || null;
-          const delCount = Number(bStat?.delivered || lr.status_summary?.Delivered || 0);
+          const delCount = Number(normalizedBStat?.delivered || 0);
+          const verCount = Number(normalizedBStat?.verified || 0);
 
           const { data: existingBen } = await supabase
             .from('gdt_v2_daily_store')
@@ -1014,7 +1055,7 @@ export async function POST(req: NextRequest) {
             total_check_status: 'not_checked',
             total_check_notes: 'Distribution progress status summary',
             item_lines: [],
-            beneficiary_status: bStat,
+            beneficiary_status: normalizedBStat,
             raw_grid: null,
             finalized_at: recordStatus === 'FINAL' ? nowIso : null,
             finalized_by: recordStatus === 'FINAL' ? actorLabel : null,
@@ -1031,16 +1072,21 @@ export async function POST(req: NextRequest) {
           await syncProgressToMasterManifest(
             supabase,
             matchedMan?.id,
-            bStat,
+            lr.beneficiary_status,
             lr.status_summary,
             nowIso
           );
 
           savedDailyCount++;
+          if (verCount > 0) {
+            warnings.push(
+              `[Verified Alert] ${rawManifestName}: ${verCount} HH Verified but NOT Delivered!`
+            );
+          }
           highlights.push(
             `[Progress ${recordStatus}] ${rawManifestName} (Delivered: ${delCount}, Pending: ${
-              bStat?.pending_delivery || 0
-            })`
+              normalizedBStat?.pending_delivery || 0
+            }${verCount > 0 ? `, Verified Alert: ${verCount}` : ''})`
           );
           continue;
         }
@@ -1078,6 +1124,12 @@ export async function POST(req: NextRequest) {
         }
         if (execOut.totalCheckStatus === 'mismatch') {
           warnings.push(`${rawManifestName}: ${execOut.totalCheckNotes}`);
+        }
+        const verCount = Number(normalizedBStat?.verified || 0);
+        if (verCount > 0) {
+          warnings.push(
+            `[Verified Alert] ${rawManifestName}: ${verCount} HH Verified but NOT Delivered!`
+          );
         }
 
         if (isRangeSummary) {
@@ -1194,7 +1246,7 @@ export async function POST(req: NextRequest) {
               total_check_status: execOut.totalCheckStatus,
               total_check_notes: execOut.totalCheckNotes,
               item_lines: rec.items,
-              beneficiary_status: lr.beneficiary_status || null,
+              beneficiary_status: normalizedBStat,
               raw_grid: sheet.mainTable || null,
               finalized_at: recordStatus === 'FINAL' ? nowIso : null,
               finalized_by: recordStatus === 'FINAL' ? actorLabel : null,
@@ -1215,7 +1267,9 @@ export async function POST(req: NextRequest) {
           }
 
           highlights.push(
-            `[Daily ${recordStatus}] ${execOut.manifestName} (${execOut.totalHh} HH, ${execOut.totalQty.toLocaleString()} units)`
+            `[Daily ${recordStatus}] ${execOut.manifestName} (${execOut.totalHh} HH, ${execOut.totalQty.toLocaleString()} units${
+              verCount > 0 ? `, ⚠️ ${verCount} Verified Not Delivered` : ''
+            })`
           );
         }
       }
